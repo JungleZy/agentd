@@ -1,0 +1,13 @@
+[package]
+name = "agentd-orchestration"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+agentd-domain = { path = "../agentd-domain" }
+agentd-storage = { path = "../agentd-storage" }
+serde.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

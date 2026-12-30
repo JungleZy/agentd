@@ -1,0 +1,1057 @@
+use super::*;
+use http::Request;
+use reqwest::StatusCode;
+use serde_json::{json, Value};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, SeekFrom};
+use tokio_tungstenite::connect_async;
+
+impl RemoteClient {
+    pub async fn pair(invitation: &str, client_name: &str) -> Result<Self, RemoteError> {
+        Self::pair_with_scopes(invitation, client_name, &[]).await
+    }
+
+    pub async fn pair_with_scopes(
+        invitation: &str,
+        client_name: &str,
+        requested_scopes: &[String],
+    ) -> Result<Self, RemoteError> {
+        if client_name.trim().is_empty() {
+            return Err(RemoteError::EmptyClientName);
+        }
+        let (base_url, bootstrap_token) = parse_invitation(invitation)?;
+        let client = build_http_client()?;
+        let response = client
+            .post(api_url(&base_url, "/pair/exchange")?)
+            .json(&PairRequest {
+                protocol: PROTOCOL_VERSION,
+                bootstrap_token: &bootstrap_token,
+                client_name,
+                requested_scopes,
+            })
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        let response = checked_response(response)?;
+        let pair: PairResponse = response
+            .json()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)?;
+        if pair.protocol != PROTOCOL_VERSION || pair.refresh_token.is_empty() {
+            return Err(RemoteError::ProtocolMismatch);
+        }
+        let _ = pair.granted_scopes;
+        Ok(Self {
+            base_url,
+            client,
+            client_id: pair.client_id,
+            host_id: pair.host_id,
+            refresh_token: pair.refresh_token,
+        })
+    }
+
+    pub fn from_metadata(
+        metadata: RemoteClientMetadata,
+        refresh_token: impl Into<String>,
+    ) -> Result<Self, RemoteError> {
+        if metadata.protocol != PROTOCOL_VERSION {
+            return Err(RemoteError::ProtocolMismatch);
+        }
+        let refresh_token = refresh_token.into();
+        if refresh_token.is_empty() {
+            return Err(RemoteError::InvalidResponse);
+        }
+        let base_url = Url::parse(&metadata.base_url).map_err(|_| RemoteError::UnsafeUrl)?;
+        if base_url.fragment().is_some() {
+            return Err(RemoteError::UnsafeUrl);
+        }
+        validate_base_url(&base_url)?;
+        Ok(Self {
+            base_url,
+            client: build_http_client()?,
+            client_id: metadata.client_id,
+            host_id: metadata.host_id,
+            refresh_token,
+        })
+    }
+
+    pub fn metadata(&self) -> RemoteClientMetadata {
+        RemoteClientMetadata {
+            protocol: PROTOCOL_VERSION,
+            base_url: self.base_url.to_string(),
+            client_id: self.client_id,
+            host_id: self.host_id,
+        }
+    }
+
+    pub fn base_url(&self) -> &Url {
+        &self.base_url
+    }
+
+    pub fn client_id(&self) -> Uuid {
+        self.client_id
+    }
+
+    pub fn host_id(&self) -> Uuid {
+        self.host_id
+    }
+
+    pub async fn connect(&self, after: i64) -> Result<Value, RemoteError> {
+        validate_after(after)?;
+        let response = self
+            .authorized(self.client.post(api_url(&self.base_url, "/connect")?))
+            .json(&ConnectRequest {
+                protocol: PROTOCOL_VERSION,
+                client_id: self.client_id,
+                last_event_seq: after,
+                requested_scopes: &[],
+            })
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        let response = checked_response(response)?;
+        let value = response
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)?;
+        if value.get("protocol").and_then(Value::as_u64) != Some(PROTOCOL_VERSION as u64) {
+            return Err(RemoteError::ProtocolMismatch);
+        }
+        Ok(value)
+    }
+
+    pub async fn events_page(&self, after: i64) -> Result<Value, RemoteError> {
+        validate_after(after)?;
+        let mut url = api_url(&self.base_url, "/events")?;
+        url.query_pairs_mut()
+            .append_pair("after", &after.to_string());
+        let response = self
+            .authorized(self.client.get(url))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn snapshot(&self) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.get(api_url(&self.base_url, "/snapshot")?))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        let response = checked_response(response)?;
+        response
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn command(&self, request: &Value) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.post(api_url(&self.base_url, "/commands")?))
+            .json(request)
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        let response = checked_response(response)?;
+        response
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn merge_task(
+        &self,
+        task_id: Uuid,
+        expected_version: i64,
+        worktree_id: Uuid,
+    ) -> Result<Value, RemoteError> {
+        self.merge_task_with_options(task_id, expected_version, worktree_id, false)
+            .await
+    }
+
+    pub async fn merge_task_with_options(
+        &self,
+        task_id: Uuid,
+        expected_version: i64,
+        worktree_id: Uuid,
+        allow_protected_branch: bool,
+    ) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(
+                self.client
+                    .post(api_url(&self.base_url, &format!("/tasks/{task_id}/merge"))?),
+            )
+            .json(&json!({
+                "expected_version": expected_version,
+                "worktree_id": worktree_id,
+                "allow_protected_branch": allow_protected_branch,
+            }))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn push_project(
+        &self,
+        project_id: Uuid,
+        remote: &str,
+        branch: Option<&str>,
+    ) -> Result<Value, RemoteError> {
+        self.push_project_with_retry(project_id, remote, branch, 0)
+            .await
+    }
+
+    pub async fn push_project_with_retry(
+        &self,
+        project_id: Uuid,
+        remote: &str,
+        branch: Option<&str>,
+        retries: u8,
+    ) -> Result<Value, RemoteError> {
+        self.push_project_with_options(project_id, remote, branch, retries, false)
+            .await
+    }
+
+    pub async fn push_project_with_options(
+        &self,
+        project_id: Uuid,
+        remote: &str,
+        branch: Option<&str>,
+        retries: u8,
+        allow_protected_branch: bool,
+    ) -> Result<Value, RemoteError> {
+        if remote.trim().is_empty() {
+            return Err(RemoteError::UnsafeUrl);
+        }
+        let response = self
+            .authorized(self.client.post(api_url(
+                &self.base_url,
+                &format!("/projects/{project_id}/push"),
+            )?))
+            .json(&json!({
+                "remote": remote,
+                "branch": branch,
+                "retries": retries,
+                "allow_protected_branch": allow_protected_branch,
+            }))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn add_task_dependency(
+        &self,
+        task_id: Uuid,
+        depends_on_task_id: Uuid,
+    ) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.post(api_url(
+                &self.base_url,
+                &format!("/tasks/{task_id}/dependencies"),
+            )?))
+            .json(&json!({ "depends_on_task_id": depends_on_task_id }))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn assign_task(
+        &self,
+        task_id: Uuid,
+        expected_version: i64,
+        assignee_bot_id: Option<Uuid>,
+    ) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.patch(api_url(
+                &self.base_url,
+                &format!("/tasks/{task_id}/assignee"),
+            )?))
+            .json(&json!({
+                "expected_version": expected_version,
+                "assignee_bot_id": assignee_bot_id,
+            }))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn list_task_dependencies(&self, task_id: Uuid) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.get(api_url(
+                &self.base_url,
+                &format!("/tasks/{task_id}/dependencies"),
+            )?))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn schedule_project(
+        &self,
+        project_id: Uuid,
+        coordinator_bot_id: Uuid,
+    ) -> Result<Value, RemoteError> {
+        let request = json!({
+            "request_id": Uuid::new_v4(),
+            "command": "project.schedule",
+            "payload": {
+                "project_id": project_id,
+                "coordinator_bot_id": coordinator_bot_id,
+            },
+        });
+        let response = self.command(&request).await?;
+        response
+            .get("result")
+            .cloned()
+            .ok_or(RemoteError::InvalidResponse)
+    }
+
+    pub async fn revoke_client(&self, client_id: Uuid) -> Result<(), RemoteError> {
+        let response = self
+            .authorized(self.client.post(api_url(
+                &self.base_url,
+                &format!("/clients/{client_id}/revoke"),
+            )?))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?;
+        Ok(())
+    }
+
+    pub async fn list_files(
+        &self,
+        project_id: Uuid,
+        relative_dir: Option<&str>,
+    ) -> Result<Value, RemoteError> {
+        let mut url = api_url(&self.base_url, &format!("/projects/{project_id}/files"))?;
+        if let Some(relative_dir) = relative_dir {
+            validate_relative_path(relative_dir)?;
+            url.query_pairs_mut().append_pair("path", relative_dir);
+        }
+        let response = self
+            .authorized(self.client.get(url))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn read_file(
+        &self,
+        project_id: Uuid,
+        relative_path: &str,
+    ) -> Result<Value, RemoteError> {
+        let url = project_file_url(&self.base_url, project_id, relative_path)?;
+        let response = self
+            .authorized(self.client.get(url))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn write_file(
+        &self,
+        project_id: Uuid,
+        relative_path: &str,
+        content: &str,
+        expected_hash: Option<&str>,
+    ) -> Result<Value, RemoteError> {
+        let url = project_file_url(&self.base_url, project_id, relative_path)?;
+        let response = self
+            .authorized(self.client.put(url))
+            .json(&FileWriteRequest {
+                content,
+                expected_hash,
+            })
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn delete_file(
+        &self,
+        project_id: Uuid,
+        relative_path: &str,
+        expected_hash: Option<&str>,
+    ) -> Result<Value, RemoteError> {
+        let url = project_file_url(&self.base_url, project_id, relative_path)?;
+        let response = self
+            .authorized(self.client.delete(url))
+            .json(&json!({ "expected_hash": expected_hash }))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn create_directory(
+        &self,
+        project_id: Uuid,
+        relative_path: &str,
+    ) -> Result<Value, RemoteError> {
+        validate_relative_path(relative_path)?;
+        if relative_path.is_empty() {
+            return Err(RemoteError::InvalidResponse);
+        }
+        let response = self
+            .authorized(self.client.post(api_url(
+                &self.base_url,
+                &format!("/projects/{project_id}/directories"),
+            )?))
+            .json(&json!({ "path": relative_path }))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn batch_copy_files(
+        &self,
+        project_id: Uuid,
+        files: &[FileTransfer],
+    ) -> Result<Value, RemoteError> {
+        self.batch_transfer_files(project_id, files, "batch-copy")
+            .await
+    }
+
+    pub async fn batch_move_files(
+        &self,
+        project_id: Uuid,
+        files: &[FileTransfer],
+    ) -> Result<Value, RemoteError> {
+        self.batch_transfer_files(project_id, files, "batch-move")
+            .await
+    }
+
+    async fn batch_transfer_files(
+        &self,
+        project_id: Uuid,
+        files: &[FileTransfer],
+        operation: &str,
+    ) -> Result<Value, RemoteError> {
+        if files.is_empty() || files.len() > 100 {
+            return Err(RemoteError::InvalidResponse);
+        }
+        for file in files {
+            validate_relative_path(&file.source)?;
+            validate_relative_path(&file.destination)?;
+            if file.source.is_empty() || file.destination.is_empty() {
+                return Err(RemoteError::InvalidResponse);
+            }
+        }
+        let response = self
+            .authorized(self.client.post(api_url(
+                &self.base_url,
+                &format!("/projects/{project_id}/files/{operation}"),
+            )?))
+            .json(&json!({ "files": files }))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn list_artifacts(
+        &self,
+        project_id: Uuid,
+        task_id: Option<Uuid>,
+    ) -> Result<Value, RemoteError> {
+        self.list_artifacts_page(project_id, task_id, None, None)
+            .await
+    }
+
+    pub async fn list_artifacts_page(
+        &self,
+        project_id: Uuid,
+        task_id: Option<Uuid>,
+        cursor: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Value, RemoteError> {
+        let mut url = api_url(&self.base_url, &format!("/projects/{project_id}/artifacts"))?;
+        {
+            let mut query = url.query_pairs_mut();
+            if let Some(task_id) = task_id {
+                query.append_pair("task_id", &task_id.to_string());
+            }
+            if let Some(cursor) = cursor {
+                query.append_pair("cursor", cursor);
+            }
+            if let Some(limit) = limit {
+                query.append_pair("limit", &limit.to_string());
+            }
+        }
+        let response = self
+            .authorized(self.client.get(url))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn upload_artifact(
+        &self,
+        project_id: Uuid,
+        task_id: Option<Uuid>,
+        kind: &str,
+        mime_type: Option<&str>,
+        content: &[u8],
+    ) -> Result<Value, RemoteError> {
+        validate_artifact_kind(kind)?;
+        if content.len() > MAX_ARTIFACT_BYTES {
+            return Err(RemoteError::ArtifactTooLarge);
+        }
+        let mut url = api_url(&self.base_url, &format!("/projects/{project_id}/artifacts"))?;
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("kind", kind);
+            if let Some(task_id) = task_id {
+                query.append_pair("task_id", &task_id.to_string());
+            }
+        }
+        let mut request = self.authorized(self.client.post(url));
+        if let Some(mime_type) = mime_type.filter(|value| !value.is_empty()) {
+            request = request.header("content-type", mime_type);
+        }
+        let response = request
+            .body(content.to_vec())
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn create_artifact_upload(
+        &self,
+        project_id: Uuid,
+        task_id: Option<Uuid>,
+        kind: &str,
+        mime_type: Option<&str>,
+        size_bytes: u64,
+        sha256: Option<&str>,
+    ) -> Result<Value, RemoteError> {
+        validate_artifact_kind(kind)?;
+        if size_bytes > MAX_ARTIFACT_BYTES as u64 {
+            return Err(RemoteError::ArtifactTooLarge);
+        }
+        let response = self
+            .authorized(self.client.post(api_url(
+                &self.base_url,
+                &format!("/projects/{project_id}/artifact-uploads"),
+            )?))
+            .json(&CreateArtifactUploadRequest {
+                task_id,
+                kind,
+                mime_type,
+                size_bytes,
+                sha256,
+            })
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn artifact_upload_status(&self, upload_id: Uuid) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.get(api_url(
+                &self.base_url,
+                &format!("/artifact-uploads/{upload_id}"),
+            )?))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn upload_artifact_chunk(
+        &self,
+        upload_id: Uuid,
+        offset: u64,
+        total_size: u64,
+        chunk: &[u8],
+    ) -> Result<Value, RemoteError> {
+        if chunk.is_empty() {
+            return Err(RemoteError::InvalidChunkSize);
+        }
+        let end = offset
+            .checked_add(chunk.len() as u64)
+            .and_then(|end| end.checked_sub(1))
+            .ok_or(RemoteError::InvalidResponse)?;
+        if end >= total_size || total_size > MAX_ARTIFACT_BYTES as u64 {
+            return Err(RemoteError::ArtifactTooLarge);
+        }
+        let response = self
+            .authorized(self.client.patch(api_url(
+                &self.base_url,
+                &format!("/artifact-uploads/{upload_id}"),
+            )?))
+            .header(
+                "content-range",
+                format!("bytes {offset}-{end}/{total_size}"),
+            )
+            .body(chunk.to_vec())
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn complete_artifact_upload(&self, upload_id: Uuid) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.post(api_url(
+                &self.base_url,
+                &format!("/artifact-uploads/{upload_id}/complete"),
+            )?))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn abort_artifact_upload(&self, upload_id: Uuid) -> Result<(), RemoteError> {
+        let response = self
+            .authorized(self.client.delete(api_url(
+                &self.base_url,
+                &format!("/artifact-uploads/{upload_id}"),
+            )?))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?;
+        Ok(())
+    }
+
+    pub async fn upload_artifact_resumable(
+        &self,
+        project_id: Uuid,
+        task_id: Option<Uuid>,
+        kind: &str,
+        mime_type: Option<&str>,
+        content: &[u8],
+        chunk_size: usize,
+    ) -> Result<Value, RemoteError> {
+        if chunk_size == 0 {
+            return Err(RemoteError::InvalidChunkSize);
+        }
+        if content.len() > MAX_ARTIFACT_BYTES {
+            return Err(RemoteError::ArtifactTooLarge);
+        }
+        let sha256 = sha256_hex(content);
+        let session = self
+            .create_artifact_upload(
+                project_id,
+                task_id,
+                kind,
+                mime_type,
+                content.len() as u64,
+                Some(&sha256),
+            )
+            .await?;
+        let upload_id = session["upload_id"]
+            .as_str()
+            .ok_or(RemoteError::InvalidResponse)?
+            .parse::<Uuid>()
+            .map_err(|_| RemoteError::InvalidResponse)?;
+        self.resume_artifact_upload(upload_id, content, chunk_size)
+            .await
+    }
+
+    pub async fn resume_artifact_upload(
+        &self,
+        upload_id: Uuid,
+        content: &[u8],
+        chunk_size: usize,
+    ) -> Result<Value, RemoteError> {
+        if chunk_size == 0 {
+            return Err(RemoteError::InvalidChunkSize);
+        }
+        if content.len() > MAX_ARTIFACT_BYTES {
+            return Err(RemoteError::ArtifactTooLarge);
+        }
+        let status = self.artifact_upload_status(upload_id).await?;
+        let total = status["size_bytes"]
+            .as_u64()
+            .ok_or(RemoteError::InvalidResponse)?;
+        let mut offset = status["received_bytes"]
+            .as_u64()
+            .ok_or(RemoteError::InvalidResponse)?;
+        if total != content.len() as u64 || offset > total {
+            return Err(RemoteError::InvalidResponse);
+        }
+        while offset < total {
+            let end = (offset as usize + chunk_size).min(content.len());
+            self.upload_artifact_chunk(upload_id, offset, total, &content[offset as usize..end])
+                .await?;
+            offset = end as u64;
+        }
+        self.complete_artifact_upload(upload_id).await
+    }
+
+    pub async fn upload_artifact_resumable_reader<R>(
+        &self,
+        project_id: Uuid,
+        options: ArtifactUploadOptions<'_>,
+        reader: R,
+        chunk_size: usize,
+    ) -> Result<Value, RemoteError>
+    where
+        R: AsyncRead + AsyncSeek + Unpin,
+    {
+        if chunk_size == 0 {
+            return Err(RemoteError::InvalidChunkSize);
+        }
+        if options.size_bytes > MAX_ARTIFACT_BYTES as u64 {
+            return Err(RemoteError::ArtifactTooLarge);
+        }
+        let session = self
+            .create_artifact_upload(
+                project_id,
+                options.task_id,
+                options.kind,
+                options.mime_type,
+                options.size_bytes,
+                options.sha256,
+            )
+            .await?;
+        let upload_id = session["upload_id"]
+            .as_str()
+            .ok_or(RemoteError::InvalidResponse)?
+            .parse::<Uuid>()
+            .map_err(|_| RemoteError::InvalidResponse)?;
+        self.resume_artifact_upload_reader(upload_id, reader, chunk_size)
+            .await
+    }
+
+    pub async fn resume_artifact_upload_reader<R>(
+        &self,
+        upload_id: Uuid,
+        mut reader: R,
+        chunk_size: usize,
+    ) -> Result<Value, RemoteError>
+    where
+        R: AsyncRead + AsyncSeek + Unpin,
+    {
+        if chunk_size == 0 {
+            return Err(RemoteError::InvalidChunkSize);
+        }
+        let status = self.artifact_upload_status(upload_id).await?;
+        let total = status["size_bytes"]
+            .as_u64()
+            .ok_or(RemoteError::InvalidResponse)?;
+        let mut offset = status["received_bytes"]
+            .as_u64()
+            .ok_or(RemoteError::InvalidResponse)?;
+        if offset > total || total > MAX_ARTIFACT_BYTES as u64 {
+            return Err(RemoteError::InvalidResponse);
+        }
+        reader
+            .seek(SeekFrom::Start(offset))
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        let mut buffer = vec![0_u8; chunk_size.min(MAX_ARTIFACT_BYTES)];
+        while offset < total {
+            let remaining = (total - offset) as usize;
+            let limit = remaining.min(buffer.len());
+            let read = reader
+                .read(&mut buffer[..limit])
+                .await
+                .map_err(|_| RemoteError::Transport)?;
+            if read == 0 {
+                return Err(RemoteError::Transport);
+            }
+            self.upload_artifact_chunk(upload_id, offset, total, &buffer[..read])
+                .await?;
+            offset += read as u64;
+        }
+        self.complete_artifact_upload(upload_id).await
+    }
+
+    pub async fn download_artifact(&self, artifact_id: Uuid) -> Result<Vec<u8>, RemoteError> {
+        let response = self
+            .authorized(self.client.get(api_url(
+                &self.base_url,
+                &format!("/artifacts/{artifact_id}"),
+            )?))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .bytes()
+            .await
+            .map(|bytes| bytes.to_vec())
+            .map_err(|_| RemoteError::Transport)
+    }
+
+    pub async fn delete_artifact(&self, artifact_id: Uuid) -> Result<(), RemoteError> {
+        let response = self
+            .authorized(self.client.delete(api_url(
+                &self.base_url,
+                &format!("/artifacts/{artifact_id}"),
+            )?))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?;
+        Ok(())
+    }
+
+    pub async fn import_artifact(
+        &self,
+        artifact_id: Uuid,
+        relative_path: &str,
+        overwrite: bool,
+    ) -> Result<Value, RemoteError> {
+        validate_relative_path(relative_path)?;
+        if relative_path.is_empty() {
+            return Err(RemoteError::UnsafeUrl);
+        }
+        let response = self
+            .authorized(self.client.post(api_url(
+                &self.base_url,
+                &format!("/artifacts/{artifact_id}/import"),
+            )?))
+            .json(&ArtifactImportRequest {
+                relative_path,
+                overwrite,
+            })
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn list_messages(
+        &self,
+        project_id: Uuid,
+        task_id: Option<Uuid>,
+    ) -> Result<Value, RemoteError> {
+        let mut url = api_url(&self.base_url, &format!("/projects/{project_id}/messages"))?;
+        if let Some(task_id) = task_id {
+            url.query_pairs_mut()
+                .append_pair("task_id", &task_id.to_string());
+        }
+        let response = self
+            .authorized(self.client.get(url))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn send_message(
+        &self,
+        project_id: Uuid,
+        task_id: Option<Uuid>,
+        sender_bot_id: Option<Uuid>,
+        recipient_bot_id: Option<Uuid>,
+        body: impl Into<String>,
+    ) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.post(api_url(
+                &self.base_url,
+                &format!("/projects/{project_id}/messages"),
+            )?))
+            .json(&CreateMessageRequest {
+                task_id,
+                sender_bot_id,
+                recipient_bot_id,
+                body: body.into(),
+            })
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn list_run_messages(&self, run_id: Uuid) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.get(api_url(
+                &self.base_url,
+                &format!("/runs/{run_id}/messages"),
+            )?))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn list_run_messages_page(
+        &self,
+        run_id: Uuid,
+        before: Option<Uuid>,
+        query: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Value, RemoteError> {
+        let mut url = api_url(&self.base_url, &format!("/runs/{run_id}/messages"))?;
+        if let Some(before) = before {
+            url.query_pairs_mut()
+                .append_pair("before", &before.to_string());
+        }
+        if let Some(query) = query.filter(|query| !query.trim().is_empty()) {
+            url.query_pairs_mut().append_pair("q", query);
+        }
+        if let Some(limit) = limit {
+            url.query_pairs_mut()
+                .append_pair("limit", &limit.to_string());
+        }
+        let response = self
+            .authorized(self.client.get(url))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn send_run_message(
+        &self,
+        run_id: Uuid,
+        body: impl Into<String>,
+    ) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.post(api_url(
+                &self.base_url,
+                &format!("/runs/{run_id}/messages"),
+            )?))
+            .json(&CreateRunMessageRequest {
+                protocol: PROTOCOL_VERSION,
+                body: body.into(),
+            })
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn mark_run_messages_read(
+        &self,
+        run_id: Uuid,
+        message_id: Option<Uuid>,
+    ) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(
+                self.client
+                    .post(api_url(&self.base_url, &format!("/runs/{run_id}/read"))?),
+            )
+            .json(&serde_json::json!({ "message_id": message_id }))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn events(&self, after: i64) -> Result<RemoteWebSocket, RemoteError> {
+        validate_after(after)?;
+        let mut url = websocket_url(&self.base_url, "/events/ws")?;
+        url.query_pairs_mut()
+            .append_pair("after", &after.to_string());
+        self.websocket(url).await
+    }
+
+    pub async fn terminal(&self, run_id: Uuid) -> Result<RemoteWebSocket, RemoteError> {
+        let url = websocket_url(&self.base_url, &format!("/runs/{run_id}/terminal"))?;
+        self.websocket(url).await
+    }
+
+    fn authorized(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        builder.bearer_auth(&self.refresh_token)
+    }
+
+    async fn websocket(&self, url: Url) -> Result<RemoteWebSocket, RemoteError> {
+        let request = Request::builder()
+            .method("GET")
+            .uri(url.as_str())
+            .header("Authorization", format!("Bearer {}", self.refresh_token))
+            .body(())
+            .map_err(|_| RemoteError::WebSocket)?;
+        let (stream, response) = connect_async(request)
+            .await
+            .map_err(|_| RemoteError::WebSocket)?;
+        if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+            return Err(RemoteError::HttpStatus(response.status()));
+        }
+        Ok(stream)
+    }
+}

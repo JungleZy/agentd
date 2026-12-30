@@ -1,0 +1,470 @@
+use super::*;
+
+use std::path::Path;
+use std::process::Command as StdCommand;
+use uuid::Uuid;
+
+#[test]
+fn protects_default_integration_branches() {
+    assert!(is_protected_branch("main"));
+    assert!(is_protected_branch("MASTER"));
+    assert!(is_protected_branch(" trunk "));
+    assert!(!is_protected_branch("develop"));
+    assert!(!is_protected_branch("agentd/task"));
+}
+
+#[tokio::test]
+async fn creates_reports_and_removes_worktree() {
+    let root = std::env::temp_dir().join(format!("agentd-git-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&root).expect("root creates");
+    let run = |args: &[&str]| {
+        StdCommand::new("git")
+            .args(["-C", root.to_str().expect("utf8 path")])
+            .args(args)
+            .output()
+            .expect("git runs")
+    };
+    assert!(run(&["init", "-b", "main"]).status.success());
+    std::fs::write(root.join("README.md"), "hello").expect("file writes");
+    assert!(run(&["add", "."]).status.success());
+    assert!(run(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "initial"
+    ])
+    .status
+    .success());
+
+    let worktree_path = root
+        .parent()
+        .expect("parent")
+        .join(format!("agentd-wt-{}", Uuid::new_v4()));
+    let manager = GitWorktreeManager;
+    let info = manager
+        .create(&root, &worktree_path, "agentd/test", Some("main"))
+        .await
+        .expect("worktree creates");
+    assert_eq!(
+        manager
+            .status(&info.path)
+            .await
+            .expect("status reads")
+            .branch,
+        "agentd/test"
+    );
+    manager
+        .remove(&root, &info.path, false)
+        .await
+        .expect("worktree removes");
+    assert!(!info.path.exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn resolves_relative_path_against_repository_root() {
+    let root = std::env::temp_dir().join(format!("agentd-git-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&root).expect("root creates");
+    let run = |args: &[&str]| {
+        StdCommand::new("git")
+            .args(["-C", root.to_str().expect("utf8 path")])
+            .args(args)
+            .output()
+            .expect("git runs")
+    };
+    assert!(run(&["init", "-b", "main"]).status.success());
+    std::fs::write(root.join("README.md"), "hello").expect("file writes");
+    assert!(run(&["add", "."]).status.success());
+    assert!(run(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "initial"
+    ])
+    .status
+    .success());
+
+    let manager = GitWorktreeManager;
+    let resolved = manager
+        .resolve_path(&root, Path::new("relative-worktree"))
+        .await
+        .expect("path resolves");
+    assert_eq!(resolved, root.join("relative-worktree"));
+    assert_ne!(resolved, root);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn merges_clean_worktree_into_project_branch() {
+    let root = std::env::temp_dir().join(format!("agentd-merge-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&root).expect("root creates");
+    let run = |directory: &Path, args: &[&str]| {
+        StdCommand::new("git")
+            .args(["-C", directory.to_str().expect("utf8 path")])
+            .args(args)
+            .output()
+            .expect("git runs")
+    };
+    assert!(run(&root, &["init", "-b", "main"]).status.success());
+    std::fs::write(root.join("README.md"), "hello\n").expect("file writes");
+    assert!(run(&root, &["add", "."]).status.success());
+    assert!(run(
+        &root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "initial",
+        ],
+    )
+    .status
+    .success());
+    assert!(run(&root, &["config", "user.name", "Test"])
+        .status
+        .success());
+    assert!(run(&root, &["config", "user.email", "test@example.com"])
+        .status
+        .success());
+
+    let manager = GitWorktreeManager;
+    let worktree_path = root
+        .parent()
+        .expect("parent")
+        .join(format!("agentd-merge-wt-{}", Uuid::new_v4()));
+    let info = manager
+        .create(&root, &worktree_path, "agentd/merge", Some("main"))
+        .await
+        .expect("worktree creates");
+    std::fs::write(info.path.join("feature.txt"), "feature\n").expect("feature writes");
+    assert!(run(&info.path, &["add", "."]).status.success());
+    assert!(run(
+        &info.path,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "feature",
+        ],
+    )
+    .status
+    .success());
+
+    assert!(matches!(
+        manager.merge(&root, &info.path, "agentd/merge").await,
+        Err(WorktreeError::ProtectedBranch(_))
+    ));
+    let result = manager
+        .merge_with_options(&root, &info.path, "agentd/merge", true)
+        .await
+        .expect("merge succeeds");
+    assert_eq!(result.source_branch, "agentd/merge");
+    assert_eq!(result.target_branch, "main");
+    assert!(!result.commit.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(root.join("feature.txt")).unwrap(),
+        "feature\n"
+    );
+    manager
+        .remove(&root, &info.path, false)
+        .await
+        .expect("worktree removes");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn aborts_conflicting_merge_and_leaves_target_clean() {
+    let root = std::env::temp_dir().join(format!("agentd-merge-conflict-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&root).expect("root creates");
+    let run = |directory: &Path, args: &[&str]| {
+        StdCommand::new("git")
+            .args(["-C", directory.to_str().expect("utf8 path")])
+            .args(args)
+            .output()
+            .expect("git runs")
+    };
+    assert!(run(&root, &["init", "-b", "main"]).status.success());
+    std::fs::write(root.join("value.txt"), "base\n").expect("file writes");
+    assert!(run(&root, &["add", "."]).status.success());
+    assert!(run(
+        &root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "initial",
+        ],
+    )
+    .status
+    .success());
+    assert!(run(&root, &["config", "user.name", "Test"])
+        .status
+        .success());
+    assert!(run(&root, &["config", "user.email", "test@example.com"])
+        .status
+        .success());
+
+    let manager = GitWorktreeManager;
+    let worktree_path = root
+        .parent()
+        .expect("parent")
+        .join(format!("agentd-merge-conflict-wt-{}", Uuid::new_v4()));
+    let info = manager
+        .create(&root, &worktree_path, "agentd/conflict", Some("main"))
+        .await
+        .expect("worktree creates");
+    std::fs::write(info.path.join("value.txt"), "worker\n").expect("worker writes");
+    assert!(run(&info.path, &["add", "."]).status.success());
+    assert!(run(
+        &info.path,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "worker change",
+        ],
+    )
+    .status
+    .success());
+    std::fs::write(root.join("value.txt"), "main\n").expect("main writes");
+    assert!(run(&root, &["add", "."]).status.success());
+    assert!(run(
+        &root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "main change",
+        ],
+    )
+    .status
+    .success());
+
+    let error = manager
+        .merge_with_options(&root, &info.path, "agentd/conflict", true)
+        .await
+        .expect_err("merge conflicts");
+    assert!(matches!(error, WorktreeError::MergeConflict(_)));
+    assert!(run(&root, &["status", "--porcelain"]).stdout.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(root.join("value.txt")).unwrap(),
+        "main\n"
+    );
+    manager
+        .remove(&root, &info.path, false)
+        .await
+        .expect("worktree removes");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn pushes_clean_project_branch_to_named_remote() {
+    let root = std::env::temp_dir().join(format!("agentd-push-{}", Uuid::new_v4()));
+    let remote = std::env::temp_dir().join(format!("agentd-push-remote-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&root).expect("root creates");
+    let run = |directory: &Path, args: &[&str]| {
+        StdCommand::new("git")
+            .args(["-C", directory.to_str().expect("utf8 path")])
+            .args(args)
+            .output()
+            .expect("git runs")
+    };
+    assert!(run(&root, &["init", "-b", "main"]).status.success());
+    assert!(run(&root, &["config", "user.name", "Test"])
+        .status
+        .success());
+    assert!(run(&root, &["config", "user.email", "test@example.com"])
+        .status
+        .success());
+    std::fs::write(root.join("README.md"), "push\n").expect("file writes");
+    assert!(run(&root, &["add", "."]).status.success());
+    assert!(run(&root, &["commit", "-m", "initial"]).status.success());
+    assert!(StdCommand::new("git")
+        .args(["init", "--bare", remote.to_str().expect("utf8 path")])
+        .output()
+        .expect("bare git runs")
+        .status
+        .success());
+    assert!(run(
+        &root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            remote.to_str().expect("utf8 path")
+        ],
+    )
+    .status
+    .success());
+
+    assert!(matches!(
+        GitWorktreeManager.push(&root, "origin", None).await,
+        Err(WorktreeError::ProtectedBranch(_))
+    ));
+    let result = GitWorktreeManager
+        .push_with_options(&root, "origin", None, true)
+        .await
+        .expect("push succeeds");
+    assert_eq!(result.remote, "origin");
+    assert_eq!(result.branch, "main");
+    let remote_head = StdCommand::new("git")
+        .args([
+            "--git-dir",
+            remote.to_str().expect("utf8 path"),
+            "rev-parse",
+            "refs/heads/main",
+        ])
+        .output()
+        .expect("remote head reads");
+    assert!(remote_head.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&remote_head.stdout).trim(),
+        result.commit
+    );
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(remote);
+}
+
+#[tokio::test]
+async fn retries_transient_remote_push_failure() {
+    let root = std::env::temp_dir().join(format!("agentd-push-retry-{}", Uuid::new_v4()));
+    let remote = std::env::temp_dir().join(format!("agentd-push-retry-remote-{}", Uuid::new_v4()));
+    let count_file = std::env::temp_dir().join(format!("agentd-push-count-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&root).expect("root creates");
+    let run = |directory: &Path, args: &[&str]| {
+        StdCommand::new("git")
+            .args(["-C", directory.to_str().expect("utf8 path")])
+            .args(args)
+            .output()
+            .expect("git runs")
+    };
+    assert!(run(&root, &["init", "-b", "feature"]).status.success());
+    assert!(run(&root, &["config", "user.name", "Test"])
+        .status
+        .success());
+    assert!(run(&root, &["config", "user.email", "test@example.com"])
+        .status
+        .success());
+    std::fs::write(root.join("README.md"), "retry\n").expect("file writes");
+    assert!(run(&root, &["add", "."]).status.success());
+    assert!(run(&root, &["commit", "-m", "initial"]).status.success());
+    assert!(StdCommand::new("git")
+        .args(["init", "--bare", remote.to_str().expect("utf8 path")])
+        .output()
+        .expect("bare git runs")
+        .status
+        .success());
+    assert!(run(
+        &root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            remote.to_str().expect("utf8 path")
+        ],
+    )
+    .status
+    .success());
+
+    let hook_dir = remote.join("hooks");
+    let hook = hook_dir.join("pre-receive");
+    let count = count_file.to_string_lossy();
+    let script = format!(
+        "#!/bin/sh\ncount_file='{}'\ncount=0\nif [ -f \"$count_file\" ]; then count=$(cat \"$count_file\"); fi\ncount=$((count + 1))\nprintf '%s' \"$count\" > \"$count_file\"\nif [ \"$count\" -lt 2 ]; then exit 1; fi\nexit 0\n",
+        count.replace('\'', "'\\''")
+    );
+    std::fs::write(&hook, script).expect("hook writes");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&hook)
+            .expect("hook metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&hook, permissions).expect("hook permissions set");
+    }
+
+    let result = GitWorktreeManager
+        .push_with_retry(&root, "origin", None, 1)
+        .await
+        .expect("second push attempt succeeds");
+    assert_eq!(result.branch, "feature");
+    assert_eq!(
+        std::fs::read_to_string(&count_file).expect("count reads"),
+        "2"
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(remote);
+    let _ = std::fs::remove_file(count_file);
+}
+
+#[tokio::test]
+async fn cleanup_rejects_dirty_worktree_without_force() {
+    let root = std::env::temp_dir().join(format!("agentd-cleanup-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&root).expect("root creates");
+    let run = |directory: &Path, args: &[&str]| {
+        StdCommand::new("git")
+            .args(["-C", directory.to_str().expect("utf8 path")])
+            .args(args)
+            .output()
+            .expect("git runs")
+    };
+    assert!(run(&root, &["init", "-b", "main"]).status.success());
+    std::fs::write(root.join("README.md"), "hello\n").expect("file writes");
+    assert!(run(&root, &["add", "."]).status.success());
+    assert!(run(
+        &root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "initial",
+        ],
+    )
+    .status
+    .success());
+    let manager = GitWorktreeManager;
+    let worktree_path = root
+        .parent()
+        .expect("parent")
+        .join(format!("agentd-cleanup-wt-{}", Uuid::new_v4()));
+    let info = manager
+        .create(&root, &worktree_path, "agentd/cleanup", Some("main"))
+        .await
+        .expect("worktree creates");
+    std::fs::write(info.path.join("uncommitted.txt"), "dirty\n").expect("dirty file writes");
+    assert!(matches!(
+        manager.cleanup(&root, &info.path, false).await,
+        Err(WorktreeError::DirtyWorktree(_))
+    ));
+    manager
+        .cleanup(&root, &info.path, true)
+        .await
+        .expect("forced cleanup succeeds");
+    assert!(!info.path.exists());
+    let _ = std::fs::remove_dir_all(root);
+}

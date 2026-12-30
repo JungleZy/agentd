@@ -1,0 +1,827 @@
+# AgentD design v0.1
+
+本文定义第一版 AgentD 的产品边界、文件管理方式、远程协议和任务状态机。
+它描述的是需要长期保持稳定的行为。具体 crate、数据库库和前端组件可以调整，
+但调整不能改变本文确定的边界而不更新版本。
+
+## 1. 目标
+
+AgentD 是一个单文件 Rust 服务，用于管理多个编码 Agent。每个安装都可以同时
+托管本机项目、连接远程主机，并向其他设备提供远程控制。
+
+核心工作流如下。
+
+```text
+用户
+  ↓
+项目协调 Bot
+  ↓
+任务图和角色分派
+  ↓
+Worker Bot 在独立 worktree 中执行
+  ↓
+测试、审查和产物汇总
+  ↓
+按照项目策略合并或等待用户决定
+```
+
+第一版支持这些 Agent CLI。
+
+- Codex
+- Claude Code
+- OpenCode
+- Agy
+- 用户配置的自定义 CLI
+
+第一版支持 Linux 主机和 Tailscale 远程连接。服务本身使用 HTTP 和 WebSocket，
+远程网络默认由 Tailscale Serve、Tailscale 网络地址或同等安全隧道提供。
+
+## 2. 非目标
+
+第一版暂不包含以下系统。
+
+- 公共云端中继
+- 手机客户端
+- 插件市场
+- 浏览器自动化和 Computer Use
+- Slack、Linear、Jira 等外部连接器
+- 多租户 SaaS 账号体系
+- 面向所有厂商的专用私有协议
+
+这些功能可以在协议稳定后增加。它们不应成为第一版核心运行时的依赖。
+
+## 3. 术语和边界
+
+### 3.1 Host
+
+Host 是一个拥有文件系统、进程、Git 仓库、凭据和 Agent session 的执行环境。
+每个 `agentd` 实例都拥有一个 Host ID。Host ID 在服务重启和网络地址变化后保持不变。
+
+Host 是文件和进程的最终所有者。客户端只能通过 Host API 操作它们。
+
+### 3.2 Project
+
+Project 是一个项目上下文和 Bot 群。它绑定一个主目录或 Git 仓库，包含 Bot、任务、
+消息、worktree、产物和运行策略。
+
+Project 的组织边界不等于安全沙箱。文件权限仍由 Host 的操作系统用户决定，API 只允许
+访问项目配置的工作区范围。
+
+### 3.3 Bot Definition
+
+Bot Definition 是一个长期存在的角色配置。它包括角色说明、系统提示词、Agent adapter、
+模型参数、工具权限和项目上下文。
+
+### 3.4 Bot Run
+
+Bot Run 是 Bot 执行一个任务的一次会话。Run 绑定一个 Host、Project、Task、Bot、provider
+instance、worktree 和可选的本地进程 ID。Bot Definition 可以拥有多个历史 Run，但一个
+普通任务默认只有一个 active Run。
+
+### 3.5 Coordinator Bot
+
+每个 Project 有一个协调 Bot。协调 Bot 通过项目控制工具读取任务图、创建任务、分派 Worker、
+读取产物、要求返工和生成汇总。
+
+协调 Bot 默认不直接修改项目代码，也不占用普通开发 worktree。需要修改代码时，它可以显式
+创建一个规划或整合 worktree。
+
+### 3.6 Task
+
+Task 是项目中的工作项。Task 具备依赖关系、角色分派、执行策略、结果和交付状态。
+
+### 3.7 Artifact
+
+Artifact 是任务产生的报告、补丁、测试结果、截图、日志索引或其他文件。Artifact 默认存放
+在 Host 状态目录，用户可以显式导出到项目目录。
+
+## 4. 部署模型
+
+### 4.1 单文件服务
+
+交付物是一个 Rust 可执行文件。
+
+```text
+agentd
+```
+
+它同时提供以下能力。
+
+- 本地 Host 服务
+- Web UI 静态资源
+- HTTP API
+- WebSocket 事件流
+- Agent 进程和 PTY 管理
+- Git worktree 管理
+- 远程 Host 连接
+- CLI 入口
+
+这里的单文件指单个可执行文件。数据库、日志、密钥、项目文件和 worktree 仍然需要
+文件系统，因此不会把所有运行数据塞入二进制。
+
+### 4.2 Host 和客户端的双重角色
+
+一个 `agentd` 实例可以同时托管本地项目并连接其他 Host。
+
+```text
+┌────────────────────── B 电脑 ──────────────────────┐
+│ agentd B                                             │
+│  ├── B 的本地 Host                                   │
+│  ├── B 的 Web UI                                     │
+│  └── Remote Connector ───────┐                       │
+└──────────────────────────────┼───────────────────────┘
+                               │ Tailscale + HTTPS
+┌──────────────────────────────┼───────────────────────┐
+│ agentd A                     ▼                       │
+│  ├── A 的 Host API                                    │
+│  ├── A 的项目和数据库                                 │
+│  ├── A 的 Agent 进程                                  │
+│  └── A 的 worktree                                    │
+└──────────────────────────────────────────────────────┘
+```
+
+B 的 UI 展示 A 上的项目时，文件、进程、凭据和 Agent session 仍归 A 所有。B 不会把自己的
+文件系统或环境变量注入 A 的运行环境。
+
+第一版 Web UI 由 `agentd` 二进制直接提供。它包含 Host 切换、项目选择、Bot 创建、任务创建
+和状态推进、事件列表以及远程 Host 配置。UI 通过 `/api/v1/snapshot` 重建项目视图，写入操作
+继续使用同一套带 scope 的 HTTP API。
+
+### 4.3 网络入口
+
+默认绑定地址是 `127.0.0.1`。用户可以通过 Tailscale Serve 暴露本地服务，也可以配置一个
+受控的反向代理。
+
+跨来源浏览器请求默认关闭。需要让 B 电脑上的 Web UI 直接访问 A 电脑时，在 A 上设置
+`AGENTD_CORS_ORIGINS`，值为逗号分隔的完整 UI 来源。服务只允许这些来源，配对邀请不会因为
+任意网页请求而暴露。
+
+第一版不支持 Tailscale Funnel 作为默认部署方式。服务不应因为用户执行了错误的网络命令
+而自动变成公网服务。
+
+## 5. 文件和数据管理
+
+文件管理分成项目文件、运行时状态、worktree、产物和临时附件五类。
+
+### 5.1 Host 状态目录
+
+Linux 默认使用 XDG 目录。
+
+```text
+$XDG_CONFIG_HOME/agentd/
+  config.toml
+  hosts.toml
+
+$XDG_STATE_HOME/agentd/
+  host-id
+  agentd.sqlite3
+  secrets/
+  logs/
+  sessions/
+  artifacts/
+  staging/
+  worktrees/
+```
+
+如果变量未设置，默认分别使用 `~/.config/agentd` 和 `~/.local/state/agentd`。
+
+配置目录保存非敏感用户偏好。状态目录保存数据库、运行记录、会话恢复数据和文件内容。
+凭据使用操作系统密钥环时只在数据库保存引用。没有可用密钥环时使用权限为用户私有的
+加密文件，并在启动时拒绝过宽的权限。
+
+### 5.2 项目目录
+
+用户选择的项目主目录保持原样。AgentD 不把运行时数据库写入项目根目录。
+
+项目可以选择提交以下可移植配置。
+
+```text
+project-root/
+  .agentd/
+    project.toml
+    bots/
+      product/
+        role.md
+        memory.md
+      developer/
+        role.md
+    policies.toml
+```
+
+`.agentd/project.toml`、角色提示词和策略文件不能包含凭据、配对 token 或 session 日志。
+这些文件由用户选择是否纳入 Git。数据库和运行时目录永远不放在这里。
+
+### 5.3 Worktree 目录
+
+每个代码 Task 默认拥有一个 worktree。默认位置是项目主目录的同级目录，避免污染主 checkout。
+
+```text
+parent/
+  project/
+  .agentd-worktrees/
+    <project-id>/
+      <task-id>-<slug>/
+```
+
+用户可以在 Project 设置中指定 Host 上的 worktree 根目录。目录必须位于允许的 Host 路径中。
+Worktree 的创建、移动、清理和删除只能由 Worktree Service 执行。
+
+当前本地 API 尚未提供可配置的根目录，创建路径限定在项目同级的
+`.agentd-worktrees/<project-id>/` 下。API 中的相对路径以这个目录为基准。以后增加配置根目录
+时，仍需通过 Host 的允许路径检查。
+
+建议的分支命名为：
+
+```text
+agentd/<project-slug>/<task-id>-<slug>
+```
+
+分支名只是 Git 标识。任务和 Worktree 的关联以数据库 ID 为准，不能通过分支名推断权限。
+
+### 5.4 Artifact 和附件
+
+Artifact 默认写入：
+
+```text
+$XDG_STATE_HOME/agentd/artifacts/<project-id>/<opaque-file>
+```
+
+每个 Artifact 记录内容 hash、MIME 类型、大小、创建者、Host、Task 和保留策略。
+
+用户上传的附件先进入 `staging`。Agent 只能收到经过任务权限检查的附件引用。把附件导入
+项目工作区必须经过显式 `artifact_import` 操作，并产生审计事件。
+
+当前 API 的 v0.1 实现使用 `$XDG_STATE_HOME/agentd/artifacts/<project-id>/` 保存上传内容，
+数据库中的 `Artifact.path` 是相对于 artifact 根的路径。`task_id` 仍然保存在数据库中，目录暂时
+不再重复 task ID。上传、下载和导入都需要 Bearer token，分别检查 `file:write`、
+`file:read` 和 `file:write`。
+
+接口如下。
+
+```text
+GET  /api/v1/projects/{project_id}/artifacts?task_id=uuid&cursor=opaque&limit=50
+POST /api/v1/projects/{project_id}/artifacts?task_id=uuid&kind=log
+GET  /api/v1/artifacts/{artifact_id}
+DELETE /api/v1/artifacts/{artifact_id}
+POST /api/v1/artifacts/{artifact_id}/import
+POST /api/v1/projects/{project_id}/artifact-uploads
+GET  /api/v1/artifact-uploads/{upload_id}
+PATCH /api/v1/artifact-uploads/{upload_id}
+POST /api/v1/artifact-uploads/{upload_id}/complete
+DELETE /api/v1/artifact-uploads/{upload_id}
+```
+
+上传内容可以是二进制，单个 Artifact 限制为 32 MiB。Artifact 事件只包含项目、任务、类型、
+MIME、大小和 hash，不包含宿主机绝对路径或内容。导入事件包含项目内相对路径，并同时产生
+`file.changed` 事件。
+
+删除 Artifact 会移除 Host 状态目录中的暂存文件并产生 `artifact.deleted` 事件。已经导入项目
+工作区的副本不受删除 Artifact 影响。
+
+Artifact 列表返回 `{ artifacts, next_cursor }`。客户端把响应中的 `next_cursor` 原样放入下一次
+请求的 `cursor` 参数。游标是 URL-safe 的不带填充 Base64 字符串，按创建时间和 Artifact ID 排序，
+只对产生它的项目和任务过滤条件有效。服务端仍接受 v0.1 早期返回的明文游标。
+服务端会限制单页最多 100 条，省略 `limit` 时默认返回 50 条。这个显式生命周期和游标列表借鉴
+了 Orca 的 artifact 使用方式，但 AgentD 保留 Host、项目和权限范围，不提供公共云分享链接。
+
+可恢复上传会话保存在 SQLite 的 `artifact_uploads` 表中，临时内容位于 Host 状态目录的
+`artifacts/staging/`。创建请求声明 `size_bytes`，分片请求必须带
+`Content-Range: bytes <start>-<end>/<total>`。服务端只接受 `start == received_bytes` 的
+连续分片。状态接口返回当前偏移，客户端可以在连接中断后继续上传。完成请求会流式读取暂存
+文件并重新计算 SHA-256，hash 不匹配时不会生成 Artifact。会话完成或取消后，暂存记录被删除，
+分别产生 `artifact.upload.completed` 或 `artifact.upload.aborted` 事件。
+
+### 5.5 文件 API 规则
+
+文件 API 使用 Host-qualified workspace ID，不接受一个没有 Host 归属的裸路径。
+
+```text
+file.read(host_id, workspace_id, relative_path)
+file.write(host_id, workspace_id, relative_path, content, expected_hash)
+file.delete(host_id, workspace_id, relative_path, expected_hash)
+file.mkdir(host_id, workspace_id, relative_dir)
+file.batch_delete(host_id, workspace_id, files[{relative_path, expected_hash}])
+file.batch_copy(host_id, workspace_id, files[{source, destination, expected_hash}])
+file.batch_move(host_id, workspace_id, files[{source, destination, expected_hash}])
+file.list(host_id, workspace_id, relative_dir, cursor)
+```
+
+实现必须满足以下条件。
+
+- 先解析 Host 和 workspace，再解析相对路径
+- 拒绝 `..` 穿越和未授权绝对路径
+- 明确规定符号链接是否可以离开 workspace root
+- 写入支持 `expected_hash`，内容发生变化时返回冲突
+- 删除支持 `expected_hash`，内容发生变化时返回冲突
+- 目录创建只接受项目根内的相对路径，并在目标已存在时返回冲突
+- 批量删除在执行前校验全部路径、文件类型和 `expected_hash`，单次最多 100 个文件
+- 批量复制和移动只接受文件，目标必须不存在，单次最多 100 个文件，源路径和目标路径不得交叉
+- 文件写入使用临时文件、fsync 和原子替换
+- 读取大文件时使用分页或流，不把整个文件一次性加载到内存
+- 文件修改事件包含内容 hash，不把凭据和敏感内容写进事件
+- 文件删除事件包含删除前的内容 hash 和大小，不包含内容或宿主机绝对路径
+- 目录创建产生 `directory.created` 事件，批量删除为每个文件产生独立的 `file.deleted` 事件
+- 批量复制和移动分别产生 `file.copied` 和 `file.moved` 事件，事件只包含相对路径、哈希和大小
+
+第一版默认拒绝跟随指向 workspace 外部的符号链接。需要共享外部目录时，用户必须显式
+添加一个经过 Host 级别确认的 workspace mount。
+
+## 6. 数据模型
+
+第一版使用每个 Host 一个 SQLite 数据库。数据库由 Host 服务独占写入，客户端通过 API 访问。
+
+核心表如下。
+
+```text
+hosts
+projects
+project_hosts
+bots
+bot_runs
+tasks
+task_dependencies
+messages
+artifacts
+artifact_uploads
+workspaces
+worktrees
+provider_instances
+sessions
+events
+command_receipts
+pairing_grants
+remote_clients
+```
+
+重要记录都包含以下公共字段。
+
+```text
+id
+created_at
+updated_at
+version
+```
+
+`version` 用于乐观并发控制。更新命令可以提供 `expected_version`，不匹配时返回
+`conflict`，客户端必须重新读取记录后再决定是否重试。
+
+当前本地骨架先把 Agent 运行信息保存在 `bot_runs` 的 `agent_kind`、`worktree_path` 和
+`process_id` 字段中。`provider_instances`、`sessions` 以及凭据引用会在 Agent adapter 和
+远程连接阶段补齐。
+
+### 6.1 事件和投影
+
+每个改变状态的命令在 SQLite 事务中完成以下写入。
+
+1. 校验命令和权限
+2. 检查版本和前置条件
+3. 写入领域事件
+4. 更新当前状态投影
+5. 写入 command receipt
+6. 写入需要异步执行的 outbox effect
+
+外部副作用由 effect worker 在事务提交后执行。命令确认表示意图已经持久化，不代表 Agent
+已经启动或 Git 操作已经完成。
+
+第一版保留有界事件窗口。客户端断线重连时可以从窗口内重放，超出窗口则收到完整 snapshot。
+
+## 7. 远程协议
+
+### 7.1 传输和认证
+
+远程协议由 HTTP JSON 和 WebSocket 组成。默认前缀是 `/api/v1`。HTTP 远程请求使用
+`Authorization: Bearer <refresh_token>`，事件流和终端 WebSocket 握手也必须带同一个请求头。
+`/health` 和 `/hello` 用于服务发现。资源管理接口统一使用远程凭据和 scope 校验。
+
+配对由安装服务的 A 主机本地发起。
+
+```text
+POST /api/v1/pair/create
+POST /api/v1/pair/exchange
+POST /api/v1/clients/{client_id}/revoke
+POST /api/v1/connect
+GET  /api/v1/snapshot?after=0
+POST /api/v1/commands
+GET  /api/v1/events?after=0
+GET  /api/v1/projects/{project_id}/files?path=relative-dir
+GET  /api/v1/projects/{project_id}/files/{relative_path}
+PUT  /api/v1/projects/{project_id}/files/{relative_path}
+DELETE /api/v1/projects/{project_id}/files/{relative_path}
+POST /api/v1/projects/{project_id}/directories
+POST /api/v1/projects/{project_id}/files/batch-delete
+POST /api/v1/projects/{project_id}/files/batch-copy
+POST /api/v1/projects/{project_id}/files/batch-move
+GET  /api/v1/projects/{project_id}/messages?task_id=uuid
+POST /api/v1/projects/{project_id}/messages
+PATCH /api/v1/tasks/{task_id}/assignee
+GET  /api/v1/tasks/{task_id}/dependencies
+POST /api/v1/tasks/{task_id}/dependencies
+WS   /api/v1/events/ws?after=0
+WS   /api/v1/runs/{run_id}/terminal
+```
+
+项目和 Bot 资源读取要求 `project:read`，项目和 Bot 写入要求 `project:write`，Task 写入要求
+`task:write`，Run 创建和控制要求 `run:control`，Worktree 写入要求 `project:write`。这些接口
+也可以由经过配对的远程客户端调用。
+
+`pair/create` 只接受 loopback 连接，生成默认 5 分钟有效、单次使用的邀请链接。链接中的
+bootstrap token 只在 fragment 中返回。Host 只保存 token 的 SHA-256 哈希。可用
+`AGENTD_PUBLIC_URL` 设置邀请链接的外部基地址，Tailscale Serve 或反向代理负责 HTTPS。
+`pair/exchange` 消费邀请并返回 `client_id`、`host_id`、一次性的 refresh token 和授予的 scope。
+持有 `host:admin` 的客户端可以调用 revoke 立即失效远程客户端的 refresh token。
+
+允许的 scope 是 `host:read`、`project:read`、`project:write`、`task:write`、`run:control`、
+`terminal:operate`、`file:read`、`file:write` 和 `host:admin`。默认配对授予
+`host:read`、`project:read`、`run:control`、`terminal:operate`。每个请求都会重新校验凭据和
+scope，错误响应和日志不包含 token。
+
+### 7.2 连接和快照
+
+`connect` 请求使用已经交换得到的 UUID client ID。
+
+浏览器不能给原生 WebSocket 握手设置 `Authorization` 请求头。服务提供
+`POST /api/v1/ws-tickets`，请求使用 Bearer token 并声明 `kind: "events"` 或
+`kind: "terminal"`。服务返回一个绑定 scope 和可选 Run ID 的一次性票据，票据有效期为 60 秒。
+浏览器把票据放在 WebSocket 查询参数中，服务消费后立即删除。长期 refresh token 不进入
+WebSocket URL。
+
+```json
+{
+  "protocol": 1,
+  "client_id": "client-uuid",
+  "last_event_seq": 1842,
+  "requested_scopes": []
+}
+```
+
+响应包含 `host_id`、`host`、能力集合、`granted_scopes`、`last_event_seq` 和
+`event_replay`。`event_replay` 为 `available` 时可以从给定序列继续接收。序列超出有界事件窗口
+时返回 `snapshot_required`，客户端先获取完整快照再重新连接。
+
+同一远程 Host 可以为同一个浏览器建立多个配对客户端。每个客户端独立保存 `granted_scopes`，
+客户端切换 Host 时必须重新加载 Host-qualified snapshot，并且不能把一个 Host 的文件路径或
+权限状态应用到另一个 Host。缺少 `file:write` 时目录创建、写入、删除、复制和移动均返回 403。
+
+`snapshot` 返回 Host、项目、Bot、Task、Run、Worktree、事件列表和当前客户端的 `unread_counts`。
+所有时间使用 UTC RFC 3339 字符串，所有实体 ID 使用 UUID。
+
+能力集合包含 `file_api` 和 `artifact_api` 时，客户端可以使用项目文件和 Artifact 接口。
+包含 `resumable_artifact_uploads` 时，客户端可以使用上传会话和分片续传接口。
+
+文件 API 只接受项目根目录内的相对路径，拒绝绝对路径、`..` 穿越和符号链接。读取和写入限制
+为 8 MiB UTF-8 文本。写入、删除、复制和移动请求可以带 `expected_hash`，不匹配时返回 409。
+目录创建和批量文件操作使用相同的路径检查，批量操作一次最多处理 100 个文件，复制和移动默认
+拒绝覆盖目标。服务使用同目录临时文件、`fsync` 和原子替换，并产生只包含路径、哈希和大小的
+`file.changed`、`file.deleted`、`file.copied` 和 `file.moved` 事件，目录创建产生
+`directory.created` 事件。
+
+Bot 消息接口支持项目级和 Task 级消息。发送者和接收者如果存在，必须属于同一个项目。消息
+正文会持久化并产生 `message.created` 事件，事件中不包含正文内容。
+Run 对话使用 `/api/v1/runs/{run_id}/messages`，历史读取支持 `before` 消息 ID 游标、`limit` 和
+`q` 正文搜索，并返回 `next_cursor` 与当前配对客户端的 `unread_count`。`POST /api/v1/runs/{run_id}/read`
+记录该客户端在 Run 上的已读消息。写入消息只接受用户正文。Agent 输出由 Host 按 PTY chunk 序列写入，
+客户端可以在收到 `message.created` 后重新读取历史。消息的 `source_sequence` 在同一个 Run 内唯一，
+重放和重连不会重复生成聊天记录。
+
+Artifact 下载从 Host 状态目录读取，导入只接受项目根内的相对目标路径。服务拒绝绝对路径、
+`..` 穿越和符号链接，导入会创建缺失的父目录，然后使用同目录临时文件、fsync 和原子替换。
+
+### 7.3 幂等命令
+
+命令请求包含 UUID `request_id`、命令名和 JSON `payload`。
+
+```json
+{
+  "request_id": "request-uuid",
+  "command": "run.input",
+  "payload": {"run_id": "run-uuid", "input": "hello\\n"}
+}
+```
+
+当前远程命令包括 `ping`、`snapshot`、`events.replay`、`project.schedule`、
+`task.add_dependency`、`task.assign`、`run.input` 和 `run.stop`。`project.schedule` 的 payload 包含项目 ID
+和 Coordinator Bot ID。服务把响应
+写入 `command_receipts`。重复使用同一个 request ID 返回原响应，不重复执行副作用。
+
+### 7.4 WebSocket 事件和终端
+
+HTTP `GET /api/v1/events?after=<seq>` 返回 `events`、`snapshot_required`、
+`oldest_event_seq` 和 `last_event_seq`。游标超出保留窗口时，客户端必须先获取完整 snapshot，
+再使用返回的最新序列重连。远程客户端的 `events_page` 方法保留这些字段，不在客户端推断权威状态。
+
+事件 WebSocket 首先发送 `events.ready`。之后每个领域事件使用以下包络。
+
+```json
+{
+  "type": "event",
+  "protocol": 1,
+  "event": {
+    "sequence": 1843,
+    "name": "task.status_changed",
+    "entity_kind": "task",
+    "entity_id": "task-uuid"
+  }
+}
+```
+
+事件使用 SQLite 提交后的 watch 通知唤醒等待中的连接，并从最近 1024 条事件中重放。窗口外的
+cursor 收到 `events.snapshot_required`，其中包含 `oldest_event_seq` 和 `last_event_seq`。
+客户端收到事件后应更新本地游标并在短暂退避后重连。重连前重新申请一次性票据，不能复用已经
+消费的票据。服务端事件仍然是权威状态，客户端应在重连或收到 `snapshot_required` 后重新获取
+snapshot。
+
+终端 WebSocket 支持 `?after=<sequence>`。服务先回放保留窗口中序列大于该值的 PTY 输出，
+再发送实时 `process_event`。`terminal.ready` 包含本次使用的 `after` 值，客户端可以把断线前
+收到的最后序列带回重连。输出窗口超出保留范围时，客户端应重新获取完整输出并重新建立基线。
+客户端可
+发送 JSON `input`、`resize`、`ping` 消息，也可以发送二进制输入。PTY 输出保留最近 256 KiB，
+输出 chunk 带单调递增的序列号。进程停止时先等待输出读取任务排空，再发送退出事件。
+
+## 8. Agent 适配和执行
+
+
+Agent 进程由 Host 启动。每个 Run 的启动请求至少包含：
+
+```text
+host_id
+project_id
+task_id
+bot_id
+provider_instance_id
+worktree_id
+command
+args
+environment_reference
+permission_mode
+```
+
+敏感环境变量通过 Host 的 secret reference 注入，不进入数据库事件、任务消息和客户端日志。
+
+`POST /api/v1/runs/{run_id}/restart` 只能作用于已结束的 Run。服务会保留旧 Run 的历史输出，
+创建一个同项目、任务、Bot 和 Worktree 的新 Run，再按 Agent adapter 启动新进程。活动 Run
+必须先停止，重启不会复用旧 Run 的版本号或进程 ID。
+
+Run 对话消息使用独立的持久化协议：
+
+```text
+GET  /api/v1/runs/{run_id}/messages
+POST /api/v1/runs/{run_id}/messages
+POST /api/v1/runs/{run_id}/read
+```
+
+写入请求使用 `{"protocol":1,"body":"..."}`。
+
+消息包含 `run_id`、`role`、`body` 和可选的 `source_sequence`。客户端发送的消息只能是
+`user` 角色。Host 将 Agent 的 PTY 输出按输出序列保存为 `agent` 消息，并以
+`(run_id, source_sequence)` 做幂等去重。历史接口返回完整有序消息列表，`message.created`
+事件只携带消息 ID 和非敏感元数据，客户端收到后重新读取历史或增量更新视图。
+
+当前本地实现同时支持 stdin、stdout、stderr 管道和 portable-pty PTY。普通本地调试接口使用
+管道，`start-agent` 使用 PTY 并支持输入和窗口调整。输出保存在有界内存日志中，通过输出接口和
+终端 WebSocket 读取。进程退出后，Host 会先排空输出读取任务，再把退出码映射为 Run 的
+completed、failed 或 cancelled，并写入状态事件。
+
+现阶段 `/start` 接口接收显式 command 和 args，方便验证本地执行链路。`/start-agent` 会根据
+Bot 的 agent_kind 选择 `codex`、`claude`、`opencode`、`agy` 或 Custom command，并把系统提示词
+和任务提示通过 PTY stdin 注入。远程客户端不应直接获得任意命令执行权限。
+
+协调工具通过项目级 MCP 服务提供给 Agent。MCP 服务只暴露当前 Run 有权限使用的项目工具，
+不能绕过 Host 权限直接读任意文件或启动任意远程进程。
+
+## 9. Task 状态机
+
+Task 有一个 workflow status 和一个 delivery status。两者分开可以避免“代码已经完成”和
+“代码已经合并”被混成一个状态。
+
+### 9.1 Workflow status
+
+```text
+backlog
+  ↓ 依赖满足并准备执行
+ready
+  ↓ dispatch
+dispatching
+  ├── 启动成功 → running
+  └── 启动失败 → failed
+
+running
+  ├── Agent 需要用户输入 → waiting_user
+  ├── Worker 报告完成 → review
+  ├── Worker 被停止 → cancelled
+  ├── Agent 出错 → failed
+  └── 用户取消 → cancel_requested
+
+waiting_user
+  ├── 用户回答 → running
+  └── 用户取消 → cancelled
+
+cancel_requested
+  ├── 进程停止成功 → cancelled
+  ├── 停止仍在进行 → cancel_requested
+  └── 停止失败 → failed
+
+review
+  ├── 需要修改 → running
+  ├── 检查失败 → failed
+  └── 结果被接受 → completed
+
+failed
+  ├── retry → ready
+  └── archive → archived
+
+completed
+  └── archive → archived
+```
+
+### 9.2 Delivery status
+
+```text
+none
+  ↓ 产生可交付结果
+proposed
+  ├── manual approval → approved
+  ├── policy auto-approval → approved
+  └── reject → rejected
+
+approved
+  ↓
+merging
+  ├── Git 成功 → merged
+  └── Git 失败 → merge_failed
+
+merge_failed
+  ├── retry → merging
+  └── reject → rejected
+```
+
+### 9.3 交付状态接口
+
+服务通过 `POST /api/v1/tasks/{task_id}/delivery` 更新任务的 delivery status。请求包含
+`expected_version` 和目标状态。服务端在事务中校验状态转移、更新任务版本、写入
+`task.delivery_status_changed` 事件并返回最新任务。
+
+只有 workflow status 为 `review` 或 `completed` 的任务可以进入 `proposed`。后续状态遵循
+`proposed -> approved -> merging -> merged`。`merging` 可以进入 `merge_failed`，失败后允许
+重试 `merging` 或进入 `rejected`。重复状态更新和非法转移都会返回冲突，不能产生重复事件。
+
+`POST /api/v1/tasks/{task_id}/merge` 执行交付操作。请求包含 `expected_version` 和
+`worktree_id`。服务必须验证 Worktree 属于任务、没有活动 Run、源分支与数据库记录一致，且
+项目 checkout 和源 Worktree 都没有未提交修改。合并使用 `git merge --no-ff --no-edit`，冲突
+时执行 `git merge --abort` 并把 delivery status 设为 `merge_failed`。
+`main`、`master` 和 `trunk` 是默认受保护的目标分支。请求可以添加
+`allow_protected_branch: true` 显式确认此类 merge，缺少确认时服务返回冲突且不执行 Git 操作。
+
+`POST /api/v1/worktrees/{worktree_id}/cleanup` 是合并后的显式清理入口。服务在版本号和活动
+Run 检查通过后调用 Git worktree remove，默认拒绝 dirty Worktree，force 只绕过 dirty 检查。
+`POST /api/v1/projects/{project_id}/push` 显式推送项目当前分支或请求指定的分支。推送前必须
+检查项目 checkout 干净，推送失败不会自动改变 delivery status，也不会自动删除 Worktree。请求
+包含 `retries` 时服务最多重试五次，推送到受保护分支仍需
+`allow_protected_branch: true` 显式确认。
+
+### 9.4 合并策略
+
+Project 和 Task 都可以配置策略。
+
+```text
+manual
+auto_after_tests
+auto_after_review
+coordinator_decides
+```
+
+Task 的策略覆盖 Project 默认值。协调 Bot 可以提出批准建议，但最终是否执行由策略和权限
+共同决定。
+
+### 9.5 状态机不变量
+
+- 依赖未达到 `completed` 时，Task 不能进入 `dispatching`
+- 一个 Task 默认只能有一个 active Run
+- 一个 active Run 只能绑定一个 Worktree
+- Worker 只能把自己的 Run 报告为需要审查，不能直接批准交付
+- 只有协调 Bot 或具备权限的用户可以分派、取消、批准和合并
+- 所有状态转移都必须在数据库事务中校验并记录事件
+- 重复 request ID 不得产生重复状态转移或重复副作用
+- 失去客户端连接不会自动停止 Run
+- Host 重启后，未结算 Run 进入恢复流程，不能被默认为完成
+- `completed` 表示工作流结果被接受，`merged` 只表示交付已经进入目标分支
+
+## 10. Worktree 生命周期
+
+```text
+created
+  ↓
+provisioning
+  ↓
+ready
+  ↓
+active
+  ├── run finished → review
+  ├── run cancelled → retained
+  └── cleanup approved → removing
+
+removing
+  ├── Git 删除成功 → removed
+  └── 删除失败 → retained_with_error
+```
+
+删除 worktree 不得因为客户端断线而执行。`POST /api/v1/worktrees/{worktree_id}/cleanup`
+是显式清理入口，与 remove 操作共享版本号和 force 参数。默认拒绝 dirty Worktree，force 只绕过
+未提交修改检查，仍然拒绝活动 Run。
+
+当前实现会拒绝仍有 queued、starting、running、
+waiting_user 或 cancel_requested Run 的 worktree。清理动作还需要确认 worktree 没有未保存的
+用户修改，除非显式使用 force。用户可以选择保留 worktree 并解除 AgentD 管理。
+
+`worktree.created` 和 `worktree.status_changed` 事件只包含 Worktree ID、项目和任务 ID、分支、
+状态、版本号及时间字段。事件不包含 Host 上的绝对路径。清理完成后产生的
+`worktree.status_changed` 事件可以通过事件游标重放，客户端应据此更新 Worktree 状态。
+
+## 11. 项目控制工具
+
+协调 Bot 和 Worker Bot 通过 MCP 获得项目范围内的工具。
+
+```text
+project.read
+bot.list
+task.list
+task.create
+task.assign
+task.update
+task.add_dependency
+project.schedule
+message.send
+artifact.publish
+worktree.diff
+run.status
+run.request_input
+human.ask
+```
+
+高权限工具，例如合并、推送、删除 worktree、修改远程 Host 或读取 secret，必须额外声明
+scope。工具列表隐藏不等于权限检查，Host handler 必须在执行时再次检查。
+
+### 11.1 项目编排和 Coordinator 调度
+
+`task_dependencies` 保存项目内的有向依赖边。添加依赖时服务端在同一个 SQLite 事务中验证
+任务归属、拒绝自依赖和环路，并记录 `task.dependency_added` 事件。任务进入 `ready` 和
+Coordinator 调度都再次检查依赖，只有所有依赖处于 `completed` 或 `archived` 才能继续。
+
+`project.schedule` command 需要 `project_id` 和 `coordinator_bot_id`，并使用调用方的 request ID
+保存 receipt。Coordinator Bot 由 Bot 的 `role == "coordinator"` 标识。调度器只处理 ready 任务，
+`task.assign` 使用任务版本号设置或清除 Worker Bot。调度器要求任务已经分配 Worker Bot，原子地把任务推进到 `dispatching` 并创建一个 queued Run。已有
+active Run、没有 assignee 或依赖未完成的任务进入 `blocked`，不会创建第二个 Run。Run 启动时
+任务进入 `running`，进程正常结束进入 `review`，失败进入 `failed`。
+
+## 12. Rust workspace 规划
+
+```text
+crates/
+├── protocol       # HTTP、WebSocket、版本化 DTO
+├── domain         # Project、Bot、Task、Run 和状态机
+├── storage        # SQLite、迁移、事件和 outbox
+├── adapters       # Codex、Claude、OpenCode、Agy 和 custom CLI
+├── execution      # 进程、PTY、日志和恢复
+├── worktrees      # Git worktree 和分支生命周期
+├── orchestration  # 协调 Bot、任务图和项目工具
+├── remote         # 配对、远程连接、重连和事件同步
+├── server         # Axum API、WebSocket 和静态资源
+└── cli            # agentd 命令行
+```
+
+第一版可以使用 Tokio、Axum、Serde、SQLite 和 Git 命令行。只有在实际性能或能力需求出现
+时才引入更重的基础设施。
+
+## 13. 验证计划
+
+实现顺序建议如下。
+
+1. 领域模型和 Task 状态机纯单元测试
+2. SQLite 迁移、事件、receipt 和 outbox
+3. 本地 custom CLI 的 PTY Run
+4. Codex、Claude、OpenCode、Agy 适配器探测和启动
+5. Git worktree 生命周期
+6. HTTP 命令 API 和 WebSocket 事件重放
+7. 配对、scope 和撤销
+8. 两个本机 agentd 实例的远程集成测试
+9. Tailscale Serve 下的手工连通性验证
+
+需要覆盖的故障场景包括：
+
+- 客户端在命令确认后立即断线
+- 同一个 request ID 重复发送
+- WebSocket 断线后从旧 seq 重连
+- 事件窗口已无法覆盖请求的 seq
+- Agent 进程退出但 Run 状态未结算
+- Git worktree 创建中途失败
+- 远程 Host 重启
+- 配对 token 过期或重复使用
+- 权限撤销后已有连接仍然存活
+- 文件内容 hash 冲突
+
+## 14. 参考资料
+
+- [Orca 文档](https://orca.dev/docs)
+- [Orca SSH worktrees](https://orca.dev/docs/ssh)
+- [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve)
+- [Tailscale 机器共享](https://tailscale.com/docs/features/sharing)
+- [T3 Code architecture](https://github.com/livemapai/t3code/blob/livemap/docs/internals/01_architecture.md)

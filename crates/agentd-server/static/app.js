@@ -1,0 +1,1267 @@
+(() => {
+  'use strict';
+
+  const STORAGE_KEY = 'agentd.web.hosts.v1';
+  const ACTIVE_HOST_KEY = 'agentd.web.active_host.v1';
+  const ACTIVE_PROJECT_KEY = 'agentd.web.active_project.v1';
+  const SCOPES = ['host:read', 'project:read', 'project:write', 'task:write', 'run:control', 'terminal:operate', 'file:read', 'file:write'];
+
+  const $ = (id) => document.getElementById(id);
+  const state = {
+    hosts: loadHosts(),
+    activeHostId: localStorage.getItem(ACTIVE_HOST_KEY) || 'local',
+    activeProjectId: localStorage.getItem(ACTIVE_PROJECT_KEY) || null,
+    data: null,
+    hello: null,
+    loading: false,
+    timer: null,
+    eventSocket: null,
+    eventHostId: null,
+    eventReconnectTimer: null,
+    eventCursor: 0,
+    eventReconnectAttempts: 0,
+    refreshTimer: null,
+    terminalSocket: null,
+    terminalRunId: null,
+    terminalAfter: 0,
+    terminalShouldReconnect: false,
+    terminalReconnectTimer: null,
+    terminalDecoder: new TextDecoder(),
+    chatRunId: null,
+    chatMessageIds: new Set(),
+    chatSourceSequences: new Set(),
+    chatLiveAgent: null,
+    chatHistoryCursor: null,
+    chatHistoryHasMore: false,
+    chatSearch: '',
+    chatHistoryLoading: false,
+    chatUnreadCount: 0,
+    filesPath: '',
+    filesProjectId: null,
+    filesEntries: [],
+    activeFilePath: null,
+    activeFileHash: null,
+    selectedFilePaths: new Set(),
+  };
+
+  function defaultHost() {
+    return { id: 'local', name: '本机 Host', url: window.location.origin, token: '', clientId: '', online: false };
+  }
+
+  function loadHosts() {
+    try {
+      const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
+      const hosts = Array.isArray(stored) ? stored.filter((host) => host && host.id && host.url) : [];
+      if (!hosts.some((host) => host.id === 'local')) hosts.unshift(defaultHost());
+      return hosts;
+    } catch (_) {
+      return [defaultHost()];
+    }
+  }
+
+  function saveState() {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state.hosts));
+    localStorage.setItem(ACTIVE_HOST_KEY, state.activeHostId);
+    if (state.activeProjectId) localStorage.setItem(ACTIVE_PROJECT_KEY, state.activeProjectId);
+  }
+
+  function normalizeBaseUrl(raw) {
+    const url = new URL(raw.trim());
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('主机地址必须使用 HTTP 或 HTTPS');
+    url.hash = '';
+    url.search = '';
+    let value = url.toString().replace(/\/$/, '');
+    if (value.endsWith('/api/v1')) value = value.slice(0, -7);
+    return value;
+  }
+
+  function parseInvitation(raw) {
+    const url = new URL(raw.trim());
+    const token = url.hash ? url.hash.slice(1) : '';
+    url.hash = '';
+    return { baseUrl: normalizeBaseUrl(url.toString()), bootstrapToken: token };
+  }
+
+  function apiUrl(host, path) {
+    return `${host.url.replace(/\/$/, '')}/api/v1${path}`;
+  }
+
+  async function request(host, path, options = {}) {
+    const headers = new Headers(options.headers || {});
+    if (host.token) headers.set('Authorization', `Bearer ${host.token}`);
+    if (options.body !== undefined && !headers.has('content-type')) headers.set('content-type', 'application/json');
+    const response = await fetch(apiUrl(host, path), { ...options, headers });
+    const text = await response.text();
+    let body = null;
+    if (text) {
+      try { body = JSON.parse(text); } catch (_) { body = text; }
+    }
+    if (!response.ok) {
+      const message = body && typeof body === 'object' && body.error ? body.error : `${response.status} ${response.statusText}`;
+      const error = new Error(message);
+      error.status = response.status;
+      throw error;
+    }
+    return body;
+  }
+
+  async function exchangePairing(baseUrl, bootstrapToken, name) {
+    const response = await fetch(`${baseUrl.replace(/\/$/, '')}/api/v1/pair/exchange`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ protocol: 1, bootstrap_token: bootstrapToken, client_name: name, requested_scopes: SCOPES }),
+    });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(body.error || '配对失败');
+    return body;
+  }
+
+  async function pairLocal(host) {
+    const response = await fetch(apiUrl(host, '/pair/create'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ client_name: 'agentd-web', requested_scopes: SCOPES, expires_in_secs: 300 }),
+    });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(body.error || '本机配对失败，请手动填写 Bearer Token');
+    const invitation = parseInvitation(body.invitation);
+    const exchanged = await exchangePairing(invitation.baseUrl, invitation.bootstrapToken, 'agentd-web');
+    host.url = invitation.baseUrl;
+    host.token = exchanged.refresh_token;
+    host.clientId = exchanged.client_id;
+    host.grantedScopes = exchanged.granted_scopes || [];
+    saveState();
+  }
+
+  function activeHost() {
+    return state.hosts.find((host) => host.id === state.activeHostId) || state.hosts[0];
+  }
+
+  function hasGrantedScope(scope) {
+    const scopes = activeHost()?.grantedScopes;
+    return !Array.isArray(scopes) || scopes.includes(scope);
+  }
+
+  function canWriteFiles() {
+    return hasGrantedScope('file:write');
+  }
+
+  function showNotice(message, error = false) {
+    const notice = $('notice');
+    notice.hidden = !message;
+    notice.textContent = message || '';
+    notice.classList.toggle('error', error);
+  }
+
+  function setConnection(status, error = false) {
+    const element = $('connection-state');
+    element.textContent = status;
+    element.className = `status-pill ${error ? 'error' : status === '已连接' ? 'ok' : ''}`;
+  }
+
+  function escapeHtml(value) {
+    return String(value ?? '').replace(/[&<>'"]/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[character]));
+  }
+
+  function renderHosts() {
+    const select = $('host-select');
+    const list = $('host-list');
+    select.innerHTML = state.hosts.map((host) => `<option value="${escapeHtml(host.id)}">${escapeHtml(host.name)}</option>`).join('');
+    select.value = state.activeHostId;
+    list.innerHTML = state.hosts.map((host) => `<div class="host-item ${host.id === state.activeHostId ? 'active' : ''}" data-host-id="${escapeHtml(host.id)}"><div><strong>${escapeHtml(host.name)}</strong><small>${escapeHtml(host.url)}</small></div><span class="host-actions"><span class="host-dot ${host.online ? 'ok' : host.error ? 'error' : ''}"></span>${host.id !== 'local' ? `<button class="host-action" data-host-action="retry" data-host-id="${escapeHtml(host.id)}" title="重新连接" type="button">↻</button><button class="host-action danger" data-host-action="remove" data-host-id="${escapeHtml(host.id)}" title="从浏览器移除" type="button">×</button>` : ''}</span></div>`).join('');
+    list.querySelectorAll('.host-item').forEach((item) => item.addEventListener('click', (event) => {
+      const action = event.target.closest('[data-host-action]');
+      if (action) {
+        event.stopPropagation();
+        if (action.dataset.hostAction === 'retry') retryHost(action.dataset.hostId);
+        if (action.dataset.hostAction === 'remove') removeHost(action.dataset.hostId);
+        return;
+      }
+      switchHost(item.dataset.hostId);
+    }));
+  }
+
+  function renderHostSummary() {
+    const host = state.hello || state.data?.host;
+    $('host-summary').innerHTML = host ? `<span class="eyebrow">主机信息</span><h3>${escapeHtml(host.name)}</h3><p>${escapeHtml(host.hostname)} · ${escapeHtml(host.platform)}</p><p class="muted">ID ${escapeHtml(host.id)}</p>` : '<p class="no-data">连接主机后显示主机信息。</p>';
+  }
+
+  function selectedProject() {
+    return state.data?.projects?.find((project) => project.id === state.activeProjectId) || state.data?.projects?.[0] || null;
+  }
+
+  function renderProjects() {
+    const projects = state.data?.projects || [];
+    const select = $('project-select');
+    select.innerHTML = projects.map((project) => `<option value="${escapeHtml(project.id)}">${escapeHtml(project.name)}</option>`).join('');
+    $('project-list').innerHTML = projects.length ? projects.map((project) => `<div class="project-item ${project.id === state.activeProjectId ? 'active' : ''}" data-project-id="${escapeHtml(project.id)}"><strong>${escapeHtml(project.name)}</strong><small>${escapeHtml(project.root_path)}</small></div>`).join('') : '<p class="no-data">暂无项目</p>';
+    $('project-list').querySelectorAll('[data-project-id]').forEach((item) => item.addEventListener('click', () => selectProject(item.dataset.projectId)));
+    const project = selectedProject();
+    state.activeProjectId = project?.id || null;
+    select.value = state.activeProjectId || '';
+    $('empty-state').hidden = projects.length > 0;
+    $('workspace').hidden = projects.length === 0;
+    if (project) renderWorkspace(project);
+    saveState();
+  }
+
+  function selectProject(projectId) {
+    state.activeProjectId = projectId;
+    saveState();
+    renderProjects();
+  }
+
+  function renderWorkspace(project) {
+    const bots = (state.data.bots || []).filter((bot) => bot.project_id === project.id);
+    const tasks = (state.data.tasks || []).filter((task) => task.project_id === project.id);
+    $('project-name').textContent = project.name;
+    $('project-path').textContent = project.root_path;
+    $('project-stats').innerHTML = `<div><strong>${bots.length}</strong><small>Bots</small></div><div><strong>${tasks.length}</strong><small>任务</small></div><div><strong>${(state.data.runs || []).filter((run) => run.project_id === project.id).length}</strong><small>Runs</small></div>`;
+    $('bots-list').innerHTML = bots.length ? bots.map((bot) => `<article class="resource-card"><strong>${escapeHtml(bot.name)}</strong><small>${escapeHtml(bot.role)}</small><span class="tag">${escapeHtml(bot.agent_kind)}</span></article>`).join('') : '<p class="no-data">还没有 Bot，先添加一个角色。</p>';
+    $('task-assignee').innerHTML = `<option value="">未分配</option>${bots.map((bot) => `<option value="${escapeHtml(bot.id)}">${escapeHtml(bot.name)} · ${escapeHtml(bot.role)}</option>`).join('')}`;
+    $('tasks-list').innerHTML = tasks.length ? tasks.map(renderTask).join('') : '<p class="no-data">还没有任务，创建一个任务开始协作。</p>';
+    renderWorktrees(project, tasks);
+    renderRuns(project, tasks, bots);
+    renderArtifacts(project, tasks);
+    renderEvents();
+    if (state.filesProjectId !== project.id) {
+      state.filesProjectId = project.id;
+      state.filesPath = '';
+      state.activeFilePath = null;
+      state.activeFileHash = null;
+      state.selectedFilePaths = new Set();
+      $('file-editor').value = '';
+      $('file-editor').disabled = true;
+      $('file-save-button').disabled = true;
+      $('file-delete-button').disabled = true;
+      $('file-editor-meta').textContent = '选择文件后可以查看和保存。';
+    }
+    loadProjectFiles();
+  }
+
+  function filePathJoin(directory, name) {
+    return directory ? `${directory}/${name}` : name;
+  }
+
+  function filePathFromInput(rawPath) {
+    const trimmed = rawPath.trim();
+    if (trimmed.startsWith('/') || !state.filesPath) return trimmed;
+    const prefix = `${state.filesPath}/`;
+    return trimmed === state.filesPath || trimmed.startsWith(prefix) ? trimmed : filePathJoin(state.filesPath, trimmed);
+  }
+
+  function renderFiles() {
+    const list = $('files-list');
+    const entries = state.filesEntries || [];
+    const parent = state.filesPath.includes('/') ? state.filesPath.slice(0, state.filesPath.lastIndexOf('/')) : '';
+    const rows = [];
+    if (state.filesPath) rows.push(`<button class="file-entry directory" data-file-kind="directory" data-file-path="${escapeHtml(parent)}"><strong>↩ ..</strong><small>返回上级目录</small></button>`);
+    rows.push(...entries.map((entry) => {
+      const path = filePathJoin(state.filesPath, entry.name);
+      const icon = entry.kind === 'directory' ? '▣' : '□';
+      const checkbox = entry.kind === 'file' ? `<input type="checkbox" data-file-select="${escapeHtml(path)}" ${state.selectedFilePaths.has(path) ? 'checked' : ''} aria-label="选择 ${escapeHtml(entry.name)}" />` : '';
+      return `<div class="file-entry ${entry.kind}" data-file-kind="${escapeHtml(entry.kind)}" data-file-path="${escapeHtml(path)}">${checkbox}<span><strong>${icon} ${escapeHtml(entry.name)}</strong><small>${entry.kind === 'directory' ? '目录' : formatBytes(entry.size_bytes)}</small></span></div>`;
+    }));
+    list.innerHTML = rows.length ? rows.join('') : '<p class="no-data">这个目录为空。</p>';
+    $('files-path').value = state.filesPath;
+    updateFileBatchControls();
+  }
+
+  function updateFileBatchControls() {
+    const disabled = state.selectedFilePaths.size === 0;
+    $('files-batch-delete-button').disabled = disabled || !canWriteFiles();
+    $('files-batch-copy-button').disabled = disabled || !canWriteFiles();
+    $('files-batch-move-button').disabled = disabled || !canWriteFiles();
+    $('directory-new-button').disabled = !canWriteFiles();
+    $('file-new-button').disabled = !canWriteFiles();
+    $('file-save-button').disabled = !state.activeFilePath || !canWriteFiles();
+    $('file-delete-button').disabled = !state.activeFilePath || !canWriteFiles();
+  }
+
+  async function loadProjectFiles(path = state.filesPath) {
+    const project = selectedProject();
+    if (!project) return;
+    try {
+      const requestedPath = path || '';
+      const query = new URLSearchParams();
+      if (requestedPath) query.set('path', requestedPath);
+      const suffix = query.toString() ? `?${query}` : '';
+      const response = await request(activeHost(), `/projects/${project.id}/files${suffix}`);
+      const nextPath = response.path || '';
+      if (state.filesPath !== nextPath) state.selectedFilePaths = new Set();
+      state.filesPath = nextPath;
+      state.filesEntries = response.entries || [];
+      renderFiles();
+    } catch (error) {
+      $('files-list').innerHTML = `<p class="no-data">文件加载失败：${escapeHtml(error.message)}</p>`;
+    }
+  }
+
+  async function openProjectFile(path) {
+    const project = selectedProject();
+    if (!project) return;
+    try {
+      const encodedPath = path.split('/').map(encodeURIComponent).join('/');
+      const response = await request(activeHost(), `/projects/${project.id}/files/${encodedPath}`);
+      state.activeFilePath = response.path;
+      state.activeFileHash = response.sha256;
+      $('file-editor').value = response.content;
+      $('file-editor').disabled = !canWriteFiles();
+      $('file-save-button').disabled = !canWriteFiles();
+      $('file-delete-button').disabled = !canWriteFiles();
+      $('file-editor-meta').textContent = `${response.path} · ${formatBytes(response.size_bytes)} · ${response.sha256.slice(0, 12)}`;
+    } catch (error) { showNotice(`文件读取失败：${error.message}`, true); }
+  }
+
+  async function saveProjectFile() {
+    const project = selectedProject();
+    if (!project || !state.activeFilePath) return;
+    try {
+      const encodedPath = state.activeFilePath.split('/').map(encodeURIComponent).join('/');
+      const response = await request(activeHost(), `/projects/${project.id}/files/${encodedPath}`, {
+        method: 'PUT',
+        body: JSON.stringify({ content: $('file-editor').value, expected_hash: state.activeFileHash }),
+      });
+      state.activeFileHash = response.sha256;
+      $('file-editor-meta').textContent = `${response.path} · ${formatBytes(response.size_bytes)} · ${response.sha256.slice(0, 12)}`;
+      await loadProjectFiles(state.filesPath);
+      showNotice('文件已保存');
+    } catch (error) { showNotice(`文件保存失败：${error.message}`, true); }
+  }
+
+  async function createProjectFile() {
+    const project = selectedProject();
+    if (!project) return;
+    const suggested = state.filesPath ? `${state.filesPath}/` : '';
+    const rawPath = window.prompt('输入项目内相对文件路径', suggested);
+    if (!rawPath || !rawPath.trim()) return;
+    const path = filePathFromInput(rawPath);
+    try {
+      const encodedPath = path.split('/').map(encodeURIComponent).join('/');
+      await request(activeHost(), `/projects/${project.id}/files/${encodedPath}`, {
+        method: 'PUT',
+        body: JSON.stringify({ content: '', expected_hash: null }),
+      });
+      state.filesPath = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
+      await loadProjectFiles(state.filesPath);
+      await openProjectFile(path);
+      showNotice('文件已创建');
+    } catch (error) { showNotice(`文件创建失败：${error.message}`, true); }
+  }
+
+  async function createProjectDirectory() {
+    const project = selectedProject();
+    if (!project) return;
+    const suggested = state.filesPath ? `${state.filesPath}/` : '';
+    const rawPath = window.prompt('输入项目内相对目录路径', suggested);
+    if (!rawPath || !rawPath.trim()) return;
+    const path = filePathFromInput(rawPath);
+    try {
+      await request(activeHost(), `/projects/${project.id}/directories`, {
+        method: 'POST',
+        body: JSON.stringify({ path }),
+      });
+      await loadProjectFiles(state.filesPath);
+      showNotice('目录已创建');
+    } catch (error) { showNotice(`目录创建失败：${error.message}`, true); }
+  }
+
+  async function batchDeleteProjectFiles() {
+    const project = selectedProject();
+    const paths = [...state.selectedFilePaths];
+    if (!project || !paths.length || !window.confirm(`删除选中的 ${paths.length} 个文件？`)) return;
+    try {
+      await request(activeHost(), `/projects/${project.id}/files/batch-delete`, {
+        method: 'POST',
+        body: JSON.stringify({ files: paths.map((path) => ({ path, expected_hash: null })) }),
+      });
+      state.selectedFilePaths = new Set();
+      await loadProjectFiles(state.filesPath);
+      showNotice('文件已批量删除');
+    } catch (error) { showNotice(`批量删除失败：${error.message}`, true); }
+  }
+
+  async function batchTransferProjectFiles(moveFiles) {
+    const project = selectedProject();
+    const paths = [...state.selectedFilePaths];
+    if (!project || !paths.length) return;
+    const operation = moveFiles ? '移动' : '复制';
+    const rawDirectory = window.prompt(`输入批量${operation}的目标目录，留空表示项目根目录`, state.filesPath);
+    if (rawDirectory === null) return;
+    const destinationDirectory = rawDirectory.trim() ? filePathFromInput(rawDirectory) : '';
+    const files = paths.map((source) => {
+      const name = source.slice(source.lastIndexOf('/') + 1);
+      return { source, destination: filePathJoin(destinationDirectory, name), expected_hash: null };
+    });
+    if (!window.confirm(`${operation}选中的 ${paths.length} 个文件到 ${destinationDirectory || '项目根目录'}？`)) return;
+    try {
+      await request(activeHost(), `/projects/${project.id}/files/${moveFiles ? 'batch-move' : 'batch-copy'}`, {
+        method: 'POST',
+        body: JSON.stringify({ files }),
+      });
+      state.selectedFilePaths = new Set();
+      await loadProjectFiles(state.filesPath);
+      showNotice(`文件已批量${operation}`);
+    } catch (error) { showNotice(`批量${operation}失败：${error.message}`, true); }
+  }
+
+  async function deleteProjectFile() {
+    const project = selectedProject();
+    if (!project || !state.activeFilePath || !window.confirm(`删除 ${state.activeFilePath}？`)) return;
+    try {
+      const encodedPath = state.activeFilePath.split('/').map(encodeURIComponent).join('/');
+      await request(activeHost(), `/projects/${project.id}/files/${encodedPath}`, {
+        method: 'DELETE',
+        body: JSON.stringify({ expected_hash: state.activeFileHash }),
+      });
+      const directory = state.activeFilePath.includes('/') ? state.activeFilePath.slice(0, state.activeFilePath.lastIndexOf('/')) : '';
+      state.activeFilePath = null;
+      state.activeFileHash = null;
+      $('file-editor').value = '';
+      $('file-editor').disabled = true;
+      $('file-save-button').disabled = true;
+      $('file-delete-button').disabled = true;
+      $('file-editor-meta').textContent = '选择文件后可以查看和保存。';
+      await loadProjectFiles(directory);
+      showNotice('文件已删除');
+    } catch (error) { showNotice(`文件删除失败：${error.message}`, true); }
+  }
+
+  function renderTask(task) {
+    const bot = (state.data.bots || []).find((item) => item.id === task.assignee_bot_id);
+    const workflowNext = { backlog: 'ready', ready: 'dispatching', running: 'review', review: 'completed', failed: 'ready', completed: 'archived' }[task.status];
+    const deliveryNext = { none: 'proposed', proposed: 'approved', merge_failed: 'merging' }[task.delivery_status];
+    return `<article class="task-row"><div class="task-row-main"><strong>${escapeHtml(task.title)}</strong><small>${escapeHtml(task.description || '没有描述')} · ${bot ? `分配给 ${escapeHtml(bot.name)}` : '未分配'}</small></div><div class="task-row-actions"><span class="task-status ${escapeHtml(task.status)}">${escapeHtml(task.status)}</span><span class="delivery-status ${escapeHtml(task.delivery_status)}">${escapeHtml(task.delivery_status)}</span>${workflowNext ? `<button class="button ghost small" data-action="task-status" data-id="${escapeHtml(task.id)}" data-next="${workflowNext}">${escapeHtml(workflowNext)}</button>` : ''}${deliveryNext ? `<button class="button ghost small" data-action="delivery-status" data-id="${escapeHtml(task.id)}" data-next="${deliveryNext}">${escapeHtml(deliveryNext)}</button>` : ''}</div></article>`;
+  }
+
+  function renderEvents() {
+    const events = state.data?.events || [];
+    const filter = ($('event-filter')?.value || '').trim().toLowerCase();
+    const visibleEvents = filter
+      ? events.filter((event) => `${event.name} ${event.entity_type} ${event.entity_id}`.toLowerCase().includes(filter))
+      : events;
+    $('event-cursor').textContent = `序列 ${state.data?.last_event_seq || 0}`;
+    $('events-list').innerHTML = visibleEvents.length ? visibleEvents.slice(-30).reverse().map((event) => `<div class="event-row"><div><strong>${escapeHtml(event.name)}</strong><div class="muted">${escapeHtml(event.entity_type)} · ${escapeHtml(event.entity_id)}</div></div><small>#${escapeHtml(event.sequence)}</small></div>`).join('') : `<p class="no-data">${filter ? '没有匹配的事件。' : '暂无事件。'}</p>`;
+  }
+
+  function renderWorktrees(project, tasks) {
+    const worktrees = (state.data.worktrees || []).filter((worktree) => worktree.project_id === project.id);
+    $('worktree-task').innerHTML = `<option value="">不关联任务</option>${tasks.map((task) => `<option value="${escapeHtml(task.id)}">${escapeHtml(task.title)}</option>`).join('')}`;
+    $('run-worktree').innerHTML = `<option value="">使用项目目录</option>${worktrees.filter((worktree) => !['removed', 'removing', 'provisioning'].includes(worktree.status)).map((worktree) => `<option value="${escapeHtml(worktree.id)}">${escapeHtml(worktree.branch)} · ${escapeHtml(worktree.status)}</option>`).join('')}`;
+    $('worktrees-list').innerHTML = worktrees.length ? worktrees.map((worktree) => `<article class="resource-card"><strong>${escapeHtml(worktree.branch)}</strong><small>${escapeHtml(worktree.status)} · version ${escapeHtml(worktree.version)}</small><div class="artifact-meta">${escapeHtml(worktree.path)}</div><div class="resource-card-actions"><button class="button ghost" data-action="worktree-status" data-id="${escapeHtml(worktree.id)}">检查状态</button>${!['removed', 'removing'].includes(worktree.status) ? `<button class="button ghost" data-action="cleanup-worktree" data-id="${escapeHtml(worktree.id)}" data-force="false">清理</button><button class="button ghost" data-action="cleanup-worktree" data-id="${escapeHtml(worktree.id)}" data-force="true">强制清理</button>` : ''}</div></article>`).join('') : '<p class="no-data">还没有 Worktree。</p>';
+  }
+
+  function renderRuns(project, tasks, bots) {
+    const runs = (state.data.runs || []).filter((run) => run.project_id === project.id);
+    $('run-task').innerHTML = tasks.length ? tasks.map((task) => `<option value="${escapeHtml(task.id)}">${escapeHtml(task.title)}</option>`).join('') : '<option value="">先创建任务</option>';
+    $('run-bot').innerHTML = bots.length ? bots.map((bot) => `<option value="${escapeHtml(bot.id)}">${escapeHtml(bot.name)} · ${escapeHtml(bot.role)}</option>`).join('') : '<option value="">先创建 Bot</option>';
+    const terminalSelect = $('terminal-run-select');
+    const currentTerminalRun = terminalSelect.value;
+    terminalSelect.innerHTML = `<option value="">选择一个 Run</option>${runs.map((run) => {
+      const task = tasks.find((item) => item.id === run.task_id);
+      return `<option value="${escapeHtml(run.id)}">${escapeHtml(task?.title || run.task_id)} · ${escapeHtml(run.status)}</option>`;
+    }).join('')}`;
+    if (runs.some((run) => run.id === currentTerminalRun)) terminalSelect.value = currentTerminalRun;
+    $('runs-list').innerHTML = runs.length ? runs.slice().reverse().map((run) => {
+      const task = tasks.find((item) => item.id === run.task_id);
+      const bot = bots.find((item) => item.id === run.bot_id);
+      const canStart = run.status === 'queued';
+      const canStop = Boolean(run.process_id) && ['starting', 'running', 'waiting_user', 'cancel_requested'].includes(run.status);
+      const canRestart = ['completed', 'failed', 'cancelled'].includes(run.status);
+      const unread = Number(state.data?.unread_counts?.[run.id] || 0);
+      return `<article class="task-row" data-run-id="${escapeHtml(run.id)}"><div class="task-row-main"><strong>${escapeHtml(task?.title || run.task_id)}</strong><small>${escapeHtml(bot?.name || run.bot_id)} · ${escapeHtml(run.agent_kind)}${run.worktree_path ? ` · ${escapeHtml(run.worktree_path)}` : ''}</small></div><div class="task-row-actions"><span class="task-status ${escapeHtml(run.status)}">${escapeHtml(run.status)}</span>${unread ? `<span class="run-unread" title="未读 Agent 消息">未读 ${unread}</span>` : ''}${run.process_id ? `<button class="button ghost small" data-action="terminal-run" data-id="${escapeHtml(run.id)}">终端</button><button class="button ghost small" data-action="run-log" data-id="${escapeHtml(run.id)}">日志</button>` : ''}${canStart ? `<button class="button ghost small" data-action="start-run" data-id="${escapeHtml(run.id)}">启动</button>` : ''}${canStop ? `<button class="button ghost small" data-action="stop-run" data-id="${escapeHtml(run.id)}">停止</button>` : ''}${canRestart ? `<button class="button ghost small" data-action="restart-run" data-id="${escapeHtml(run.id)}">重启</button>` : ''}</div></article>`;
+    }).join('') : '<p class="no-data">还没有 Run。</p>';
+  }
+
+  function renderArtifacts(project, tasks) {
+    const artifacts = (state.data.artifacts || []).filter((artifact) => artifact.project_id === project.id);
+    $('artifact-task').innerHTML = `<option value="">不关联任务</option>${tasks.map((task) => `<option value="${escapeHtml(task.id)}">${escapeHtml(task.title)}</option>`).join('')}`;
+    $('artifacts-list').innerHTML = artifacts.length ? artifacts.slice().reverse().map((artifact) => `<article class="resource-card"><strong>${escapeHtml(artifact.kind)}</strong><div class="artifact-meta">${escapeHtml(artifact.mime_type || 'application/octet-stream')} · ${escapeHtml(formatBytes(artifact.size_bytes))}</div><div class="artifact-meta">${escapeHtml(artifact.sha256 || '无 hash')}</div><div class="resource-card-actions"><button class="button ghost" data-action="download-artifact" data-id="${escapeHtml(artifact.id)}">下载</button><button class="button ghost" data-action="import-artifact" data-id="${escapeHtml(artifact.id)}">导入项目</button><button class="button ghost" data-action="delete-artifact" data-id="${escapeHtml(artifact.id)}">删除</button></div></article>`).join('') : '<p class="no-data">还没有 Artifact。</p>';
+  }
+
+  function formatBytes(bytes) {
+    const size = Number(bytes || 0);
+    if (size < 1024) return `${size} B`;
+    if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KiB`;
+    return `${(size / (1024 * 1024)).toFixed(1)} MiB`;
+  }
+
+  async function loadHost() {
+    const host = activeHost();
+    if (!host) return;
+    state.loading = true;
+    setConnection('连接中');
+    showNotice('');
+    renderHosts();
+    try {
+      state.hello = await request(host, '/hello');
+      if (!host.token && host.id === 'local') await pairLocal(host);
+      if (host.clientId) {
+        const connection = await request(host, '/connect', {
+          method: 'POST',
+          body: JSON.stringify({ protocol: 1, client_id: host.clientId, last_event_seq: state.eventCursor || 0, requested_scopes: [] }),
+        });
+        host.grantedScopes = connection.granted_scopes || [];
+      }
+      state.data = await request(host, '/snapshot');
+      host.online = true;
+      host.error = false;
+      if (!state.activeProjectId || !(state.data.projects || []).some((project) => project.id === state.activeProjectId)) state.activeProjectId = state.data.projects?.[0]?.id || null;
+      setConnection('已连接');
+      renderHosts();
+      renderHostSummary();
+      renderProjects();
+      await ensureEventStream();
+    } catch (error) {
+      host.online = false;
+      host.error = true;
+      setConnection('连接失败', true);
+      renderHosts();
+      renderHostSummary();
+      closeEventStream();
+      closeTerminal();
+      state.chatRunId = null;
+      clearChat('连接主机后加载对话。');
+      showNotice(error.message, true);
+    } finally {
+      state.loading = false;
+    }
+  }
+
+  async function switchHost(id) {
+    if (!state.hosts.some((host) => host.id === id)) return;
+    state.activeHostId = id;
+    state.activeProjectId = null;
+    closeEventStream();
+    closeTerminal();
+    state.chatRunId = null;
+    clearChat('选择一个 Run，开始和 Agent 对话。');
+    saveState();
+    await loadHost();
+  }
+
+  async function retryHost(id) {
+    if (!state.hosts.some((host) => host.id === id)) return;
+    if (state.activeHostId !== id) {
+      await switchHost(id);
+      return;
+    }
+    await loadHost();
+  }
+
+  async function removeHost(id) {
+    if (id === 'local' || !state.hosts.some((host) => host.id === id)) return;
+    if (!window.confirm('从当前浏览器移除这个 Host？远程 Host 上的凭据不会被撤销。')) return;
+    const wasActive = state.activeHostId === id;
+    state.hosts = state.hosts.filter((host) => host.id !== id);
+    if (wasActive) {
+      closeEventStream();
+      closeTerminal();
+      state.activeHostId = 'local';
+      state.activeProjectId = null;
+      clearChat('选择一个 Run，开始和 Agent 对话。');
+    }
+    saveState();
+    renderHosts();
+    if (wasActive) await loadHost();
+  }
+
+  async function createProject(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const values = Object.fromEntries(new FormData(form));
+    try {
+      await request(activeHost(), '/projects', { method: 'POST', body: JSON.stringify(values) });
+      $('project-dialog').close();
+      form.reset();
+      await loadHost();
+      showNotice('项目已创建');
+    } catch (error) { showNotice(error.message, true); }
+  }
+
+  async function createBot(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const project = selectedProject();
+    if (!project) return;
+    const values = Object.fromEntries(new FormData(form));
+    try {
+      await request(activeHost(), `/projects/${project.id}/bots`, { method: 'POST', body: JSON.stringify(values) });
+      form.reset();
+      form.hidden = true;
+      await loadHost();
+      showNotice('Bot 已加入项目群');
+    } catch (error) { showNotice(error.message, true); }
+  }
+
+  async function createTask(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const project = selectedProject();
+    if (!project) return;
+    const values = Object.fromEntries(new FormData(form));
+    if (!values.assignee_bot_id) values.assignee_bot_id = null;
+    try {
+      await request(activeHost(), `/projects/${project.id}/tasks`, { method: 'POST', body: JSON.stringify(values) });
+      form.reset();
+      form.hidden = true;
+      await loadHost();
+      showNotice('任务已创建');
+    } catch (error) { showNotice(error.message, true); }
+  }
+
+  async function createWorktree(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const project = selectedProject();
+    if (!project) return;
+    const values = Object.fromEntries(new FormData(form));
+    for (const key of ['task_id', 'branch', 'path', 'base_ref']) if (!values[key]) values[key] = null;
+    try {
+      await request(activeHost(), `/projects/${project.id}/worktrees`, { method: 'POST', body: JSON.stringify(values) });
+      form.reset();
+      form.hidden = true;
+      await loadHost();
+      showNotice('Worktree 已创建');
+    } catch (error) { showNotice(error.message, true); }
+  }
+
+  async function createRun(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const project = selectedProject();
+    if (!project) return;
+    const values = Object.fromEntries(new FormData(form));
+    for (const key of ['worktree_id', 'worktree_path']) if (!values[key]) values[key] = null;
+    try {
+      await request(activeHost(), `/projects/${project.id}/runs`, { method: 'POST', body: JSON.stringify(values) });
+      form.reset();
+      form.hidden = true;
+      await loadHost();
+      showNotice('Run 已创建');
+    } catch (error) { showNotice(error.message, true); }
+  }
+
+  async function uploadArtifact(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const project = selectedProject();
+    const values = Object.fromEntries(new FormData(form));
+    const file = values.file;
+    if (!project || !(file instanceof File) || !file.size) return showNotice('请选择要上传的文件', true);
+    const query = new URLSearchParams({ kind: values.kind || 'attachment' });
+    if (values.task_id) query.set('task_id', values.task_id);
+    try {
+      await request(activeHost(), `/projects/${project.id}/artifacts?${query}`, { method: 'POST', headers: { 'content-type': file.type || 'application/octet-stream' }, body: file });
+      form.reset();
+      await loadHost();
+      showNotice('Artifact 已上传');
+    } catch (error) { showNotice(error.message, true); }
+  }
+
+  async function cleanupWorktree(id, force) {
+    const worktree = state.data.worktrees.find((item) => item.id === id);
+    if (!worktree) return;
+    try {
+      await request(activeHost(), `/worktrees/${id}/cleanup`, { method: 'POST', body: JSON.stringify({ expected_version: worktree.version, force }) });
+      await loadHost();
+      showNotice('Worktree 已清理');
+    } catch (error) { showNotice(error.message, true); }
+  }
+
+  async function inspectWorktree(id) {
+    try {
+      const result = await request(activeHost(), `/worktrees/${id}/status`);
+      const git = result.git;
+      showNotice(git ? `${git.branch} · ${git.dirty ? '有未提交修改' : '干净'}` : 'Worktree 已移除');
+    } catch (error) { showNotice(error.message, true); }
+  }
+
+  async function startRun(id) {
+    try {
+      await request(activeHost(), `/runs/${id}/start-agent`, { method: 'POST', body: JSON.stringify({ command_override: null, args: [], task_prompt: null }) });
+      await loadHost();
+      showNotice('Run 已启动');
+    } catch (error) { showNotice(error.message, true); }
+  }
+
+  async function stopRun(id) {
+    try {
+      await request(activeHost(), `/runs/${id}/stop`, { method: 'POST' });
+      await loadHost();
+      showNotice('Run 已停止');
+    } catch (error) { showNotice(error.message, true); }
+  }
+
+  async function restartRun(id) {
+    try {
+      await request(activeHost(), `/runs/${id}/restart`, { method: 'POST', body: JSON.stringify({ command_override: null, args: [], task_prompt: null }) });
+      await loadHost();
+      showNotice('Run 已重启，新的 Run 已加入队列');
+    } catch (error) { showNotice(error.message, true); }
+  }
+
+  async function loadRunLog(id = $('terminal-run-select').value) {
+    if (!id) return showNotice('请选择一个 Run', true);
+    try {
+      const result = await request(activeHost(), `/runs/${id}/output`);
+      const decoder = new TextDecoder();
+      $('terminal-output').textContent = '';
+      appendTerminal(`[历史日志 · ${result.status}]\n`);
+      let history = '';
+      for (const chunk of result.chunks || []) {
+        const output = decoder.decode(new Uint8Array(chunk.data || []), { stream: true });
+        history += output;
+        appendTerminal(output);
+      }
+      const remainder = decoder.decode();
+      history += remainder;
+      appendTerminal(remainder);
+      $('terminal-run-select').value = id;
+      await loadRunMessages(id);
+      if (!state.chatMessageIds.size && history) {
+        appendChat('system', '这个 Run 的旧日志尚未转换为聊天消息');
+        const limit = 16000;
+        const visibleHistory = history.length > limit ? `（仅显示最后 ${limit} 个字符）\n${history.slice(-limit)}` : history;
+        appendChat('agent', visibleHistory);
+      }
+      appendChat('system', `已加载 Run 历史日志（${result.chunks?.length || 0} 个日志块）`);
+      showNotice(`已加载 ${result.chunks?.length || 0} 个日志块`);
+    } catch (error) { showNotice(`日志加载失败：${error.message}`, true); }
+  }
+
+  async function downloadArtifact(id) {
+    try {
+      const host = activeHost();
+      const response = await fetch(apiUrl(host, `/artifacts/${id}`), { headers: host.token ? { Authorization: `Bearer ${host.token}` } : {} });
+      if (!response.ok) throw new Error(`下载失败：${response.status}`);
+      const blob = await response.blob();
+      const artifact = state.data.artifacts.find((item) => item.id === id);
+      const anchor = document.createElement('a');
+      anchor.href = URL.createObjectURL(blob);
+      anchor.download = `${artifact?.kind || 'artifact'}-${id}`;
+      anchor.click();
+      URL.revokeObjectURL(anchor.href);
+    } catch (error) { showNotice(error.message, true); }
+  }
+
+  async function importArtifact(id) {
+    const relativePath = window.prompt('输入项目内相对路径，例如 reports/result.txt');
+    if (!relativePath) return;
+    try {
+      await request(activeHost(), `/artifacts/${id}/import`, { method: 'POST', body: JSON.stringify({ relative_path: relativePath, overwrite: false }) });
+      await loadHost();
+      showNotice('Artifact 已导入项目');
+    } catch (error) { showNotice(error.message, true); }
+  }
+
+  async function deleteArtifact(id) {
+    if (!window.confirm('删除这个 Artifact？')) return;
+    try {
+      await request(activeHost(), `/artifacts/${id}`, { method: 'DELETE' });
+      await loadHost();
+      showNotice('Artifact 已删除');
+    } catch (error) { showNotice(error.message, true); }
+  }
+
+  function websocketUrl(host, path) {
+    const url = new URL(host.url);
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${url.toString().replace(/\/$/, '')}/api/v1${path}`;
+  }
+
+  async function createWebSocketTicket(kind, runId = null) {
+    const response = await request(activeHost(), '/ws-tickets', { method: 'POST', body: JSON.stringify({ kind, run_id: runId }) });
+    return response.ticket;
+  }
+
+  function closeEventStream() {
+    if (state.eventReconnectTimer) window.clearTimeout(state.eventReconnectTimer);
+    state.eventReconnectTimer = null;
+    state.eventHostId = null;
+    if (state.eventSocket) state.eventSocket.close();
+    state.eventSocket = null;
+  }
+
+  function scheduleEventReconnect(host) {
+    if (state.eventReconnectTimer) window.clearTimeout(state.eventReconnectTimer);
+    const delay = Math.min(15000, 1000 * (2 ** Math.min(state.eventReconnectAttempts, 4)));
+    state.eventReconnectAttempts += 1;
+    state.eventReconnectTimer = window.setTimeout(() => {
+      state.eventReconnectTimer = null;
+      if (activeHost()?.id === host.id) ensureEventStream();
+    }, delay);
+  }
+
+  async function ensureEventStream() {
+    const host = activeHost();
+    if (!host || !state.data || (state.eventSocket && state.eventHostId === host.id && state.eventSocket.readyState < WebSocket.CLOSING)) return;
+    closeEventStream();
+    try {
+      const ticket = await createWebSocketTicket('events');
+      const after = Number(state.data.last_event_seq || 0);
+      const socket = new WebSocket(websocketUrl(host, `/events/ws?after=${after}&ticket=${encodeURIComponent(ticket)}`));
+      state.eventSocket = socket;
+      state.eventHostId = host.id;
+      state.eventCursor = after;
+      socket.onmessage = (message) => {
+        let packet;
+        try { packet = JSON.parse(message.data); } catch (_) { return; }
+        if (packet.type === 'event' && packet.event) {
+          state.eventCursor = packet.event.sequence;
+          state.data.last_event_seq = packet.event.sequence;
+          state.data.events = [...(state.data.events || []), packet.event].slice(-1024);
+          renderEvents();
+          scheduleSnapshotRefresh();
+          if (packet.event.name === 'message.created'
+            && state.chatRunId
+            && packet.event.payload?.run_id === state.chatRunId) {
+            loadRunMessages(state.chatRunId);
+          }
+        } else if (packet.type === 'events.snapshot_required') {
+          closeEventStream();
+          loadHost();
+        }
+      };
+      socket.onopen = () => { state.eventReconnectAttempts = 0; };
+      socket.onclose = () => {
+        if (state.eventSocket !== socket || state.eventHostId !== host.id) return;
+        state.eventSocket = null;
+        scheduleEventReconnect(host);
+      };
+      socket.onerror = () => socket.close();
+    } catch (error) {
+      showNotice(`事件流连接失败：${error.message}`, true);
+      scheduleEventReconnect(host);
+    }
+  }
+
+  function appendTerminal(text) {
+    if (!text) return;
+    const output = $('terminal-output');
+    output.textContent += text;
+    output.scrollTop = output.scrollHeight;
+  }
+
+  function appendChat(role, text) {
+    if (!text) return;
+    state.chatLiveAgent = null;
+    const messages = $('chat-messages');
+    messages.querySelector('.chat-empty')?.remove();
+    const message = createChatBubble(role, text);
+    messages.appendChild(message);
+    messages.scrollTop = messages.scrollHeight;
+  }
+
+  function createChatBubble(role, text) {
+    const message = document.createElement('div');
+    message.className = `chat-message ${role}`;
+    message.textContent = text;
+    return message;
+  }
+
+  function appendAgentOutput(text) {
+    if (!text) return;
+    const messages = $('chat-messages');
+    messages.querySelector('.chat-empty')?.remove();
+    if (state.chatLiveAgent?.parentNode === messages) state.chatLiveAgent.textContent += text;
+    else {
+      appendChat('agent', text);
+      state.chatLiveAgent = messages.lastElementChild;
+    }
+    messages.scrollTop = messages.scrollHeight;
+  }
+
+  function clearChat(message = '等待 Agent 连接。') {
+    state.chatLiveAgent = null;
+    state.chatMessageIds = new Set();
+    state.chatSourceSequences = new Set();
+    state.chatHistoryCursor = null;
+    state.chatHistoryHasMore = false;
+    state.chatUnreadCount = 0;
+    $('chat-messages').innerHTML = `<div class="chat-empty">${escapeHtml(message)}</div>`;
+    updateChatHistoryControls();
+  }
+
+  function messageRole(message) {
+    return ['user', 'agent', 'system'].includes(message?.role)
+      ? message.role
+      : (message?.sender_bot_id ? 'agent' : 'user');
+  }
+
+  function renderChatMessage(message, prepend = false) {
+    if (!message?.body || state.chatMessageIds.has(message.id)) return;
+    state.chatMessageIds.add(message.id);
+    if (message.source_sequence !== null && message.source_sequence !== undefined) {
+      state.chatSourceSequences.add(Number(message.source_sequence));
+    }
+    if (!prepend) {
+      appendChat(messageRole(message), message.body);
+      return;
+    }
+    const messages = $('chat-messages');
+    messages.querySelector('.chat-empty')?.remove();
+    messages.insertBefore(createChatBubble(messageRole(message), message.body), messages.firstChild);
+  }
+
+  function updateChatHistoryControls() {
+    const loadMore = $('chat-load-more');
+    const unread = $('chat-unread');
+    const markRead = $('chat-mark-read');
+    loadMore.hidden = !state.chatHistoryHasMore;
+    unread.hidden = !state.chatUnreadCount;
+    unread.textContent = globalThis.AgentdChatState
+      ? AgentdChatState.unreadLabel(state.chatUnreadCount)
+      : (state.chatUnreadCount ? `未读 ${state.chatUnreadCount}` : '');
+    markRead.hidden = !state.chatUnreadCount;
+  }
+
+  function updateRunUnreadBadge(runId, count) {
+    if (state.data?.unread_counts) {
+      if (count > 0) state.data.unread_counts[runId] = count;
+      else delete state.data.unread_counts[runId];
+    }
+    const row = document.querySelector(`[data-run-id="${runId}"]`);
+    if (!row) return;
+    let badge = row.querySelector('.run-unread');
+    if (count > 0) {
+      if (!badge) {
+        badge = document.createElement('span');
+        badge.className = 'run-unread';
+        row.querySelector('.task-row-actions').prepend(badge);
+      }
+      badge.textContent = `未读 ${count}`;
+    } else badge?.remove();
+  }
+
+  async function loadRunMessages(runId, reset = true) {
+    if (!runId || state.chatHistoryLoading) return;
+    state.chatHistoryLoading = true;
+    const messagesElement = $('chat-messages');
+    const oldHeight = messagesElement.scrollHeight;
+    const oldTop = messagesElement.scrollTop;
+    try {
+      const query = globalThis.AgentdChatState
+        ? AgentdChatState.buildMessageQuery({
+          before: reset ? null : state.chatHistoryCursor,
+          search: state.chatSearch,
+          limit: 50,
+        })
+        : new URLSearchParams({ limit: '50' }).toString();
+      const response = await request(activeHost(), `/runs/${runId}/messages?${query}`);
+      if (reset || state.chatRunId !== runId) clearChat('还没有消息，开始和 Agent 对话。');
+      state.chatRunId = runId;
+      if (reset) {
+        const sequences = (response.messages || [])
+          .map((message) => Number(message.source_sequence))
+          .filter((sequence) => Number.isFinite(sequence));
+        if (sequences.length && !state.chatSearch) state.terminalAfter = Math.max(...sequences);
+      }
+      for (const message of response.messages || []) renderChatMessage(message, !reset);
+      if (reset && !(response.messages || []).length) clearChat('还没有消息，开始和 Agent 对话。');
+      const pageMeta = globalThis.AgentdChatState
+        ? AgentdChatState.applyMessagePage({ messageIds: [...state.chatMessageIds] }, response, reset)
+        : { cursor: response.next_cursor || null, hasMore: Boolean(response.next_cursor), unreadCount: Number(response.unread_count || 0) };
+      state.chatHistoryCursor = pageMeta.cursor;
+      state.chatHistoryHasMore = pageMeta.hasMore;
+      state.chatUnreadCount = pageMeta.unreadCount;
+      updateRunUnreadBadge(runId, state.chatUnreadCount);
+      updateChatHistoryControls();
+      if (!reset) {
+        messagesElement.scrollTop = globalThis.AgentdChatState
+          ? AgentdChatState.preserveScrollAfterPrepend(oldHeight, oldTop, messagesElement.scrollHeight)
+          : messagesElement.scrollHeight - oldHeight + oldTop;
+      }
+    } catch (error) {
+      showNotice(`聊天记录加载失败：${error.message}`, true);
+    } finally {
+      state.chatHistoryLoading = false;
+    }
+  }
+
+  async function markRunMessagesRead() {
+    if (!state.chatRunId) return;
+    try {
+      const response = await request(activeHost(), `/runs/${state.chatRunId}/read`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      state.chatUnreadCount = Number(response.unread_count || 0);
+      updateRunUnreadBadge(state.chatRunId, state.chatUnreadCount);
+      updateChatHistoryControls();
+    } catch (error) {
+      showNotice(`标记已读失败：${error.message}`, true);
+    }
+  }
+
+  function setTerminalControls(connected) {
+    $('terminal-state').textContent = connected ? '已连接' : '未连接';
+    $('terminal-state').className = `status-pill ${connected ? 'ok' : ''}`;
+    $('terminal-input').disabled = !connected;
+    $('terminal-input-form').querySelector('button').disabled = !connected;
+  }
+
+  function closeTerminal() {
+    if (state.terminalReconnectTimer) window.clearTimeout(state.terminalReconnectTimer);
+    state.terminalReconnectTimer = null;
+    state.terminalShouldReconnect = false;
+    if (state.terminalSocket) state.terminalSocket.close();
+    state.terminalSocket = null;
+    state.terminalRunId = null;
+    setTerminalControls(false);
+  }
+
+  async function connectTerminal(runId = $('terminal-run-select').value, preserveOutput = false) {
+    if (!runId) return showNotice('请选择一个 Run', true);
+    const sameRun = state.terminalRunId === runId;
+    if (!sameRun) {
+      state.terminalAfter = 0;
+      state.chatSearch = '';
+      $('chat-search-input').value = '';
+    }
+    if (!sameRun) await loadRunMessages(runId);
+    closeTerminal();
+    const run = (state.data?.runs || []).find((item) => item.id === runId);
+    if (!run?.process_id) return showNotice('这个 Run 还没有活动进程', true);
+    try {
+      const ticket = await createWebSocketTicket('terminal', runId);
+      const socket = new WebSocket(websocketUrl(activeHost(), `/runs/${runId}/terminal?after=${state.terminalAfter || 0}&ticket=${encodeURIComponent(ticket)}`));
+      state.terminalSocket = socket;
+      state.terminalRunId = runId;
+      state.terminalShouldReconnect = true;
+      state.terminalDecoder = new TextDecoder();
+      if (!preserveOutput) {
+        $('terminal-output').textContent = '';
+      }
+      socket.onopen = () => setTerminalControls(true);
+      socket.onmessage = (message) => {
+        let packet;
+        try { packet = JSON.parse(message.data); } catch (_) { return; }
+        if (packet.type === 'terminal.ready') {
+          appendTerminal(`[terminal ready]\n`);
+          appendChat('system', 'Agent 对话已连接');
+        }
+        if (packet.type === 'error') {
+          appendTerminal(`[error] ${packet.error}\n`);
+          appendChat('system', `连接错误：${packet.error}`);
+        }
+        if (packet.type !== 'process_event') return;
+        const event = packet.event || {};
+        if (event.Output) {
+          const chunk = event.Output;
+          state.terminalAfter = Math.max(state.terminalAfter, Number(chunk.sequence || 0));
+          const output = state.terminalDecoder.decode(new Uint8Array(chunk.data || []), { stream: true });
+          appendTerminal(output);
+          if (!state.chatSourceSequences.has(Number(chunk.sequence))) {
+            state.chatSourceSequences.add(Number(chunk.sequence));
+            appendAgentOutput(output);
+          }
+        } else if (event.Started) {
+          appendTerminal('[process started]\n');
+          appendChat('system', 'Agent 进程已启动');
+        }
+        else if (event.Exited) {
+          state.terminalShouldReconnect = false;
+          const remainder = state.terminalDecoder.decode();
+          appendTerminal(remainder);
+          if (remainder) appendAgentOutput(remainder);
+          const exited = `Agent 进程已结束：${JSON.stringify(event.Exited.status)}`;
+          appendTerminal(`\n[${exited}]\n`);
+          appendChat('system', exited);
+        }
+      };
+      socket.onclose = () => {
+        if (state.terminalSocket !== socket) return;
+        state.terminalSocket = null;
+        setTerminalControls(false);
+        if (state.terminalShouldReconnect && state.terminalRunId === runId) {
+          state.terminalReconnectTimer = window.setTimeout(() => connectTerminal(runId, true), 1500);
+        }
+      };
+      socket.onerror = () => socket.close();
+    } catch (error) {
+      setTerminalControls(false);
+      if (state.terminalShouldReconnect && state.terminalRunId === runId) {
+        state.terminalReconnectTimer = window.setTimeout(() => connectTerminal(runId, true), 1500);
+      } else {
+        showNotice(`终端连接失败：${error.message}`, true);
+      }
+    }
+  }
+
+  async function sendTerminalInput(event) {
+    event.preventDefault();
+    const input = $('terminal-input');
+    if (!input.value || !state.terminalSocket || state.terminalSocket.readyState !== WebSocket.OPEN) return;
+    const value = input.value;
+    try {
+      const response = await request(activeHost(), `/runs/${state.terminalRunId}/messages`, {
+        method: 'POST',
+        body: JSON.stringify({ protocol: 1, body: value }),
+      });
+      renderChatMessage(response.message);
+    } catch (error) {
+      showNotice(`消息发送失败：${error.message}`, true);
+      return;
+    }
+    if (!state.terminalSocket || state.terminalSocket.readyState !== WebSocket.OPEN) {
+      showNotice('对话连接已断开，消息已保存但未发送给 Agent', true);
+      return;
+    }
+    state.terminalSocket.send(JSON.stringify({ type: 'input', input: `${value}\n` }));
+    input.value = '';
+  }
+
+  function resizeTerminal() {
+    if (!state.terminalSocket || state.terminalSocket.readyState !== WebSocket.OPEN) return showNotice('终端尚未连接', true);
+    state.terminalSocket.send(JSON.stringify({
+      type: 'resize',
+      rows: Number($('terminal-rows').value) || 28,
+      cols: Number($('terminal-cols').value) || 100,
+      pixel_width: 0,
+      pixel_height: 0,
+    }));
+  }
+
+  function scheduleSnapshotRefresh() {
+    if (state.refreshTimer) return;
+    state.refreshTimer = window.setTimeout(() => {
+      state.refreshTimer = null;
+      if (!state.loading) loadHost();
+    }, 250);
+  }
+
+  async function transitionTask(id, next, delivery = false) {
+    const task = state.data.tasks.find((item) => item.id === id);
+    if (!task) return;
+    try {
+      await request(activeHost(), `/tasks/${id}/${delivery ? 'delivery' : 'transition'}`, { method: 'POST', body: JSON.stringify({ expected_version: task.version, [delivery ? 'status' : 'status']: next }) });
+      await loadHost();
+    } catch (error) { showNotice(error.message, true); }
+  }
+
+  async function addHost(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const values = Object.fromEntries(new FormData(form));
+    try {
+      const parsed = parseInvitation(values.url);
+      const host = { id: crypto.randomUUID(), name: values.name.trim(), url: parsed.baseUrl, token: values.token.trim(), clientId: '', grantedScopes: null, online: false };
+      if (parsed.bootstrapToken) {
+        const pair = await exchangePairing(parsed.baseUrl, parsed.bootstrapToken, `agentd-web-${host.name}`);
+        host.token = pair.refresh_token;
+        host.clientId = pair.client_id;
+        host.grantedScopes = pair.granted_scopes || [];
+      }
+      if (!host.token) throw new Error('请提供 Bearer Token，或粘贴带 #token 的配对邀请');
+      state.hosts.push(host);
+      state.activeHostId = host.id;
+      state.activeProjectId = null;
+      saveState();
+      form.reset();
+      form.closest('details').open = false;
+      renderHosts();
+      await loadHost();
+    } catch (error) { showNotice(error.message, true); }
+  }
+
+  async function createInvitation() {
+    try {
+      const response = await request(activeHost(), '/pair/create', { method: 'POST', body: JSON.stringify({ client_name: 'agentd-web-invite', requested_scopes: SCOPES, expires_in_secs: 300 }) });
+      window.prompt('复制这个 5 分钟有效的配对邀请链接', response.invitation);
+    } catch (error) { showNotice(`生成邀请失败：${error.message}`, true); }
+  }
+
+  function bind() {
+    $('host-select').addEventListener('change', (event) => switchHost(event.target.value));
+    $('refresh-button').addEventListener('click', loadHost);
+    $('new-project-button').addEventListener('click', () => $('project-dialog').showModal());
+    $('empty-create-button').addEventListener('click', () => $('project-dialog').showModal());
+    $('cancel-project-button').addEventListener('click', () => $('project-dialog').close());
+    $('close-project-button').addEventListener('click', () => $('project-dialog').close());
+    $('project-form').addEventListener('submit', createProject);
+    $('project-select').addEventListener('change', (event) => selectProject(event.target.value));
+    $('new-bot-button').addEventListener('click', () => { $('bot-form').hidden = false; $('bot-form').querySelector('input').focus(); });
+    $('cancel-bot-button').addEventListener('click', () => { $('bot-form').reset(); $('bot-form').hidden = true; });
+    $('bot-form').addEventListener('submit', createBot);
+    $('new-task-button').addEventListener('click', () => { $('task-form').hidden = false; $('task-form').querySelector('input').focus(); });
+    $('cancel-task-button').addEventListener('click', () => { $('task-form').reset(); $('task-form').hidden = true; });
+    $('task-form').addEventListener('submit', createTask);
+    $('new-worktree-button').addEventListener('click', () => { $('worktree-form').hidden = false; });
+    $('cancel-worktree-button').addEventListener('click', () => { $('worktree-form').reset(); $('worktree-form').hidden = true; });
+    $('worktree-form').addEventListener('submit', createWorktree);
+    $('new-run-button').addEventListener('click', () => { $('run-form').hidden = false; });
+    $('cancel-run-button').addEventListener('click', () => { $('run-form').reset(); $('run-form').hidden = true; });
+    $('run-form').addEventListener('submit', createRun);
+    $('artifact-form').addEventListener('submit', uploadArtifact);
+    $('file-new-button').addEventListener('click', createProjectFile);
+    $('directory-new-button').addEventListener('click', createProjectDirectory);
+    $('files-batch-delete-button').addEventListener('click', batchDeleteProjectFiles);
+    $('files-batch-copy-button').addEventListener('click', () => batchTransferProjectFiles(false));
+    $('files-batch-move-button').addEventListener('click', () => batchTransferProjectFiles(true));
+    $('files-refresh-button').addEventListener('click', () => loadProjectFiles($('files-path').value.trim()));
+    $('files-path').addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        loadProjectFiles($('files-path').value.trim());
+      }
+    });
+    $('files-list').addEventListener('click', (event) => {
+      const checkbox = event.target.closest('[data-file-select]');
+      if (checkbox) {
+        if (checkbox.checked) state.selectedFilePaths.add(checkbox.dataset.fileSelect);
+        else state.selectedFilePaths.delete(checkbox.dataset.fileSelect);
+        updateFileBatchControls();
+        return;
+      }
+      const entry = event.target.closest('[data-file-path]');
+      if (!entry) return;
+      if (entry.dataset.fileKind === 'directory') loadProjectFiles(entry.dataset.filePath);
+      else openProjectFile(entry.dataset.filePath);
+    });
+    $('file-save-button').addEventListener('click', saveProjectFile);
+    $('file-delete-button').addEventListener('click', deleteProjectFile);
+    $('host-form').addEventListener('submit', addHost);
+    $('invite-button').addEventListener('click', createInvitation);
+    $('tasks-list').addEventListener('click', (event) => { const button = event.target.closest('[data-action]'); if (button) transitionTask(button.dataset.id, button.dataset.next, button.dataset.action === 'delivery-status'); });
+    $('worktrees-list').addEventListener('click', (event) => { const button = event.target.closest('[data-action]'); if (!button) return; if (button.dataset.action === 'worktree-status') inspectWorktree(button.dataset.id); if (button.dataset.action === 'cleanup-worktree') cleanupWorktree(button.dataset.id, button.dataset.force === 'true'); });
+    $('runs-list').addEventListener('click', (event) => { const button = event.target.closest('[data-action]'); if (!button) return; if (button.dataset.action === 'start-run') startRun(button.dataset.id); if (button.dataset.action === 'stop-run') stopRun(button.dataset.id); if (button.dataset.action === 'restart-run') restartRun(button.dataset.id); if (button.dataset.action === 'run-log') loadRunLog(button.dataset.id); });
+    $('artifacts-list').addEventListener('click', (event) => { const button = event.target.closest('[data-action]'); if (!button) return; if (button.dataset.action === 'download-artifact') downloadArtifact(button.dataset.id); if (button.dataset.action === 'import-artifact') importArtifact(button.dataset.id); if (button.dataset.action === 'delete-artifact') deleteArtifact(button.dataset.id); });
+    $('terminal-connect-button').addEventListener('click', () => connectTerminal());
+    $('terminal-log-button').addEventListener('click', () => loadRunLog());
+    $('terminal-resize-button').addEventListener('click', resizeTerminal);
+    $('chat-load-more').addEventListener('click', () => loadRunMessages(state.chatRunId, false));
+    $('chat-search-button').addEventListener('click', () => {
+      state.chatSearch = $('chat-search-input').value.trim();
+      loadRunMessages(state.chatRunId, true);
+    });
+    $('chat-search-input').addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        $('chat-search-button').click();
+      }
+    });
+    $('chat-mark-read').addEventListener('click', markRunMessagesRead);
+    $('terminal-input-form').addEventListener('submit', sendTerminalInput);
+    $('terminal-input').addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && !event.shiftKey) {
+        event.preventDefault();
+        $('terminal-input-form').requestSubmit();
+      }
+    });
+    $('terminal-run-select').addEventListener('change', (event) => { if (event.target.value) connectTerminal(event.target.value); });
+    $('runs-list').addEventListener('click', (event) => { const button = event.target.closest('[data-action="terminal-run"]'); if (button) { $('terminal-run-select').value = button.dataset.id; connectTerminal(button.dataset.id); } });
+    $('event-filter').addEventListener('input', renderEvents);
+    document.querySelectorAll('.rail-item').forEach((item) => item.addEventListener('click', () => {
+      document.querySelectorAll('.rail-item').forEach((button) => button.classList.remove('active'));
+      item.classList.add('active');
+      $(item.dataset.scrollTarget)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }));
+  }
+
+  bind();
+  renderHosts();
+  renderHostSummary();
+  loadHost();
+  state.timer = window.setInterval(() => { if (!state.loading && document.visibilityState === 'visible') loadHost(); }, 8000);
+})();

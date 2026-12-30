@@ -1,0 +1,526 @@
+use super::*;
+
+#[test]
+fn persists_project_bot_task_and_events() {
+    let database = Database::open_in_memory().expect("database opens");
+    assert_eq!(
+        database.host().expect("host loads").platform,
+        std::env::consts::OS
+    );
+    let project = database
+        .create_project("demo".to_string(), "/tmp/demo".to_string())
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "developer".to_string(),
+            "writes code".to_string(),
+            AgentKind::Codex,
+            "Be careful".to_string(),
+        )
+        .expect("bot creates");
+    let task = database
+        .create_task(
+            project.id,
+            "first task".to_string(),
+            "description".to_string(),
+            Some(bot.id),
+        )
+        .expect("task creates");
+    let ready = database
+        .transition_task(task.id, 1, TaskStatus::Ready)
+        .expect("task transitions");
+    let run = database
+        .create_run(
+            project.id,
+            task.id,
+            bot.id,
+            Some("/tmp/demo-worktree".to_string()),
+        )
+        .expect("run creates");
+
+    assert_eq!(database.list_projects().expect("projects list").len(), 1);
+    assert_eq!(database.list_bots(project.id).expect("bots list").len(), 1);
+    assert_eq!(
+        database.list_tasks(project.id).expect("tasks list")[0],
+        ready
+    );
+    assert_eq!(
+        database.list_runs(project.id).expect("runs list"),
+        vec![run]
+    );
+    assert_eq!(database.list_events_after(0).expect("events list").len(), 5);
+}
+
+#[test]
+fn run_messages_are_persistent_and_output_chunks_are_idempotent() {
+    let database = Database::open_in_memory().expect("database opens");
+    let project = database
+        .create_project("chat".to_string(), "/tmp/chat".to_string())
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot creates");
+    let task = database
+        .create_task(
+            project.id,
+            "chat task".to_string(),
+            String::new(),
+            Some(bot.id),
+        )
+        .expect("task creates");
+    let run = database
+        .create_run(project.id, task.id, bot.id, None)
+        .expect("run creates");
+
+    let user = database
+        .create_run_message(
+            run.id,
+            agentd_domain::MessageRole::User,
+            "hello agent".to_string(),
+            None,
+        )
+        .expect("user message creates");
+    let agent = database
+        .create_run_message(
+            run.id,
+            agentd_domain::MessageRole::Agent,
+            "hello user".to_string(),
+            Some(1),
+        )
+        .expect("agent message creates");
+    database
+        .create_run_message(
+            run.id,
+            agentd_domain::MessageRole::Agent,
+            "needle output".to_string(),
+            Some(2),
+        )
+        .expect("second agent message creates");
+    database
+        .create_run_message(
+            run.id,
+            agentd_domain::MessageRole::Agent,
+            "other output".to_string(),
+            Some(3),
+        )
+        .expect("third agent message creates");
+    let duplicate = database
+        .create_run_message(
+            run.id,
+            agentd_domain::MessageRole::Agent,
+            "duplicate output".to_string(),
+            Some(1),
+        )
+        .expect("duplicate output is idempotent");
+
+    assert_eq!(agent.id, duplicate.id);
+    assert_eq!(
+        database
+            .list_run_messages(run.id)
+            .expect("messages list")
+            .len(),
+        4
+    );
+    let page = database
+        .list_run_messages_page(run.id, None, Some("needle"), 1)
+        .expect("message page loads");
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(page.messages[0].body, "needle output");
+    assert!(page.next_cursor.is_none());
+    let first_page = database
+        .list_run_messages_page(run.id, None, None, 2)
+        .expect("first history page loads");
+    let cursor = first_page.next_cursor.expect("history has next cursor");
+    let older_page = database
+        .list_run_messages_page(run.id, Some(cursor), None, 2)
+        .expect("older history page loads");
+    assert!(!older_page.messages.is_empty());
+    assert!(older_page.messages.iter().all(|message| !first_page
+        .messages
+        .iter()
+        .any(|first| first.id == message.id)));
+    let (_, bootstrap_token) = database
+        .create_pairing_grant(
+            "chat-reader".to_string(),
+            &["project:read".to_string()],
+            Utc::now() + chrono::Duration::minutes(5),
+        )
+        .expect("reader grant creates");
+    let (client, _) = database
+        .exchange_pairing_grant(
+            &bootstrap_token,
+            "chat-reader",
+            &["project:read".to_string()],
+        )
+        .expect("reader grant exchanges");
+    assert_eq!(
+        database
+            .unread_run_message_count(client.id, run.id)
+            .expect("unread count loads"),
+        3
+    );
+    database
+        .mark_run_messages_read(client.id, run.id, None)
+        .expect("messages mark read");
+    assert_eq!(
+        database
+            .unread_run_message_count(client.id, run.id)
+            .expect("unread count reloads"),
+        0
+    );
+    assert_eq!(user.role, agentd_domain::MessageRole::User);
+    assert_eq!(agent.role, agentd_domain::MessageRole::Agent);
+    assert_eq!(agent.source_sequence, Some(1));
+}
+
+#[test]
+fn rejects_invalid_task_transition() {
+    let database = Database::open_in_memory().expect("database opens");
+    let project = database
+        .create_project("demo".to_string(), "/tmp/demo".to_string())
+        .expect("project creates");
+    let task = database
+        .create_task(project.id, "first".to_string(), String::new(), None)
+        .expect("task creates");
+
+    let error = database
+        .transition_task(task.id, 1, TaskStatus::Running)
+        .expect_err("transition should fail");
+    assert!(matches!(error, StorageError::InvalidTaskTransition { .. }));
+}
+
+#[test]
+fn dependencies_block_ready_and_dispatch_until_completed() {
+    let database = Database::open_in_memory().expect("database opens");
+    let project = database
+        .create_project(
+            "dependency-project".to_string(),
+            "/tmp/dependency".to_string(),
+        )
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot creates");
+    let prerequisite = database
+        .create_task(
+            project.id,
+            "prerequisite".to_string(),
+            String::new(),
+            Some(bot.id),
+        )
+        .expect("prerequisite creates");
+    let dependent = database
+        .create_task(
+            project.id,
+            "dependent".to_string(),
+            String::new(),
+            Some(bot.id),
+        )
+        .expect("dependent creates");
+    database
+        .add_task_dependency(dependent.id, prerequisite.id)
+        .expect("dependency adds");
+    let blocked_ready = database
+        .transition_task(dependent.id, dependent.version, TaskStatus::Ready)
+        .expect_err("dependent task must remain blocked");
+    assert!(matches!(
+        blocked_ready,
+        StorageError::DependenciesNotComplete
+    ));
+
+    let mut prerequisite = database
+        .transition_task(prerequisite.id, prerequisite.version, TaskStatus::Ready)
+        .expect("prerequisite ready");
+    for next in [
+        TaskStatus::Dispatching,
+        TaskStatus::Running,
+        TaskStatus::Review,
+        TaskStatus::Completed,
+    ] {
+        prerequisite = database
+            .transition_task(prerequisite.id, prerequisite.version, next)
+            .expect("prerequisite advances");
+    }
+    let dependent = database
+        .transition_task(dependent.id, dependent.version, TaskStatus::Ready)
+        .expect("dependent becomes ready");
+    let (dispatched, run) = database
+        .dispatch_task(project.id, dependent.id, bot.id, None)
+        .expect("dependent dispatches");
+    assert_eq!(dispatched.status, TaskStatus::Dispatching);
+    assert_eq!(run.task_id, dependent.id);
+    assert!(matches!(
+        database.add_task_dependency(prerequisite.id, dependent.id),
+        Err(StorageError::DependencyCycle)
+    ));
+}
+
+#[test]
+fn pairing_grants_are_single_use_and_scope_limited() {
+    let database = Database::open_in_memory().expect("database opens");
+    let requested = vec!["project:read".to_string(), "run:control".to_string()];
+    let (_, token) = database
+        .create_pairing_grant(
+            "client".to_string(),
+            &requested,
+            Utc::now() + chrono::Duration::minutes(5),
+        )
+        .expect("grant creates");
+    let (client, refresh_token) = database
+        .exchange_pairing_grant(
+            &token,
+            "client",
+            &["project:read".to_string(), "host:admin".to_string()],
+        )
+        .expect("grant exchanges");
+    assert_eq!(client.granted_scopes, vec!["project:read"]);
+    assert!(database
+        .authenticate_refresh_token(&refresh_token)
+        .expect("refresh authenticates")
+        .is_some());
+    database
+        .revoke_remote_client(client.id, database.host().expect("host loads").id)
+        .expect("client revokes");
+    assert!(
+        database
+            .authenticate_refresh_token(&refresh_token)
+            .expect("revoked refresh authenticates")
+            .expect("revoked client loads")
+            .revoked
+    );
+    assert!(database
+        .exchange_pairing_grant(&token, "client", &requested)
+        .is_err());
+}
+
+#[test]
+fn rejects_invalid_run_transition() {
+    let database = Database::open_in_memory().expect("database opens");
+    let project = database
+        .create_project("run-state".to_string(), "/tmp/run-state".to_string())
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot creates");
+    let task = database
+        .create_task(
+            project.id,
+            "run task".to_string(),
+            String::new(),
+            Some(bot.id),
+        )
+        .expect("task creates");
+    database
+        .transition_task(task.id, task.version, TaskStatus::Ready)
+        .expect("task becomes ready");
+    let run = database
+        .create_run(project.id, task.id, bot.id, None)
+        .expect("run creates");
+
+    let error = database
+        .update_run(
+            run.id,
+            run.version,
+            agentd_domain::RunStatus::Completed,
+            None,
+        )
+        .expect_err("queued run cannot complete directly");
+    assert!(matches!(
+        error,
+        StorageError::InvalidRunTransition {
+            from: agentd_domain::RunStatus::Queued,
+            to: agentd_domain::RunStatus::Completed,
+        }
+    ));
+}
+
+#[test]
+fn accepts_run_start_and_completion_sequence() {
+    let database = Database::open_in_memory().expect("database opens");
+    let project = database
+        .create_project("run-sequence".to_string(), "/tmp/run-sequence".to_string())
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot creates");
+    let task = database
+        .create_task(
+            project.id,
+            "run task".to_string(),
+            String::new(),
+            Some(bot.id),
+        )
+        .expect("task creates");
+    database
+        .transition_task(task.id, task.version, TaskStatus::Ready)
+        .expect("task becomes ready");
+    let run = database
+        .create_run(project.id, task.id, bot.id, None)
+        .expect("run creates");
+    let starting = database
+        .update_run(
+            run.id,
+            run.version,
+            agentd_domain::RunStatus::Starting,
+            None,
+        )
+        .expect("run starts");
+    let running = database
+        .update_run(
+            run.id,
+            starting.version,
+            agentd_domain::RunStatus::Running,
+            Some(uuid::Uuid::new_v4()),
+        )
+        .expect("run becomes active");
+    let completed = database
+        .update_run(
+            run.id,
+            running.version,
+            agentd_domain::RunStatus::Completed,
+            running.process_id,
+        )
+        .expect("run completes");
+    assert_eq!(completed.status, agentd_domain::RunStatus::Completed);
+}
+
+#[test]
+fn delivery_status_follows_review_and_merge_lifecycle() {
+    let database = Database::open_in_memory().expect("database opens");
+    let project = database
+        .create_project("delivery-project".to_string(), "/tmp/delivery".to_string())
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot creates");
+    let task = database
+        .create_task(
+            project.id,
+            "delivery task".to_string(),
+            String::new(),
+            Some(bot.id),
+        )
+        .expect("task creates");
+    assert!(matches!(
+        database.transition_delivery(task.id, task.version, DeliveryStatus::Approved),
+        Err(StorageError::InvalidDeliveryTransition { .. })
+    ));
+    let mut task = database
+        .transition_task(task.id, task.version, TaskStatus::Ready)
+        .expect("task ready");
+    for status in [
+        TaskStatus::Dispatching,
+        TaskStatus::Running,
+        TaskStatus::Review,
+    ] {
+        task = database
+            .transition_task(task.id, task.version, status)
+            .expect("task advances");
+    }
+    task = database
+        .transition_delivery(task.id, task.version, DeliveryStatus::Proposed)
+        .expect("delivery proposed");
+    task = database
+        .transition_delivery(task.id, task.version, DeliveryStatus::Approved)
+        .expect("delivery approved");
+    task = database
+        .transition_delivery(task.id, task.version, DeliveryStatus::Merging)
+        .expect("delivery starts merging");
+    task = database
+        .transition_delivery(task.id, task.version, DeliveryStatus::MergeFailed)
+        .expect("delivery merge failure recorded");
+    task = database
+        .transition_delivery(task.id, task.version, DeliveryStatus::Merging)
+        .expect("delivery retries merge");
+    task = database
+        .transition_delivery(task.id, task.version, DeliveryStatus::Merged)
+        .expect("delivery merged");
+    assert_eq!(task.delivery_status, DeliveryStatus::Merged);
+}
+
+#[test]
+fn worktree_cleanup_events_are_replayable_without_host_paths() {
+    let database = Database::open_in_memory().expect("database opens");
+    let project = database
+        .create_project(
+            "events-project".to_string(),
+            "/tmp/events-project".to_string(),
+        )
+        .expect("project creates");
+    let secret_path = "/home/private/agentd/worktrees/opaque-task";
+    let worktree = database
+        .create_worktree_record(
+            project.id,
+            None,
+            secret_path.to_string(),
+            "agentd/events".to_string(),
+            agentd_domain::WorktreeStatus::Review,
+        )
+        .expect("worktree creates");
+    let removed = database
+        .update_worktree_status(
+            worktree.id,
+            worktree.version,
+            agentd_domain::WorktreeStatus::Removed,
+        )
+        .expect("worktree removes");
+    assert_eq!(removed.status, agentd_domain::WorktreeStatus::Removed);
+
+    let events = database.list_events_after(0).expect("events list reads");
+    let worktree_events = events
+        .iter()
+        .filter(|event| event.entity_id == worktree.id.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(worktree_events.len(), 2);
+    assert!(worktree_events
+        .iter()
+        .all(|event| !event.payload.to_string().contains(secret_path)));
+    let cleanup_event = worktree_events
+        .iter()
+        .find(|event| event.name == "worktree.status_changed")
+        .expect("cleanup event exists");
+    assert_eq!(cleanup_event.payload["status"], "removed");
+
+    let page = database.event_page(0).expect("event page reads");
+    assert!(!page.snapshot_required);
+    assert!(page
+        .events
+        .iter()
+        .any(|event| event.name == "worktree.status_changed"));
+    let after_cleanup = database
+        .event_page(cleanup_event.sequence)
+        .expect("reconnect page reads");
+    assert!(after_cleanup.events.is_empty());
+    assert_eq!(after_cleanup.last_event_seq, cleanup_event.sequence);
+}

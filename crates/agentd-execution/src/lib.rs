@@ -1,0 +1,44 @@
+use agentd_domain::RunId;
+use chrono::{DateTime, Utc};
+use portable_pty::{
+    native_pty_system, Child as PtyChild, ChildKiller, CommandBuilder, MasterPty, PtySize,
+};
+use serde::Serialize;
+use std::{
+    collections::{HashMap, VecDeque},
+    io::{Read, Write},
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex as StdMutex,
+    },
+    time::Duration,
+};
+use thiserror::Error;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    process::{Child, ChildStdin, Command},
+    runtime::Handle,
+    sync::{broadcast, watch, Mutex, Notify},
+    task::JoinHandle,
+    time::timeout,
+};
+use uuid::Uuid;
+
+mod lifecycle;
+mod manager;
+mod types;
+
+pub(crate) use lifecycle::*;
+pub use manager::ProcessManager;
+pub(crate) use types::{
+    Completion, ManagedProcess, ProcessInput, ProcessStopper, WaitableChild, OUTPUT_DRAIN_TIMEOUT,
+    OUTPUT_LIMIT_BYTES, STOP_TIMEOUT,
+};
+pub use types::{
+    OutputChunk, OutputStream, ProcessError, ProcessEvent, ProcessId, ProcessStatus,
+    TerminalAttachment, TerminalSize,
+};
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,2935 @@
+use super::*;
+use agentd_storage::Database;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use futures_util::{SinkExt, StreamExt};
+use tokio::net::TcpListener;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+use tower::ServiceExt;
+
+fn issue_test_client(database: &Database) -> (Uuid, String) {
+    let scopes = [
+        "host:read",
+        "project:read",
+        "project:write",
+        "task:write",
+        "run:control",
+        "terminal:operate",
+        "file:read",
+        "file:write",
+        "host:admin",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect::<Vec<_>>();
+    let (_, bootstrap_token) = database
+        .create_pairing_grant(
+            "test-client".to_string(),
+            &scopes,
+            Utc::now() + ChronoDuration::minutes(5),
+        )
+        .expect("pairing grant creates");
+    let (client, refresh_token) = database
+        .exchange_pairing_grant(&bootstrap_token, "test-client", &scopes)
+        .expect("pairing exchanges");
+    (client.id, refresh_token)
+}
+
+#[tokio::test]
+async fn health_endpoint_is_available() {
+    let app = router(Arc::new(
+        Database::open_in_memory().expect("database opens"),
+    ));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/health")
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("request succeeds");
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn web_console_serves_embedded_ui_assets() {
+    let app = router(Arc::new(
+        Database::open_in_memory().expect("database opens"),
+    ));
+    let index = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("index responds");
+    assert_eq!(index.status(), StatusCode::OK);
+    assert_eq!(
+        index
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("text/html; charset=utf-8")
+    );
+    let cross_origin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/health")
+                .header("origin", "https://untrusted.example")
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("cross-origin response arrives");
+    assert!(cross_origin
+        .headers()
+        .get("access-control-allow-origin")
+        .is_none());
+    let index_body = axum::body::to_bytes(index.into_body(), usize::MAX)
+        .await
+        .expect("index body reads");
+    let index_text = String::from_utf8(index_body.to_vec()).expect("index is utf8");
+    assert!(index_text.contains("agentd 控制台"));
+    assert!(index_text.contains("host-select"));
+    assert!(index_text.contains("files-list"));
+
+    let script = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/assets/app.js")
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("script responds");
+    assert_eq!(script.status(), StatusCode::OK);
+    assert_eq!(
+        script
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("text/javascript; charset=utf-8")
+    );
+    let script_body = axum::body::to_bytes(script.into_body(), usize::MAX)
+        .await
+        .expect("script body reads");
+    assert!(String::from_utf8(script_body.to_vec())
+        .expect("script is utf8")
+        .contains("/snapshot"));
+    let script_text = String::from_utf8(script_body.to_vec()).expect("script is utf8");
+    assert!(script_text.contains("loadProjectFiles"));
+
+    let chat_state = app
+        .oneshot(
+            Request::builder()
+                .uri("/assets/chat-state.js")
+                .body(Body::empty())
+                .expect("chat state request builds"),
+        )
+        .await
+        .expect("chat state responds");
+    assert_eq!(chat_state.status(), StatusCode::OK);
+    let chat_state_body = axum::body::to_bytes(chat_state.into_body(), usize::MAX)
+        .await
+        .expect("chat state body reads");
+    assert!(String::from_utf8(chat_state_body.to_vec())
+        .expect("chat state is utf8")
+        .contains("buildMessageQuery"));
+}
+
+#[tokio::test]
+async fn websocket_ticket_is_scoped_and_single_use() {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let app = router(database.clone());
+    let (_, refresh_token) = issue_test_client(&database);
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/ws-tickets")
+                .header("authorization", format!("Bearer {refresh_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"kind": "events", "run_id": null}).to_string(),
+                ))
+                .expect("ticket request builds"),
+        )
+        .await
+        .expect("ticket response arrives");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("ticket body reads"),
+    )
+    .expect("ticket body parses");
+    let ticket = body["ticket"].as_str().expect("ticket is a string");
+    assert!(!ticket.is_empty());
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener binds");
+    let address = listener.local_addr().expect("address reads");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("server runs");
+    });
+    let url = format!("ws://{address}/api/v1/events/ws?after=0&ticket={ticket}");
+    let (mut websocket, _) = connect_async(&url)
+        .await
+        .expect("ticket websocket connects");
+    let ready = websocket
+        .next()
+        .await
+        .expect("ready arrives")
+        .expect("ready reads");
+    assert!(matches!(ready, Message::Text(_)));
+    websocket.close(None).await.expect("websocket closes");
+    assert!(connect_async(&url).await.is_err());
+    server.abort();
+}
+
+#[tokio::test]
+async fn restart_endpoint_creates_a_replacement_run() {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("restart".to_string(), "/tmp".to_string())
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot creates");
+    let task = database
+        .create_task(project.id, "restart task".to_string(), String::new(), None)
+        .expect("task creates");
+    let run = database
+        .create_run(project.id, task.id, bot.id, None)
+        .expect("run creates");
+    let starting = database
+        .update_run(
+            run.id,
+            run.version,
+            agentd_domain::RunStatus::Starting,
+            None,
+        )
+        .expect("run starts");
+    database
+        .update_run(
+            starting.id,
+            starting.version,
+            agentd_domain::RunStatus::Failed,
+            None,
+        )
+        .expect("run fails");
+    let (_, refresh_token) = issue_test_client(&database);
+    let response = router(database.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/runs/{}/restart", run.id))
+                .header("authorization", format!("Bearer {refresh_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "command_override": "sh",
+                        "args": ["-c", "printf restarted"],
+                        "task_prompt": null
+                    })
+                    .to_string(),
+                ))
+                .expect("restart request builds"),
+        )
+        .await
+        .expect("restart responds");
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("restart body reads"),
+    )
+    .expect("restart body parses");
+    assert_eq!(body["restarted_from"], run.id.to_string());
+    assert_ne!(body["run"]["id"], run.id.to_string());
+    let replacement_id = Uuid::parse_str(body["run"]["id"].as_str().expect("replacement id"))
+        .expect("replacement id parses");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(database
+        .list_run_messages(replacement_id)
+        .expect("replacement messages list")
+        .iter()
+        .any(|message| message.role == agentd_domain::MessageRole::Agent
+            && message.body.contains("restarted")));
+}
+
+#[tokio::test]
+async fn run_message_api_persists_and_loads_chat_history() {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("chat-api".to_string(), "/tmp/chat-api".to_string())
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot creates");
+    let task = database
+        .create_task(
+            project.id,
+            "chat task".to_string(),
+            String::new(),
+            Some(bot.id),
+        )
+        .expect("task creates");
+    let run = database
+        .create_run(project.id, task.id, bot.id, None)
+        .expect("run creates");
+    let (_, refresh_token) = issue_test_client(&database);
+    let auth = format!("Bearer {refresh_token}");
+    let app = router(database.clone());
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/runs/{}/messages", run.id))
+                .header("authorization", &auth)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"protocol": 999, "body": "hello"}).to_string(),
+                ))
+                .expect("unsupported protocol request builds"),
+        )
+        .await
+        .expect("unsupported protocol response arrives");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/runs/{}/messages", run.id))
+                .header("authorization", &auth)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"protocol": 1, "body": "hello"}).to_string(),
+                ))
+                .expect("message request builds"),
+        )
+        .await
+        .expect("message response arrives");
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    database
+        .create_run_message(
+            run.id,
+            agentd_domain::MessageRole::Agent,
+            "needle response".to_string(),
+            Some(1),
+        )
+        .expect("agent message creates");
+    database
+        .create_run_message(
+            run.id,
+            agentd_domain::MessageRole::Agent,
+            "another response".to_string(),
+            Some(2),
+        )
+        .expect("second agent message creates");
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/runs/{}/messages?q=needle&limit=1", run.id))
+                .header("authorization", &auth)
+                .body(Body::empty())
+                .expect("search request builds"),
+        )
+        .await
+        .expect("search response arrives");
+    assert_eq!(response.status(), StatusCode::OK);
+    let search_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("search body reads"),
+    )
+    .expect("search body parses");
+    assert_eq!(search_body["messages"].as_array().map(Vec::len), Some(1));
+    assert_eq!(search_body["messages"][0]["body"], "needle response");
+    assert_eq!(search_body["unread_count"], 2);
+
+    let snapshot = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/snapshot?after=0")
+                .header("authorization", &auth)
+                .body(Body::empty())
+                .expect("snapshot request builds"),
+        )
+        .await
+        .expect("snapshot response arrives");
+    let snapshot_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(snapshot.into_body(), usize::MAX)
+            .await
+            .expect("snapshot body reads"),
+    )
+    .expect("snapshot body parses");
+    assert_eq!(snapshot_body["unread_counts"][run.id.to_string()], 2);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/runs/{}/read", run.id))
+                .header("authorization", &auth)
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .expect("read marker request builds"),
+        )
+        .await
+        .expect("read marker response arrives");
+    assert_eq!(response.status(), StatusCode::OK);
+    let read_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read marker body reads"),
+    )
+    .expect("read marker body parses");
+    assert_eq!(read_body["unread_count"], 0);
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/runs/{}/messages", run.id))
+                .header("authorization", &auth)
+                .body(Body::empty())
+                .expect("history request builds"),
+        )
+        .await
+        .expect("history response arrives");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("history body reads"),
+    )
+    .expect("history body parses");
+    assert_eq!(body["protocol"], 1);
+    assert_eq!(body["run_id"], run.id.to_string());
+    assert_eq!(body["messages"][0]["role"], "user");
+    assert_eq!(body["messages"][0]["body"], "hello");
+}
+
+#[tokio::test]
+async fn hello_endpoint_returns_host_capabilities() {
+    let app = router(Arc::new(
+        Database::open_in_memory().expect("database opens"),
+    ));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/hello")
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("request succeeds");
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn pairing_endpoint_is_loopback_only_and_single_use() {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let app = router(database);
+    let mut remote_create_request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/pair/create")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"client_name": "remote"}).to_string(),
+        ))
+        .expect("request builds");
+    remote_create_request.extensions_mut().insert(ConnectInfo(
+        "100.64.0.2:1234"
+            .parse::<SocketAddr>()
+            .expect("address parses"),
+    ));
+    let remote_create_response = app
+        .clone()
+        .oneshot(remote_create_request)
+        .await
+        .expect("remote pair create responds");
+    assert_eq!(remote_create_response.status(), StatusCode::FORBIDDEN);
+    let mut create_request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/pair/create")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "client_name": "test-client",
+                "requested_scopes": ["project:read", "task:write"]
+            })
+            .to_string(),
+        ))
+        .expect("request builds");
+    create_request.extensions_mut().insert(ConnectInfo(
+        "127.0.0.1:1234"
+            .parse::<SocketAddr>()
+            .expect("address parses"),
+    ));
+    let create_response = app
+        .clone()
+        .oneshot(create_request)
+        .await
+        .expect("pair create succeeds");
+    assert_eq!(create_response.status(), StatusCode::OK);
+    let create_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(create_response.into_body(), usize::MAX)
+            .await
+            .expect("pair create body reads"),
+    )
+    .expect("pair create body parses");
+    let invitation = create_body["invitation"]
+        .as_str()
+        .expect("invitation is a string");
+    let bootstrap_token = invitation.split_once('#').expect("invitation has token").1;
+    let exchange_request_body = serde_json::json!({
+        "protocol": PROTOCOL_VERSION,
+        "bootstrap_token": bootstrap_token,
+        "client_name": "test-client",
+        "requested_scopes": []
+    })
+    .to_string();
+    let exchange_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/pair/exchange")
+                .header("content-type", "application/json")
+                .body(Body::from(exchange_request_body.clone()))
+                .expect("request builds"),
+        )
+        .await
+        .expect("pair exchange succeeds");
+    assert_eq!(exchange_response.status(), StatusCode::OK);
+    let exchange_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(exchange_response.into_body(), usize::MAX)
+            .await
+            .expect("pair exchange body reads"),
+    )
+    .expect("pair exchange body parses");
+    assert_eq!(
+        exchange_body["granted_scopes"],
+        serde_json::json!(["project:read", "task:write"])
+    );
+    let reused = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/pair/exchange")
+                .header("content-type", "application/json")
+                .body(Body::from(exchange_request_body))
+                .expect("request builds"),
+        )
+        .await
+        .expect("reused exchange responds");
+    assert_eq!(reused.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn local_crud_requires_auth_and_snapshot_contains_records() {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let app = router(database.clone());
+    let unauthorized = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/projects")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"name": "blocked", "root_path": "/tmp/blocked"}).to_string(),
+                ))
+                .expect("request builds"),
+        )
+        .await
+        .expect("unauthorized response arrives");
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    let unauthorized_list = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/projects")
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("unauthorized list response arrives");
+    assert_eq!(unauthorized_list.status(), StatusCode::UNAUTHORIZED);
+
+    let (_, refresh_token) = issue_test_client(&database);
+    let auth_value = format!("Bearer {refresh_token}");
+    let project_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/projects")
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"name": "remote", "root_path": "/tmp/remote"}).to_string(),
+                ))
+                .expect("request builds"),
+        )
+        .await
+        .expect("project response arrives");
+    assert_eq!(project_response.status(), StatusCode::CREATED);
+    let project_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(project_response.into_body(), usize::MAX)
+            .await
+            .expect("project body reads"),
+    )
+    .expect("project body parses");
+    let project_id = project_body["project"]["id"]
+        .as_str()
+        .expect("project id is a string");
+
+    let bot_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{project_id}/bots"))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "developer",
+                        "role": "writes code",
+                        "system_prompt": "private prompt"
+                    })
+                    .to_string(),
+                ))
+                .expect("request builds"),
+        )
+        .await
+        .expect("bot response arrives");
+    assert_eq!(bot_response.status(), StatusCode::CREATED);
+    let bot_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(bot_response.into_body(), usize::MAX)
+            .await
+            .expect("bot body reads"),
+    )
+    .expect("bot body parses");
+    let bot_id = bot_body["bot"]["id"].as_str().expect("bot id is a string");
+
+    let task_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{project_id}/tasks"))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "title": "remote task",
+                        "assignee_bot_id": bot_id
+                    })
+                    .to_string(),
+                ))
+                .expect("request builds"),
+        )
+        .await
+        .expect("task response arrives");
+    assert_eq!(task_response.status(), StatusCode::CREATED);
+    let task_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(task_response.into_body(), usize::MAX)
+            .await
+            .expect("task body reads"),
+    )
+    .expect("task body parses");
+    let task_id = task_body["task"]["id"]
+        .as_str()
+        .expect("task id is a string");
+
+    let message_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{project_id}/messages"))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "task_id": task_id,
+                        "sender_bot_id": bot_id,
+                        "body": "I will inspect the failing test"
+                    })
+                    .to_string(),
+                ))
+                .expect("request builds"),
+        )
+        .await
+        .expect("message response arrives");
+    assert_eq!(message_response.status(), StatusCode::CREATED);
+
+    let run_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{project_id}/runs"))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"task_id": task_id, "bot_id": bot_id}).to_string(),
+                ))
+                .expect("request builds"),
+        )
+        .await
+        .expect("run response arrives");
+    assert_eq!(run_response.status(), StatusCode::CREATED);
+
+    let snapshot_response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/snapshot?after=0")
+                .header("authorization", &auth_value)
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("snapshot response arrives");
+    assert_eq!(snapshot_response.status(), StatusCode::OK);
+    let snapshot: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(snapshot_response.into_body(), usize::MAX)
+            .await
+            .expect("snapshot body reads"),
+    )
+    .expect("snapshot parses");
+    assert_eq!(snapshot["projects"].as_array().map(Vec::len), Some(1));
+    assert_eq!(snapshot["bots"].as_array().map(Vec::len), Some(1));
+    assert_eq!(snapshot["tasks"].as_array().map(Vec::len), Some(1));
+    assert_eq!(snapshot["runs"].as_array().map(Vec::len), Some(1));
+    assert_eq!(snapshot["messages"].as_array().map(Vec::len), Some(1));
+    assert!(snapshot["bots"][0].get("system_prompt").is_none());
+}
+
+#[tokio::test]
+async fn coordinator_schedule_command_is_atomic_and_idempotent() {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("schedule".to_string(), "/tmp/schedule".to_string())
+        .expect("project creates");
+    let coordinator = database
+        .create_bot(
+            project.id,
+            "coordinator".to_string(),
+            "coordinator".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("coordinator creates");
+    let worker = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("worker creates");
+    let task = database
+        .create_task(
+            project.id,
+            "implement feature".to_string(),
+            "details".to_string(),
+            Some(worker.id),
+        )
+        .expect("task creates");
+    database
+        .transition_task(task.id, task.version, TaskStatus::Ready)
+        .expect("task becomes ready");
+    let (_, refresh_token) = issue_test_client(&database);
+    let auth_value = format!("Bearer {refresh_token}");
+    let app = router(database.clone());
+    let request_id = Uuid::new_v4();
+    let command = serde_json::json!({
+        "request_id": request_id,
+        "command": "project.schedule",
+        "payload": {
+            "project_id": project.id,
+            "coordinator_bot_id": coordinator.id,
+        }
+    })
+    .to_string();
+    let first = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/commands")
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(command.clone()))
+                .expect("first schedule request builds"),
+        )
+        .await
+        .expect("first schedule responds");
+    assert_eq!(first.status(), StatusCode::OK);
+    let first_body = axum::body::to_bytes(first.into_body(), usize::MAX)
+        .await
+        .expect("first schedule body reads");
+    let first_json: serde_json::Value =
+        serde_json::from_slice(&first_body).expect("first schedule body parses");
+    assert_eq!(
+        first_json["result"]["dispatched"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        database.get_task(task.id).expect("task reads").status,
+        TaskStatus::Dispatching
+    );
+    assert_eq!(database.list_runs(project.id).expect("runs list").len(), 1);
+
+    let second = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/commands")
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(command))
+                .expect("replayed schedule request builds"),
+        )
+        .await
+        .expect("replayed schedule responds");
+    assert_eq!(second.status(), StatusCode::OK);
+    let second_body = axum::body::to_bytes(second.into_body(), usize::MAX)
+        .await
+        .expect("replayed schedule body reads");
+    assert_eq!(first_body, second_body);
+    assert_eq!(database.list_runs(project.id).expect("runs list").len(), 1);
+}
+
+#[tokio::test]
+async fn task_dependency_api_is_authenticated_and_cycle_safe() {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("dependencies".to_string(), "/tmp/dependencies".to_string())
+        .expect("project creates");
+    let first = database
+        .create_task(project.id, "first".to_string(), String::new(), None)
+        .expect("first task creates");
+    let second = database
+        .create_task(project.id, "second".to_string(), String::new(), None)
+        .expect("second task creates");
+    let worker = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("worker creates");
+    let (_, refresh_token) = issue_test_client(&database);
+    let auth_value = format!("Bearer {refresh_token}");
+    let app = router(database.clone());
+    let assign = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/tasks/{}/assignee", second.id))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "expected_version": second.version,
+                        "assignee_bot_id": worker.id,
+                    })
+                    .to_string(),
+                ))
+                .expect("assignment request builds"),
+        )
+        .await
+        .expect("assignment responds");
+    assert_eq!(assign.status(), StatusCode::OK);
+    let create = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/tasks/{}/dependencies", second.id))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "depends_on_task_id": first.id }).to_string(),
+                ))
+                .expect("dependency request builds"),
+        )
+        .await
+        .expect("dependency responds");
+    assert_eq!(create.status(), StatusCode::CREATED);
+    let list = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/tasks/{}/dependencies", second.id))
+                .header("authorization", &auth_value)
+                .body(Body::empty())
+                .expect("dependency list request builds"),
+        )
+        .await
+        .expect("dependency list responds");
+    assert_eq!(list.status(), StatusCode::OK);
+    let list_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(list.into_body(), usize::MAX)
+            .await
+            .expect("dependency list body reads"),
+    )
+    .expect("dependency list body parses");
+    assert_eq!(list_body["dependencies"].as_array().unwrap().len(), 1);
+    let cycle = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/tasks/{}/dependencies", first.id))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "depends_on_task_id": second.id }).to_string(),
+                ))
+                .expect("cycle request builds"),
+        )
+        .await
+        .expect("cycle responds");
+    assert_eq!(cycle.status(), StatusCode::CONFLICT);
+    let unauthorized = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/tasks/{}/dependencies", second.id))
+                .body(Body::empty())
+                .expect("unauthorized dependency request builds"),
+        )
+        .await
+        .expect("unauthorized dependency responds");
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn host_admin_can_revoke_a_remote_client() {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let app = router(database.clone());
+    let (client_id, refresh_token) = issue_test_client(&database);
+    let auth_value = format!("Bearer {refresh_token}");
+    let revoke = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/clients/{client_id}/revoke"))
+                .header("authorization", &auth_value)
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("revoke response arrives");
+    assert_eq!(revoke.status(), StatusCode::NO_CONTENT);
+    let after_revoke = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/projects")
+                .header("authorization", &auth_value)
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("post-revoke response arrives");
+    assert_eq!(after_revoke.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn file_write_scope_is_required_for_transfer_operations() {
+    let root = std::env::temp_dir().join(format!("agentd-file-scope-{}", Uuid::new_v4()));
+    tokio::fs::create_dir_all(&root)
+        .await
+        .expect("file scope root creates");
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("file-scope".to_string(), root.to_string_lossy().to_string())
+        .expect("project creates");
+    let scopes = vec![
+        "host:read".to_string(),
+        "project:read".to_string(),
+        "file:read".to_string(),
+    ];
+    let (_, bootstrap_token) = database
+        .create_pairing_grant(
+            "readonly".to_string(),
+            &scopes,
+            Utc::now() + chrono::Duration::minutes(5),
+        )
+        .expect("readonly pairing creates");
+    let (_, refresh_token) = database
+        .exchange_pairing_grant(&bootstrap_token, "readonly", &scopes)
+        .expect("readonly pairing exchanges");
+    let auth_value = format!("Bearer {refresh_token}");
+    let app = router(database);
+
+    for (method, uri, body) in [
+        (
+            "PUT",
+            format!("/api/v1/projects/{}/files/read-only.txt", project.id),
+            serde_json::json!({"content": "denied"}).to_string(),
+        ),
+        (
+            "POST",
+            format!("/api/v1/projects/{}/directories", project.id),
+            serde_json::json!({"path": "denied"}).to_string(),
+        ),
+        (
+            "POST",
+            format!("/api/v1/projects/{}/files/batch-copy", project.id),
+            serde_json::json!({"files": [{"source": "read-only.txt", "destination": "copy.txt"}]})
+                .to_string(),
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("authorization", &auth_value)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .expect("readonly request builds"),
+            )
+            .await
+            .expect("readonly request responds");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    assert!(!root.join("read-only.txt").exists());
+    tokio::fs::remove_dir_all(root)
+        .await
+        .expect("file scope root removes");
+}
+
+#[tokio::test]
+async fn file_api_is_scoped_atomic_and_hash_checked() {
+    let root = std::env::temp_dir().join(format!("agentd-files-{}", Uuid::new_v4()));
+    tokio::fs::create_dir_all(&root)
+        .await
+        .expect("file root creates");
+    tokio::fs::write(root.join("hello.txt"), "hello")
+        .await
+        .expect("seed file writes");
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("files".to_string(), root.to_string_lossy().to_string())
+        .expect("project creates");
+    let (_, refresh_token) = issue_test_client(&database);
+    let auth_value = format!("Bearer {refresh_token}");
+    let app = router(database.clone());
+
+    let list = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/projects/{}/files", project.id))
+                .header("authorization", &auth_value)
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("file list responds");
+    assert_eq!(list.status(), StatusCode::OK);
+    let list_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(list.into_body(), usize::MAX)
+            .await
+            .expect("list body reads"),
+    )
+    .expect("list body parses");
+    assert_eq!(list_body["entries"][0]["name"], "hello.txt");
+
+    let read = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/projects/{}/files/hello.txt", project.id))
+                .header("authorization", &auth_value)
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("file read responds");
+    assert_eq!(read.status(), StatusCode::OK);
+    let read_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(read.into_body(), usize::MAX)
+            .await
+            .expect("read body reads"),
+    )
+    .expect("read body parses");
+    let hello_hash = read_body["sha256"].as_str().expect("hash is a string");
+    assert_eq!(read_body["content"], "hello");
+
+    let write = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/projects/{}/files/new.txt", project.id))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"content": "new content"}).to_string(),
+                ))
+                .expect("request builds"),
+        )
+        .await
+        .expect("file write responds");
+    assert_eq!(write.status(), StatusCode::OK);
+    assert_eq!(
+        tokio::fs::read_to_string(root.join("new.txt"))
+            .await
+            .unwrap(),
+        "new content"
+    );
+
+    let create_directory = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/directories", project.id))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::json!({"path": "src"}).to_string()))
+                .expect("directory request builds"),
+        )
+        .await
+        .expect("directory responds");
+    assert_eq!(create_directory.status(), StatusCode::OK);
+    assert!(root.join("src").is_dir());
+
+    for (path, content) in [("src/a.txt", "alpha"), ("src/b.txt", "bravo")] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/projects/{}/files/{path}", project.id))
+                    .header("authorization", &auth_value)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"content": content}).to_string(),
+                    ))
+                    .expect("nested file request builds"),
+            )
+            .await
+            .expect("nested file write responds");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let nested_read = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/projects/{}/files/src/a.txt", project.id))
+                .header("authorization", &auth_value)
+                .body(Body::empty())
+                .expect("nested read request builds"),
+        )
+        .await
+        .expect("nested read responds");
+    let nested_read_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(nested_read.into_body(), usize::MAX)
+            .await
+            .expect("nested read body reads"),
+    )
+    .expect("nested read body parses");
+    let nested_hash = nested_read_body["sha256"]
+        .as_str()
+        .expect("nested hash is a string")
+        .to_owned();
+
+    for (path, content) in [("src/copy.txt", "copy me"), ("src/move.txt", "move me")] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/projects/{}/files/{path}", project.id))
+                    .header("authorization", &auth_value)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"content": content}).to_string(),
+                    ))
+                    .expect("transfer source request builds"),
+            )
+            .await
+            .expect("transfer source write responds");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    for path in ["copies", "moved"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/projects/{}/directories", project.id))
+                    .header("authorization", &auth_value)
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({"path": path}).to_string()))
+                    .expect("transfer directory request builds"),
+            )
+            .await
+            .expect("transfer directory responds");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    let copied = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/files/batch-copy", project.id))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "files": [{
+                            "source": "src/copy.txt",
+                            "destination": "copies/copy.txt"
+                        }]
+                    })
+                    .to_string(),
+                ))
+                .expect("batch copy request builds"),
+        )
+        .await
+        .expect("batch copy responds");
+    assert_eq!(copied.status(), StatusCode::OK);
+    assert!(root.join("src/copy.txt").exists());
+    assert_eq!(
+        tokio::fs::read_to_string(root.join("copies/copy.txt"))
+            .await
+            .unwrap(),
+        "copy me"
+    );
+
+    let copy_existing = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/files/batch-copy", project.id))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "files": [{
+                            "source": "src/copy.txt",
+                            "destination": "copies/copy.txt"
+                        }]
+                    })
+                    .to_string(),
+                ))
+                .expect("existing copy request builds"),
+        )
+        .await
+        .expect("existing copy responds");
+    assert_eq!(copy_existing.status(), StatusCode::CONFLICT);
+
+    let move_hash_conflict = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/files/batch-move", project.id))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "files": [{
+                            "source": "src/copy.txt",
+                            "destination": "moved/copy.txt",
+                            "expected_hash": "000000"
+                        }]
+                    })
+                    .to_string(),
+                ))
+                .expect("move conflict request builds"),
+        )
+        .await
+        .expect("move conflict responds");
+    assert_eq!(move_hash_conflict.status(), StatusCode::CONFLICT);
+    assert!(root.join("src/copy.txt").exists());
+
+    let moved = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/files/batch-move", project.id))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "files": [{
+                            "source": "src/move.txt",
+                            "destination": "moved/move.txt"
+                        }]
+                    })
+                    .to_string(),
+                ))
+                .expect("batch move request builds"),
+        )
+        .await
+        .expect("batch move responds");
+    assert_eq!(moved.status(), StatusCode::OK);
+    assert!(!root.join("src/move.txt").exists());
+    assert_eq!(
+        tokio::fs::read_to_string(root.join("moved/move.txt"))
+            .await
+            .unwrap(),
+        "move me"
+    );
+
+    let batch_conflict = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/projects/{}/files/batch-delete",
+                    project.id
+                ))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "files": [
+                            {"path": "src/a.txt", "expected_hash": "000000"},
+                            {"path": "src/b.txt"}
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .expect("batch conflict request builds"),
+        )
+        .await
+        .expect("batch conflict responds");
+    assert_eq!(batch_conflict.status(), StatusCode::CONFLICT);
+    assert!(root.join("src/a.txt").exists());
+    assert!(root.join("src/b.txt").exists());
+
+    let duplicate_batch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/projects/{}/files/batch-delete",
+                    project.id
+                ))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "files": [
+                            {"path": "src/a.txt"},
+                            {"path": "src/./a.txt"}
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .expect("duplicate batch request builds"),
+        )
+        .await
+        .expect("duplicate batch responds");
+    assert_eq!(duplicate_batch.status(), StatusCode::BAD_REQUEST);
+    assert!(root.join("src/a.txt").exists());
+
+    let batch_delete = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/projects/{}/files/batch-delete",
+                    project.id
+                ))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "files": [
+                            {"path": "src/a.txt", "expected_hash": nested_hash},
+                            {"path": "src/b.txt"}
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .expect("batch delete request builds"),
+        )
+        .await
+        .expect("batch delete responds");
+    assert_eq!(batch_delete.status(), StatusCode::OK);
+    let batch_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(batch_delete.into_body(), usize::MAX)
+            .await
+            .expect("batch body reads"),
+    )
+    .expect("batch body parses");
+    assert_eq!(batch_body["deleted"].as_array().map(Vec::len), Some(2));
+    assert!(!root.join("src/a.txt").exists());
+    assert!(!root.join("src/b.txt").exists());
+
+    let conflict = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/projects/{}/files/hello.txt", project.id))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "content": "changed",
+                        "expected_hash": "000000"
+                    })
+                    .to_string(),
+                ))
+                .expect("request builds"),
+        )
+        .await
+        .expect("conflict responds");
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+    let delete_conflict = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/projects/{}/files/hello.txt", project.id))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"expected_hash": "000000"}).to_string(),
+                ))
+                .expect("delete conflict request builds"),
+        )
+        .await
+        .expect("delete conflict responds");
+    assert_eq!(delete_conflict.status(), StatusCode::CONFLICT);
+
+    let deleted = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/projects/{}/files/hello.txt", project.id))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"expected_hash": hello_hash}).to_string(),
+                ))
+                .expect("delete request builds"),
+        )
+        .await
+        .expect("delete responds");
+    assert_eq!(deleted.status(), StatusCode::OK);
+    assert!(!root.join("hello.txt").exists());
+
+    let traversal = app
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/projects/{}/files/%2e%2e/secret.txt",
+                    project.id
+                ))
+                .header("authorization", &auth_value)
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("traversal responds");
+    assert_eq!(traversal.status(), StatusCode::BAD_REQUEST);
+    assert!(database
+        .list_events_after(0)
+        .expect("events list reads")
+        .iter()
+        .any(|event| event.name == "file.changed"));
+    assert!(database
+        .list_events_after(0)
+        .expect("events list reads")
+        .iter()
+        .any(|event| event.name == "file.deleted"));
+    assert!(database
+        .list_events_after(0)
+        .expect("events list reads")
+        .iter()
+        .any(|event| event.name == "directory.created"));
+    assert!(database
+        .list_events_after(0)
+        .expect("events list reads")
+        .iter()
+        .any(|event| event.name == "file.copied"));
+    assert!(database
+        .list_events_after(0)
+        .expect("events list reads")
+        .iter()
+        .any(|event| event.name == "file.moved"));
+    tokio::fs::remove_dir_all(root)
+        .await
+        .expect("file root removes");
+    assert!(!hello_hash.is_empty());
+}
+
+#[tokio::test]
+async fn artifact_upload_download_and_import_are_authenticated_and_safe() {
+    let root = std::env::temp_dir().join(format!("agentd-artifacts-{}", Uuid::new_v4()));
+    tokio::fs::create_dir_all(&root)
+        .await
+        .expect("artifact root creates");
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("artifacts".to_string(), root.to_string_lossy().to_string())
+        .expect("project creates");
+    let (_, refresh_token) = issue_test_client(&database);
+    let auth_value = format!("Bearer {refresh_token}");
+    let artifact_root = root.with_file_name(format!("agentd-artifacts-state-{}", Uuid::new_v4()));
+    let app = router_with_state(AppState {
+        database: database.clone(),
+        processes: ProcessManager::default(),
+        worktrees: GitWorktreeManager,
+        artifact_root: artifact_root.clone(),
+        artifact_upload_lock: Arc::new(tokio::sync::Mutex::new(())),
+    });
+    let upload = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/projects/{}/artifacts?kind=log",
+                    project.id
+                ))
+                .header("authorization", &auth_value)
+                .header("content-type", "text/plain")
+                .body(Body::from("artifact payload"))
+                .expect("request builds"),
+        )
+        .await
+        .expect("upload responds");
+    assert_eq!(upload.status(), StatusCode::CREATED);
+    let upload_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(upload.into_body(), usize::MAX)
+            .await
+            .expect("upload body reads"),
+    )
+    .expect("upload body parses");
+    let artifact_id = upload_body["artifact"]["id"]
+        .as_str()
+        .expect("artifact id is a string");
+    assert!(!upload_body["artifact"]["path"]
+        .as_str()
+        .expect("artifact path is a string")
+        .starts_with(root.to_string_lossy().as_ref()));
+
+    let list = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/projects/{}/artifacts", project.id))
+                .header("authorization", &auth_value)
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("artifact list responds");
+    assert_eq!(list.status(), StatusCode::OK);
+    let list_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(list.into_body(), usize::MAX)
+            .await
+            .expect("artifact list body reads"),
+    )
+    .expect("artifact list body parses");
+    assert_eq!(list_body["artifacts"][0]["id"], artifact_id);
+
+    let second_upload = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/projects/{}/artifacts?kind=log",
+                    project.id
+                ))
+                .header("authorization", &auth_value)
+                .header("content-type", "text/plain")
+                .body(Body::from("second artifact payload"))
+                .expect("second upload request builds"),
+        )
+        .await
+        .expect("second upload responds");
+    assert_eq!(second_upload.status(), StatusCode::CREATED);
+    let second_upload_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(second_upload.into_body(), usize::MAX)
+            .await
+            .expect("second upload body reads"),
+    )
+    .expect("second upload body parses");
+    let second_artifact_id = second_upload_body["artifact"]["id"]
+        .as_str()
+        .expect("second artifact id is a string");
+
+    let first_page = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/projects/{}/artifacts?limit=1", project.id))
+                .header("authorization", &auth_value)
+                .body(Body::empty())
+                .expect("first artifact page request builds"),
+        )
+        .await
+        .expect("first artifact page responds");
+    assert_eq!(first_page.status(), StatusCode::OK);
+    let first_page_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(first_page.into_body(), usize::MAX)
+            .await
+            .expect("first artifact page body reads"),
+    )
+    .expect("first artifact page body parses");
+    assert_eq!(first_page_body["artifacts"].as_array().unwrap().len(), 1);
+    let next_cursor = first_page_body["next_cursor"]
+        .as_str()
+        .expect("first artifact page has a cursor");
+
+    let second_page = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/projects/{}/artifacts?limit=1&cursor={next_cursor}",
+                    project.id
+                ))
+                .header("authorization", &auth_value)
+                .body(Body::empty())
+                .expect("second artifact page request builds"),
+        )
+        .await
+        .expect("second artifact page responds");
+    assert_eq!(second_page.status(), StatusCode::OK);
+    let second_page_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(second_page.into_body(), usize::MAX)
+            .await
+            .expect("second artifact page body reads"),
+    )
+    .expect("second artifact page body parses");
+    assert_eq!(second_page_body["artifacts"].as_array().unwrap().len(), 1);
+    assert!(second_page_body["next_cursor"].is_null());
+    let page_ids = [
+        first_page_body["artifacts"][0]["id"]
+            .as_str()
+            .expect("first page artifact id is a string"),
+        second_page_body["artifacts"][0]["id"]
+            .as_str()
+            .expect("second page artifact id is a string"),
+    ];
+    assert!(page_ids.contains(&artifact_id));
+    assert!(page_ids.contains(&second_artifact_id));
+
+    let invalid_cursor = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/projects/{}/artifacts?cursor=not-a-cursor",
+                    project.id
+                ))
+                .header("authorization", &auth_value)
+                .body(Body::empty())
+                .expect("invalid cursor request builds"),
+        )
+        .await
+        .expect("invalid cursor responds");
+    assert_eq!(invalid_cursor.status(), StatusCode::BAD_REQUEST);
+
+    let download = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/artifacts/{artifact_id}"))
+                .header("authorization", &auth_value)
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("download responds");
+    assert_eq!(download.status(), StatusCode::OK);
+    assert_eq!(
+        axum::body::to_bytes(download.into_body(), usize::MAX)
+            .await
+            .expect("download body reads"),
+        "artifact payload"
+    );
+
+    let import = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/artifacts/{artifact_id}/import"))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"relative_path": "imported/output.log"}).to_string(),
+                ))
+                .expect("request builds"),
+        )
+        .await
+        .expect("import responds");
+    assert_eq!(import.status(), StatusCode::OK);
+    assert_eq!(
+        tokio::fs::read_to_string(root.join("imported/output.log"))
+            .await
+            .expect("imported file reads"),
+        "artifact payload"
+    );
+
+    let import_conflict = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/artifacts/{artifact_id}/import"))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"relative_path": "imported/output.log"}).to_string(),
+                ))
+                .expect("request builds"),
+        )
+        .await
+        .expect("import conflict responds");
+    assert_eq!(import_conflict.status(), StatusCode::CONFLICT);
+    let import_overwrite = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/artifacts/{artifact_id}/import"))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "relative_path": "imported/output.log",
+                        "overwrite": true
+                    })
+                    .to_string(),
+                ))
+                .expect("request builds"),
+        )
+        .await
+        .expect("import overwrite responds");
+    assert_eq!(import_overwrite.status(), StatusCode::OK);
+
+    let traversal = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/artifacts/{artifact_id}/import"))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"relative_path": "../escape.txt"}).to_string(),
+                ))
+                .expect("request builds"),
+        )
+        .await
+        .expect("traversal responds");
+    assert_eq!(traversal.status(), StatusCode::BAD_REQUEST);
+
+    let outside = root.with_file_name(format!("agentd-artifacts-outside-{}", Uuid::new_v4()));
+    tokio::fs::create_dir_all(&outside)
+        .await
+        .expect("outside directory creates");
+    let symlink = root.join("linked");
+    tokio::fs::symlink(&outside, &symlink)
+        .await
+        .expect("symlink creates");
+    let symlink_import = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/artifacts/{artifact_id}/import"))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"relative_path": "linked/output.log"}).to_string(),
+                ))
+                .expect("request builds"),
+        )
+        .await
+        .expect("symlink import responds");
+    assert_eq!(symlink_import.status(), StatusCode::BAD_REQUEST);
+
+    let unauthorized_upload = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/artifacts", project.id))
+                .body(Body::from("blocked"))
+                .expect("request builds"),
+        )
+        .await
+        .expect("unauthorized upload responds");
+    assert_eq!(unauthorized_upload.status(), StatusCode::UNAUTHORIZED);
+    let unauthorized_list = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/projects/{}/artifacts", project.id))
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("unauthorized list responds");
+    assert_eq!(unauthorized_list.status(), StatusCode::UNAUTHORIZED);
+    let unauthorized_download = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/artifacts/{artifact_id}"))
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("unauthorized download responds");
+    assert_eq!(unauthorized_download.status(), StatusCode::UNAUTHORIZED);
+    let unauthorized_import = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/artifacts/{artifact_id}/import"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"relative_path": "blocked.log"}).to_string(),
+                ))
+                .expect("request builds"),
+        )
+        .await
+        .expect("unauthorized import responds");
+    assert_eq!(unauthorized_import.status(), StatusCode::UNAUTHORIZED);
+    let unauthorized_delete = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/artifacts/{artifact_id}"))
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("unauthorized delete responds");
+    assert_eq!(unauthorized_delete.status(), StatusCode::UNAUTHORIZED);
+    let event_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/events?after=0")
+                .header("authorization", &auth_value)
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("artifact events respond");
+    assert_eq!(event_response.status(), StatusCode::OK);
+    let event_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(event_response.into_body(), usize::MAX)
+            .await
+            .expect("artifact events body reads"),
+    )
+    .expect("artifact events body parses");
+    assert!(event_body["events"]
+        .as_array()
+        .expect("events is an array")
+        .iter()
+        .any(|event| event["name"] == "artifact.imported"));
+    assert_eq!(event_body["snapshot_required"], false);
+    assert!(event_body["last_event_seq"].as_i64().unwrap_or_default() > 0);
+    let stale_event_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/events?after=-1")
+                .header("authorization", &auth_value)
+                .body(Body::empty())
+                .expect("stale event request builds"),
+        )
+        .await
+        .expect("stale event response arrives");
+    assert_eq!(stale_event_response.status(), StatusCode::OK);
+    let stale_event_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(stale_event_response.into_body(), usize::MAX)
+            .await
+            .expect("stale event body reads"),
+    )
+    .expect("stale event body parses");
+    assert_eq!(stale_event_body["snapshot_required"], true);
+    let events = database.list_events_after(0).expect("events list reads");
+    let created_event = events
+        .iter()
+        .find(|event| event.name == "artifact.created")
+        .expect("artifact.created event exists");
+    assert!(!created_event
+        .payload
+        .to_string()
+        .contains(root.to_string_lossy().as_ref()));
+    let imported_event = events
+        .iter()
+        .find(|event| event.name == "artifact.imported")
+        .expect("artifact.imported event exists");
+    assert_eq!(imported_event.payload["path"], "imported/output.log");
+    assert!(events.iter().any(|event| event.name == "file.changed"));
+
+    let delete = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/artifacts/{artifact_id}"))
+                .header("authorization", &auth_value)
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("artifact delete responds");
+    assert_eq!(delete.status(), StatusCode::NO_CONTENT);
+    let deleted_download = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/artifacts/{artifact_id}"))
+                .header("authorization", &auth_value)
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("deleted artifact download responds");
+    assert_eq!(deleted_download.status(), StatusCode::NOT_FOUND);
+    assert!(database
+        .list_events_after(0)
+        .expect("events list reads after delete")
+        .iter()
+        .any(|event| event.name == "artifact.deleted"));
+
+    let unsafe_app = router_with_state(AppState {
+        database: database.clone(),
+        processes: ProcessManager::default(),
+        worktrees: GitWorktreeManager,
+        artifact_root: root.join(".artifacts"),
+        artifact_upload_lock: Arc::new(tokio::sync::Mutex::new(())),
+    });
+    let unsafe_upload = unsafe_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/artifacts", project.id))
+                .header("authorization", &auth_value)
+                .body(Body::from("blocked"))
+                .expect("request builds"),
+        )
+        .await
+        .expect("unsafe artifact root responds");
+    assert_eq!(unsafe_upload.status(), StatusCode::BAD_REQUEST);
+    assert!(!root.join(".artifacts").exists());
+
+    tokio::fs::remove_dir_all(root)
+        .await
+        .expect("artifact root removes");
+    tokio::fs::remove_dir_all(outside)
+        .await
+        .expect("outside directory removes");
+    tokio::fs::remove_dir_all(artifact_root)
+        .await
+        .expect("artifact state root removes");
+}
+
+#[tokio::test]
+async fn resumable_artifact_upload_supports_resume_and_completion() {
+    let root = std::env::temp_dir().join(format!("agentd-resumable-{}", Uuid::new_v4()));
+    tokio::fs::create_dir_all(&root)
+        .await
+        .expect("project root creates");
+    let artifact_root = root.with_file_name(format!("agentd-resumable-state-{}", Uuid::new_v4()));
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("resumable".to_string(), root.to_string_lossy().to_string())
+        .expect("project creates");
+    let (_, refresh_token) = issue_test_client(&database);
+    let auth_value = format!("Bearer {refresh_token}");
+    let app = router_with_state(AppState {
+        database: database.clone(),
+        processes: ProcessManager::default(),
+        worktrees: GitWorktreeManager,
+        artifact_root: artifact_root.clone(),
+        artifact_upload_lock: Arc::new(tokio::sync::Mutex::new(())),
+    });
+    let unauthorized = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/artifact-uploads", project.id))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"kind": "log", "size_bytes": 1}).to_string(),
+                ))
+                .expect("request builds"),
+        )
+        .await
+        .expect("unauthorized upload session responds");
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    let create = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/artifact-uploads", project.id))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "kind": "log",
+                        "mime_type": "text/plain",
+                        "size_bytes": 11,
+                        "sha256": sha256_hex(b"hello world")
+                    })
+                    .to_string(),
+                ))
+                .expect("request builds"),
+        )
+        .await
+        .expect("upload session responds");
+    assert_eq!(create.status(), StatusCode::CREATED);
+    let create_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(create.into_body(), usize::MAX)
+            .await
+            .expect("upload session body reads"),
+    )
+    .expect("upload session body parses");
+    let upload_id = create_body["upload_id"]
+        .as_str()
+        .expect("upload ID is a string");
+
+    let first = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/artifact-uploads/{upload_id}"))
+                .header("authorization", &auth_value)
+                .header("content-range", "bytes 0-4/11")
+                .body(Body::from("hello"))
+                .expect("request builds"),
+        )
+        .await
+        .expect("first chunk responds");
+    assert_eq!(first.status(), StatusCode::OK);
+    let first_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(first.into_body(), usize::MAX)
+            .await
+            .expect("first chunk body reads"),
+    )
+    .expect("first chunk body parses");
+    assert_eq!(first_body["received_bytes"], 5);
+
+    let wrong_offset = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/artifact-uploads/{upload_id}"))
+                .header("authorization", &auth_value)
+                .header("content-range", "bytes 0-5/11")
+                .body(Body::from("hello "))
+                .expect("request builds"),
+        )
+        .await
+        .expect("wrong offset responds");
+    assert_eq!(wrong_offset.status(), StatusCode::CONFLICT);
+
+    let second = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/artifact-uploads/{upload_id}"))
+                .header("authorization", &auth_value)
+                .header("content-range", "bytes 5-10/11")
+                .body(Body::from(" world"))
+                .expect("request builds"),
+        )
+        .await
+        .expect("second chunk responds");
+    assert_eq!(second.status(), StatusCode::OK);
+
+    let complete = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/artifact-uploads/{upload_id}/complete"))
+                .header("authorization", &auth_value)
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("completion responds");
+    assert_eq!(complete.status(), StatusCode::OK);
+    let complete_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(complete.into_body(), usize::MAX)
+            .await
+            .expect("completion body reads"),
+    )
+    .expect("completion body parses");
+    let artifact_id = complete_body["artifact"]["id"]
+        .as_str()
+        .expect("artifact ID is a string");
+    let download = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/artifacts/{artifact_id}"))
+                .header("authorization", &auth_value)
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("download responds");
+    assert_eq!(download.status(), StatusCode::OK);
+    assert_eq!(
+        axum::body::to_bytes(download.into_body(), usize::MAX)
+            .await
+            .expect("download body reads"),
+        "hello world"
+    );
+    let bad_hash_create = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/artifact-uploads", project.id))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "kind": "log",
+                        "size_bytes": 3,
+                        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                    })
+                    .to_string(),
+                ))
+                .expect("request builds"),
+        )
+        .await
+        .expect("bad hash session responds");
+    let bad_hash_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(bad_hash_create.into_body(), usize::MAX)
+            .await
+            .expect("bad hash session body reads"),
+    )
+    .expect("bad hash session body parses");
+    let bad_hash_id = bad_hash_body["upload_id"]
+        .as_str()
+        .expect("bad hash upload ID is a string");
+    let bad_hash_chunk = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/artifact-uploads/{bad_hash_id}"))
+                .header("authorization", &auth_value)
+                .header("content-range", "bytes 0-2/3")
+                .body(Body::from("bad"))
+                .expect("request builds"),
+        )
+        .await
+        .expect("bad hash chunk responds");
+    assert_eq!(bad_hash_chunk.status(), StatusCode::OK);
+    let bad_hash_complete = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/artifact-uploads/{bad_hash_id}/complete"))
+                .header("authorization", &auth_value)
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("bad hash completion responds");
+    assert_eq!(bad_hash_complete.status(), StatusCode::CONFLICT);
+    let bad_hash_abort = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/artifact-uploads/{bad_hash_id}"))
+                .header("authorization", &auth_value)
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("bad hash abort responds");
+    assert_eq!(bad_hash_abort.status(), StatusCode::NO_CONTENT);
+    let events = database.list_events_after(0).expect("events list reads");
+    assert!(events
+        .iter()
+        .any(|event| event.name == "artifact.upload.created"));
+    assert!(events
+        .iter()
+        .any(|event| event.name == "artifact.upload.completed"));
+    tokio::fs::remove_dir_all(root)
+        .await
+        .expect("project root removes");
+    tokio::fs::remove_dir_all(artifact_root)
+        .await
+        .expect("artifact state root removes");
+}
+
+#[tokio::test]
+async fn remote_connect_snapshot_and_event_websocket_work() {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("remote".to_string(), "/tmp/remote".to_string())
+        .expect("project creates");
+    let app = router(database.clone());
+    let requested_scopes = DEFAULT_PAIR_SCOPES
+        .iter()
+        .map(|scope| (*scope).to_string())
+        .collect::<Vec<_>>();
+    let (_, bootstrap_token) = database
+        .create_pairing_grant(
+            "test-client".to_string(),
+            &requested_scopes,
+            Utc::now() + ChronoDuration::minutes(5),
+        )
+        .expect("pairing grant creates");
+    let (remote_client, refresh_token) = database
+        .exchange_pairing_grant(&bootstrap_token, "test-client", &requested_scopes)
+        .expect("pairing exchanges");
+    let auth_value = format!("Bearer {refresh_token}");
+    let snapshot_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/snapshot?after=0")
+                .header("authorization", &auth_value)
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("snapshot succeeds");
+    assert_eq!(snapshot_response.status(), StatusCode::OK);
+    let snapshot: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(snapshot_response.into_body(), usize::MAX)
+            .await
+            .expect("body reads"),
+    )
+    .expect("snapshot parses");
+    assert_eq!(snapshot["projects"][0]["id"], project.id.to_string());
+
+    let connect_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/connect")
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "protocol": PROTOCOL_VERSION,
+                        "client_id": remote_client.id,
+                        "last_event_seq": 0,
+                        "requested_scopes": ["project:read"]
+                    })
+                    .to_string(),
+                ))
+                .expect("request builds"),
+        )
+        .await
+        .expect("connect succeeds");
+    assert_eq!(connect_response.status(), StatusCode::OK);
+
+    let request_id = Uuid::new_v4();
+    let command_body = serde_json::json!({
+        "request_id": request_id,
+        "command": "ping",
+        "payload": {}
+    })
+    .to_string();
+    let first_command = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/commands")
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(command_body.clone()))
+                .expect("request builds"),
+        )
+        .await
+        .expect("command succeeds");
+    let first_command_body = axum::body::to_bytes(first_command.into_body(), usize::MAX)
+        .await
+        .expect("command body reads");
+    let second_command = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/commands")
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(command_body))
+                .expect("request builds"),
+        )
+        .await
+        .expect("replayed command succeeds");
+    let second_command_body = axum::body::to_bytes(second_command.into_body(), usize::MAX)
+        .await
+        .expect("replayed command body reads");
+    assert_eq!(first_command_body, second_command_body);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener binds");
+    let address = listener.local_addr().expect("address reads");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("server runs");
+    });
+    let (mut websocket, _) = tokio::time::timeout(
+        Duration::from_secs(2),
+        connect_async({
+            let mut request = format!("ws://{address}/api/v1/events/ws?after=0")
+                .into_client_request()
+                .expect("websocket request builds");
+            request.headers_mut().insert(
+                "Authorization",
+                auth_value.parse().expect("authorization header builds"),
+            );
+            request
+        }),
+    )
+    .await
+    .expect("websocket connect timeout")
+    .expect("websocket connects");
+    let ready = tokio::time::timeout(Duration::from_secs(2), websocket.next())
+        .await
+        .expect("ready timeout")
+        .expect("ready arrives")
+        .expect("message reads");
+    let Message::Text(ready) = ready else {
+        panic!("expected text ready message");
+    };
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&ready).expect("ready parses")["type"],
+        "events.ready"
+    );
+    database
+        .create_task(project.id, "streamed task".to_string(), String::new(), None)
+        .expect("task creates");
+    let event = tokio::time::timeout(Duration::from_secs(2), websocket.next())
+        .await
+        .expect("event timeout")
+        .expect("event arrives")
+        .expect("message reads");
+    let Message::Text(event) = event else {
+        panic!("expected text event message");
+    };
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&event).expect("event parses")["type"],
+        "event"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn event_websocket_reconnect_replays_from_cursor() {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("reconnect".to_string(), "/tmp/reconnect".to_string())
+        .expect("project creates");
+    let (_, refresh_token) = issue_test_client(&database);
+    let auth_value = format!("Bearer {refresh_token}");
+    let app = router(database.clone());
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener binds");
+    let address = listener.local_addr().expect("address reads");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("server runs");
+    });
+
+    let connect_events = |after: i64| {
+        let auth_value = auth_value.clone();
+        async move {
+            let mut request = format!("ws://{address}/api/v1/events/ws?after={after}")
+                .into_client_request()
+                .expect("websocket request builds");
+            request.headers_mut().insert(
+                "Authorization",
+                auth_value.parse().expect("authorization header builds"),
+            );
+            tokio_tungstenite::connect_async(request)
+                .await
+                .expect("websocket connects")
+                .0
+        }
+    };
+
+    let initial_cursor = database.latest_event_sequence().expect("sequence reads");
+    let mut websocket = connect_events(initial_cursor).await;
+    let ready = websocket
+        .next()
+        .await
+        .expect("ready arrives")
+        .expect("ready reads");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&ready.into_text().expect("ready text"))
+            .expect("ready parses")["type"],
+        "events.ready"
+    );
+    database
+        .create_task(project.id, "first task".to_string(), String::new(), None)
+        .expect("first task creates");
+    let first_event = tokio::time::timeout(Duration::from_secs(2), websocket.next())
+        .await
+        .expect("first event timeout")
+        .expect("first event arrives")
+        .expect("first event reads");
+    let first_event: serde_json::Value =
+        serde_json::from_str(&first_event.into_text().expect("first event text"))
+            .expect("first event parses");
+    let first_sequence = first_event["event"]["sequence"]
+        .as_i64()
+        .expect("first sequence is numeric");
+    assert_eq!(first_event["event"]["name"], "task.created");
+    websocket.close(None).await.expect("websocket closes");
+
+    database
+        .create_task(project.id, "second task".to_string(), String::new(), None)
+        .expect("second task creates");
+    let mut reconnected = connect_events(first_sequence).await;
+    let _ = reconnected
+        .next()
+        .await
+        .expect("reconnect ready arrives")
+        .expect("reconnect ready reads");
+    let replayed = tokio::time::timeout(Duration::from_secs(2), reconnected.next())
+        .await
+        .expect("replayed event timeout")
+        .expect("replayed event arrives")
+        .expect("replayed event reads");
+    let replayed: serde_json::Value =
+        serde_json::from_str(&replayed.into_text().expect("replayed event text"))
+            .expect("replayed event parses");
+    assert_eq!(replayed["type"], "event");
+    assert_eq!(replayed["event"]["name"], "task.created");
+    assert!(
+        replayed["event"]["sequence"]
+            .as_i64()
+            .expect("replayed sequence is numeric")
+            > first_sequence
+    );
+    reconnected
+        .close(None)
+        .await
+        .expect("reconnected websocket closes");
+    server.abort();
+}
+
+#[tokio::test]
+async fn terminal_websocket_streams_pty_output() {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("terminal".to_string(), "/tmp".to_string())
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot creates");
+    let task = database
+        .create_task(project.id, "terminal task".to_string(), String::new(), None)
+        .expect("task creates");
+    let run = database
+        .create_run(project.id, task.id, bot.id, None)
+        .expect("run creates");
+    let state = AppState {
+        database: database.clone(),
+        processes: ProcessManager::default(),
+        worktrees: GitWorktreeManager,
+        artifact_root: std::env::temp_dir()
+            .join(format!("agentd-terminal-artifacts-{}", Uuid::new_v4())),
+        artifact_upload_lock: Arc::new(tokio::sync::Mutex::new(())),
+    };
+    let process_id = state
+        .processes
+        .spawn_pty(
+            Some(run.id),
+            "sh",
+            &[
+                "-c".to_string(),
+                "read value; printf terminal-ok; sleep .1".to_string(),
+            ],
+            ".",
+            TerminalSize::default(),
+        )
+        .await
+        .expect("PTY starts");
+    let message_events = state
+        .processes
+        .subscribe(process_id)
+        .await
+        .expect("process events subscribe");
+    spawn_run_message_persister(
+        database.clone(),
+        state.processes.clone(),
+        run.id,
+        process_id,
+        message_events,
+    );
+    database
+        .update_run(
+            run.id,
+            run.version,
+            agentd_domain::RunStatus::Running,
+            Some(process_id),
+        )
+        .expect("run updates");
+    let requested_scopes = DEFAULT_PAIR_SCOPES
+        .iter()
+        .map(|scope| (*scope).to_string())
+        .collect::<Vec<_>>();
+    let (_, bootstrap_token) = database
+        .create_pairing_grant(
+            "terminal-client".to_string(),
+            &requested_scopes,
+            Utc::now() + ChronoDuration::minutes(5),
+        )
+        .expect("pairing grant creates");
+    let (_, refresh_token) = database
+        .exchange_pairing_grant(&bootstrap_token, "terminal-client", &requested_scopes)
+        .expect("pairing exchanges");
+    let auth_value = format!("Bearer {refresh_token}");
+    let app = router_with_state(state);
+    let ticket_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/ws-tickets")
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"kind": "terminal", "run_id": run.id}).to_string(),
+                ))
+                .expect("terminal ticket request builds"),
+        )
+        .await
+        .expect("terminal ticket responds");
+    let ticket_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(ticket_response.into_body(), usize::MAX)
+            .await
+            .expect("terminal ticket body reads"),
+    )
+    .expect("terminal ticket body parses");
+    let ticket = ticket_body["ticket"]
+        .as_str()
+        .expect("terminal ticket is a string")
+        .to_string();
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener binds");
+    let address = listener.local_addr().expect("address reads");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("server runs");
+    });
+    let (mut websocket, _) = tokio::time::timeout(
+        Duration::from_secs(2),
+        connect_async(format!(
+            "ws://{address}/api/v1/runs/{}/terminal?after=0&ticket={ticket}",
+            run.id
+        )),
+    )
+    .await
+    .expect("websocket connect timeout")
+    .expect("websocket connects");
+    let ready = websocket
+        .next()
+        .await
+        .expect("terminal ready arrives")
+        .expect("terminal ready reads");
+    assert!(matches!(ready, Message::Text(_)));
+    websocket
+        .send(Message::Text(
+            serde_json::json!({ "type": "input", "input": "hello\n" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("terminal input sends");
+    let mut saw_output = false;
+    for _ in 0..8 {
+        let message = tokio::time::timeout(Duration::from_secs(1), websocket.next())
+            .await
+            .expect("terminal event timeout")
+            .expect("terminal event arrives")
+            .expect("terminal event reads");
+        if let Message::Text(text) = message {
+            let value: serde_json::Value =
+                serde_json::from_str(&text).expect("terminal json parses");
+            if let Some(data) = value
+                .pointer("/event/Output/data")
+                .and_then(serde_json::Value::as_array)
+            {
+                let bytes = data
+                    .iter()
+                    .filter_map(serde_json::Value::as_u64)
+                    .map(|byte| byte as u8)
+                    .collect::<Vec<_>>();
+                if bytes.windows(11).any(|window| window == b"terminal-ok") {
+                    saw_output = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(saw_output, "terminal output was not streamed");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(database
+        .list_run_messages(run.id)
+        .expect("run messages list")
+        .iter()
+        .any(|message| message.role == agentd_domain::MessageRole::Agent
+            && message.body.contains("terminal-ok")));
+    server.abort();
+}
+
+#[tokio::test]
+async fn delivery_endpoint_merges_review_worktree_and_records_states() {
+    let root = std::env::temp_dir().join(format!("agentd-server-merge-{}", Uuid::new_v4()));
+    tokio::fs::create_dir_all(&root)
+        .await
+        .expect("project root creates");
+    let run_git = |directory: &std::path::Path, args: &[&str]| {
+        std::process::Command::new("git")
+            .args(["-C", directory.to_str().expect("utf8 path")])
+            .args(args)
+            .output()
+            .expect("git runs")
+    };
+    assert!(run_git(&root, &["init", "-b", "main"]).status.success());
+    tokio::fs::write(root.join("README.md"), "base\n")
+        .await
+        .expect("initial file writes");
+    assert!(run_git(&root, &["add", "."]).status.success());
+    assert!(run_git(
+        &root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "initial",
+        ],
+    )
+    .status
+    .success());
+    assert!(run_git(&root, &["config", "user.name", "Test"])
+        .status
+        .success());
+    assert!(
+        run_git(&root, &["config", "user.email", "test@example.com"])
+            .status
+            .success()
+    );
+
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project(
+            "merge-project".to_string(),
+            root.to_string_lossy().to_string(),
+        )
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "developer".to_string(),
+            "worker".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot creates");
+    let mut task = database
+        .create_task(
+            project.id,
+            "merge task".to_string(),
+            String::new(),
+            Some(bot.id),
+        )
+        .expect("task creates");
+    for status in [
+        TaskStatus::Ready,
+        TaskStatus::Dispatching,
+        TaskStatus::Running,
+        TaskStatus::Review,
+    ] {
+        task = database
+            .transition_task(task.id, task.version, status)
+            .expect("task advances");
+    }
+    let worktree_path = root
+        .parent()
+        .expect("parent")
+        .join(format!("agentd-server-merge-wt-{}", Uuid::new_v4()));
+    let manager = GitWorktreeManager;
+    let worktree_info = manager
+        .create(&root, &worktree_path, "agentd/server-merge", Some("main"))
+        .await
+        .expect("worktree creates");
+    tokio::fs::write(worktree_info.path.join("feature.txt"), "feature\n")
+        .await
+        .expect("feature writes");
+    assert!(run_git(&worktree_info.path, &["add", "."]).status.success());
+    assert!(run_git(
+        &worktree_info.path,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "feature",
+        ],
+    )
+    .status
+    .success());
+    let worktree = database
+        .create_worktree_record(
+            project.id,
+            Some(task.id),
+            worktree_info.path.to_string_lossy().to_string(),
+            "agentd/server-merge".to_string(),
+            WorktreeStatus::Review,
+        )
+        .expect("worktree record creates");
+    let (_, refresh_token) = issue_test_client(&database);
+    let auth = format!("Bearer {refresh_token}");
+    let app = router_with_state(AppState {
+        database: database.clone(),
+        processes: ProcessManager::default(),
+        worktrees: manager.clone(),
+        artifact_root: root.join(".artifacts"),
+        artifact_upload_lock: Arc::new(tokio::sync::Mutex::new(())),
+    });
+
+    let propose = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/tasks/{}/delivery", task.id))
+                .header("authorization", &auth)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "expected_version": task.version,
+                        "status": "proposed"
+                    })
+                    .to_string(),
+                ))
+                .expect("propose request builds"),
+        )
+        .await
+        .expect("propose response arrives");
+    assert_eq!(propose.status(), StatusCode::OK);
+    let proposed: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(propose.into_body(), usize::MAX)
+            .await
+            .expect("propose body reads"),
+    )
+    .expect("propose body parses");
+    task = serde_json::from_value(proposed["task"].clone()).expect("proposed task parses");
+
+    let approve = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/tasks/{}/delivery", task.id))
+                .header("authorization", &auth)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "expected_version": task.version,
+                        "status": "approved"
+                    })
+                    .to_string(),
+                ))
+                .expect("approve request builds"),
+        )
+        .await
+        .expect("approve response arrives");
+    assert_eq!(approve.status(), StatusCode::OK);
+    let approved: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(approve.into_body(), usize::MAX)
+            .await
+            .expect("approve body reads"),
+    )
+    .expect("approve body parses");
+    task = serde_json::from_value(approved["task"].clone()).expect("approved task parses");
+
+    let merge = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/tasks/{}/merge", task.id))
+                .header("authorization", &auth)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "expected_version": task.version,
+                        "worktree_id": worktree.id,
+                        "allow_protected_branch": true
+                    })
+                    .to_string(),
+                ))
+                .expect("merge request builds"),
+        )
+        .await
+        .expect("merge response arrives");
+    assert_eq!(merge.status(), StatusCode::OK);
+    let merged: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(merge.into_body(), usize::MAX)
+            .await
+            .expect("merge body reads"),
+    )
+    .expect("merge body parses");
+    assert_eq!(merged["task"]["delivery_status"], "merged");
+    assert_eq!(merged["merge"]["source_branch"], "agentd/server-merge");
+    assert_eq!(
+        tokio::fs::read_to_string(root.join("feature.txt"))
+            .await
+            .expect("merged file reads"),
+        "feature\n"
+    );
+    assert!(database
+        .list_events_after(0)
+        .expect("events list reads")
+        .iter()
+        .any(|event| event.name == "task.delivery_status_changed"));
+    manager
+        .remove(&root, &worktree_info.path, false)
+        .await
+        .expect("worktree removes");
+    tokio::fs::remove_dir_all(root)
+        .await
+        .expect("project root removes");
+}
+
+#[test]
+fn merge_failure_recovery_retries_with_latest_task_version() {
+    let database = Database::open_in_memory().expect("database opens");
+    let project = database
+        .create_project("recovery".to_string(), "/tmp/recovery".to_string())
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot creates");
+    let mut task = database
+        .create_task(
+            project.id,
+            "recovery task".to_string(),
+            String::new(),
+            Some(bot.id),
+        )
+        .expect("task creates");
+    for status in [
+        TaskStatus::Ready,
+        TaskStatus::Dispatching,
+        TaskStatus::Running,
+        TaskStatus::Review,
+    ] {
+        task = database
+            .transition_task(task.id, task.version, status)
+            .expect("task advances");
+    }
+    task = database
+        .transition_delivery(task.id, task.version, DeliveryStatus::Proposed)
+        .expect("delivery proposes");
+    task = database
+        .transition_delivery(task.id, task.version, DeliveryStatus::Approved)
+        .expect("delivery approves");
+    let merging = database
+        .transition_delivery(task.id, task.version, DeliveryStatus::Merging)
+        .expect("delivery starts merging");
+
+    recover_merge_failure(&database, merging.id, merging.version - 1)
+        .expect("stale recovery retries with latest version");
+    assert_eq!(
+        database
+            .get_task(merging.id)
+            .expect("task loads")
+            .delivery_status,
+        DeliveryStatus::MergeFailed
+    );
+}

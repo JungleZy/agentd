@@ -1,0 +1,691 @@
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use agentd_domain::AgentKind;
+
+use super::*;
+
+static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "agentd-adapters-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp test dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(unix)]
+fn write_script(dir: &Path, name: &str, body: &str, executable: bool) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = dir.join(name);
+    fs::write(&path, body).expect("write mock script");
+    let mode = if executable { 0o755 } else { 0o644 };
+    fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("set script mode");
+    path
+}
+
+#[test]
+fn builds_known_agent_with_prompt_on_stdin() {
+    let command = build_command(&AgentLaunchRequest {
+        kind: AgentKind::Codex,
+        command_override: None,
+        args: vec!["--quiet".to_string()],
+        system_prompt: Some("be precise".to_string()),
+        task_prompt: Some("fix the bug".to_string()),
+    })
+    .expect("command builds");
+    assert_eq!(command.program, "codex");
+    assert_eq!(command.args, vec!["--quiet"]);
+    assert!(command.requires_pty);
+    assert_eq!(
+        command.initial_input.as_deref(),
+        Some("System instructions:\nbe precise\n\nTask:\nfix the bug\n")
+    );
+}
+
+#[test]
+fn custom_agent_requires_an_explicit_command() {
+    let error = build_command(&AgentLaunchRequest {
+        kind: AgentKind::Custom,
+        command_override: None,
+        args: Vec::new(),
+        system_prompt: None,
+        task_prompt: None,
+    })
+    .expect_err("custom command should be required");
+    assert!(matches!(error, AdapterError::CustomCommandRequired));
+}
+
+#[test]
+fn normalizes_command_override_and_rejects_invalid_input() {
+    let command = build_command(&AgentLaunchRequest {
+        kind: AgentKind::Custom,
+        command_override: Some("  my-agent  ".to_string()),
+        args: vec!["--mode".to_string()],
+        system_prompt: Some("line1\r\nline2  ".to_string()),
+        task_prompt: Some("  do work\r\n".to_string()),
+    })
+    .expect("custom command builds");
+    assert_eq!(command.program, "my-agent");
+    assert_eq!(
+        command.initial_input.as_deref(),
+        Some("System instructions:\nline1\nline2\n\nTask:\ndo work\n")
+    );
+
+    let error = build_command(&AgentLaunchRequest {
+        kind: AgentKind::Custom,
+        command_override: Some("agent\0binary".to_string()),
+        args: Vec::new(),
+        system_prompt: None,
+        task_prompt: None,
+    })
+    .expect_err("NUL command is rejected");
+    assert_eq!(error, AdapterError::CommandContainsNul);
+
+    let error = build_command(&AgentLaunchRequest {
+        kind: AgentKind::Custom,
+        command_override: Some("agent\n--bad".to_string()),
+        args: Vec::new(),
+        system_prompt: None,
+        task_prompt: None,
+    })
+    .expect_err("newline in command is rejected");
+    assert_eq!(error, AdapterError::InvalidCommand);
+
+    let error = build_command(&AgentLaunchRequest {
+        kind: AgentKind::Custom,
+        command_override: Some("agent".to_string()),
+        args: vec!["bad\0arg".to_string()],
+        system_prompt: None,
+        task_prompt: None,
+    })
+    .expect_err("NUL argument is rejected");
+    assert_eq!(error, AdapterError::ArgumentContainsNul);
+
+    let error = build_command(&AgentLaunchRequest {
+        kind: AgentKind::Codex,
+        command_override: None,
+        args: Vec::new(),
+        system_prompt: None,
+        task_prompt: Some("prompt\0value".to_string()),
+    })
+    .expect_err("NUL prompt is rejected");
+    assert_eq!(error, AdapterError::PromptContainsNul);
+}
+
+#[test]
+fn exposes_default_command_and_capabilities_for_all_supported_agents() {
+    assert_eq!(default_command_for(AgentKind::Codex), Some("codex"));
+    assert_eq!(default_command_for(AgentKind::Claude), Some("claude"));
+    assert_eq!(default_command_for(AgentKind::OpenCode), Some("opencode"));
+    assert_eq!(default_command_for(AgentKind::Agy), Some("agy"));
+    assert_eq!(default_command_for(AgentKind::Custom), None);
+
+    let all = all_capabilities();
+    assert_eq!(all.len(), 5);
+
+    let codex = capabilities_for(AgentKind::Codex);
+    assert_eq!(codex.display_name, "Codex");
+    assert!(!codex.requires_command_override);
+    assert!(codex.supports_pty && codex.supports_resize && codex.supports_cli_prompt);
+    assert_eq!(
+        codex.interactive_prompt_mode,
+        PromptDeliveryMode::PositionalArg
+    );
+    assert_eq!(codex.version_args, &["--version"]);
+
+    let claude = capabilities_for(AgentKind::Claude);
+    assert_eq!(claude.display_name, "Claude Code");
+    assert_eq!(
+        claude.interactive_prompt_mode,
+        PromptDeliveryMode::PositionalArg
+    );
+    assert_eq!(
+        claude.non_interactive_prompt_mode,
+        Some(PromptDeliveryMode::FlagArg("-p"))
+    );
+
+    let opencode = capabilities_for(AgentKind::OpenCode);
+    assert_eq!(opencode.display_name, "OpenCode");
+    assert_eq!(
+        opencode.interactive_prompt_mode,
+        PromptDeliveryMode::FlagArg("--prompt")
+    );
+
+    let agy = capabilities_for(AgentKind::Agy);
+    assert_eq!(agy.display_name, "Agy");
+    assert_eq!(
+        agy.interactive_prompt_mode,
+        PromptDeliveryMode::FlagArg("--prompt-interactive")
+    );
+    assert_eq!(
+        agy.non_interactive_prompt_mode,
+        Some(PromptDeliveryMode::FlagArg("--print"))
+    );
+
+    let custom = capabilities_for(AgentKind::Custom);
+    assert_eq!(custom.display_name, "Custom CLI");
+    assert!(custom.requires_command_override);
+    assert!(!custom.supports_cli_prompt);
+    assert_eq!(custom.interactive_prompt_mode, PromptDeliveryMode::PtyStdin);
+    assert!(custom.version_args.is_empty());
+}
+
+#[test]
+fn builds_provider_cli_launch_plans_for_all_five_adapters() {
+    let base_request = |kind: AgentKind, override_cmd: Option<&str>| AgentLaunchRequest {
+        kind,
+        command_override: override_cmd.map(str::to_string),
+        args: vec!["--model".to_string(), "default".to_string()],
+        system_prompt: Some("follow rules".to_string()),
+        task_prompt: Some("ship it".to_string()),
+    };
+    let expected_prompt = "System instructions:\nfollow rules\n\nTask:\nship it";
+
+    let interactive_cli = AgentLaunchOptions::default()
+        .with_launch_mode(LaunchMode::InteractivePty)
+        .with_prompt_delivery(PromptDelivery::ProviderCli);
+
+    let codex_plan = build_launch_plan(&base_request(AgentKind::Codex, None), &interactive_cli)
+        .expect("codex plan");
+    assert_eq!(codex_plan.command.program, "codex");
+    assert!(codex_plan.command.requires_pty);
+    assert_eq!(codex_plan.command.initial_input, None);
+    assert_eq!(
+        codex_plan.command.args,
+        vec!["--model", "default", expected_prompt]
+    );
+    assert!(codex_plan
+        .env
+        .contains(&("TERM".to_string(), "xterm-256color".to_string())));
+
+    let claude_pipe = AgentLaunchOptions::default()
+        .with_launch_mode(LaunchMode::NonInteractivePipe)
+        .with_prompt_delivery(PromptDelivery::ProviderCli);
+    let claude_plan =
+        build_launch_plan(&base_request(AgentKind::Claude, None), &claude_pipe).expect("claude");
+    assert!(!claude_plan.command.requires_pty);
+    assert_eq!(
+        claude_plan.command.args,
+        vec!["--model", "default", "-p", expected_prompt]
+    );
+    assert!(claude_plan.env.is_empty());
+    assert!(!claude_plan.warnings.is_empty());
+
+    let opencode_plan =
+        build_launch_plan(&base_request(AgentKind::OpenCode, None), &interactive_cli)
+            .expect("opencode");
+    assert_eq!(
+        opencode_plan.command.args,
+        vec!["--model", "default", "--prompt", expected_prompt]
+    );
+
+    let agy_interactive = build_launch_plan(&base_request(AgentKind::Agy, None), &interactive_cli)
+        .expect("agy interactive");
+    assert_eq!(
+        agy_interactive.command.args,
+        vec![
+            "--model",
+            "default",
+            "--prompt-interactive",
+            expected_prompt
+        ]
+    );
+
+    let agy_pipe = build_launch_plan(&base_request(AgentKind::Agy, None), &claude_pipe)
+        .expect("agy non-interactive");
+    assert_eq!(
+        agy_pipe.command.args,
+        vec!["--model", "default", "--print", expected_prompt]
+    );
+
+    let custom_plan = build_launch_plan(
+        &base_request(AgentKind::Custom, Some("my-cli")),
+        &interactive_cli,
+    )
+    .expect("custom plan");
+    assert_eq!(custom_plan.command.program, "my-cli");
+    assert_eq!(custom_plan.command.args, vec!["--model", "default"]);
+    assert_eq!(
+        custom_plan.command.initial_input.as_deref(),
+        Some("System instructions:\nfollow rules\n\nTask:\nship it\n")
+    );
+    assert!(custom_plan
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("delivering prompt via stdin")));
+}
+
+#[test]
+fn supports_explicit_cli_arg_and_disabled_prompt_delivery_and_env_overrides() {
+    let request = AgentLaunchRequest {
+        kind: AgentKind::Custom,
+        command_override: Some("my-runner".to_string()),
+        args: vec!["run".to_string()],
+        system_prompt: None,
+        task_prompt: Some("check status".to_string()),
+    };
+
+    let with_flag = build_launch_plan(
+        &request,
+        &AgentLaunchOptions::default()
+            .with_prompt_delivery(PromptDelivery::CliArg {
+                flag: Some(" --message ".to_string()),
+            })
+            .with_env("TERM", "vt100")
+            .with_env("AGENT_PROFILE", "strict"),
+    )
+    .expect("flag delivery builds");
+    assert_eq!(
+        with_flag.command.args,
+        vec!["run", "--message", "Task:\ncheck status"]
+    );
+    assert_eq!(with_flag.command.initial_input, None);
+    assert_eq!(
+        with_flag.env,
+        vec![
+            ("TERM".to_string(), "vt100".to_string()),
+            ("AGENT_PROFILE".to_string(), "strict".to_string()),
+        ]
+    );
+
+    let disabled = build_launch_plan(
+        &request,
+        &AgentLaunchOptions::default().with_prompt_delivery(PromptDelivery::Disabled),
+    )
+    .expect("disabled prompt builds");
+    assert_eq!(disabled.command.args, vec!["run"]);
+    assert_eq!(disabled.command.initial_input, None);
+
+    let invalid_key = build_launch_plan(
+        &request,
+        &AgentLaunchOptions::default().with_env("BAD=KEY", "value"),
+    )
+    .expect_err("env key with = is rejected");
+    assert_eq!(invalid_key, AdapterError::InvalidEnvironmentKey);
+
+    let nul_value = build_launch_plan(
+        &request,
+        &AgentLaunchOptions::default().with_env("SAFE_KEY", "secret\0value"),
+    )
+    .expect_err("env value with NUL is rejected");
+    assert_eq!(
+        nul_value,
+        AdapterError::EnvironmentValueContainsNul("SAFE_KEY".to_string())
+    );
+    assert!(!nul_value.to_string().contains("secret"));
+}
+
+#[test]
+fn probes_missing_custom_and_invalid_commands_without_host_dependencies() {
+    let custom_missing = probe_agent_with_options(
+        AgentKind::Custom,
+        &AgentProbeOptions::default().with_path_env(OsString::new()),
+    );
+    assert_eq!(custom_missing.status, ProbeStatus::MissingCommandOverride);
+    assert!(!custom_missing.is_ready());
+    assert!(custom_missing.diagnostic.is_some());
+
+    let nul_override = probe_agent_with_options(
+        AgentKind::Codex,
+        &AgentProbeOptions::default().with_command_override("codex\0bad"),
+    );
+    assert_eq!(nul_override.status, ProbeStatus::InvalidCommand);
+    assert!(!nul_override.is_ready());
+
+    let not_found = probe_agent_with_options(
+        AgentKind::Claude,
+        &AgentProbeOptions::default().with_path_env(OsString::new()),
+    );
+    assert_eq!(not_found.status, ProbeStatus::NotFound);
+    assert_eq!(not_found.requested_program.as_deref(), Some("claude"));
+    assert!(!not_found.is_ready());
+    assert!(not_found
+        .diagnostic
+        .as_deref()
+        .is_some_and(|message| message.contains("claude")));
+}
+
+#[cfg(unix)]
+#[test]
+fn probes_all_five_agents_with_mock_path_and_extracts_versions() {
+    let temp = TempDir::new("probe-all");
+    write_script(
+        temp.path(),
+        "codex",
+        "#!/bin/sh\necho 'codex-cli 0.180.0'\n",
+        true,
+    );
+    write_script(
+        temp.path(),
+        "claude",
+        "#!/bin/sh\nprintf '\\033[32mclaude 2.1.0\\033[0m\\n'\n",
+        true,
+    );
+    write_script(
+        temp.path(),
+        "opencode",
+        "#!/bin/sh\necho 'opencode v2.6.7' >&2\n",
+        true,
+    );
+    write_script(
+        temp.path(),
+        "agy",
+        "#!/bin/sh\necho ''\necho '1.6.5'\n",
+        true,
+    );
+    let custom_path = write_script(
+        temp.path(),
+        "my-custom-agent",
+        "#!/bin/sh\necho 'should not run unless requested'\nexit 1\n",
+        true,
+    );
+
+    let reports = probe_all_agents_with_path(Some(temp.path().as_os_str()), true);
+    assert_eq!(reports.len(), 5);
+
+    let codex = reports
+        .iter()
+        .find(|report| report.kind == AgentKind::Codex)
+        .expect("codex report");
+    assert_eq!(
+        codex.status,
+        ProbeStatus::Available,
+        "codex diagnostic: {:?}",
+        codex.diagnostic
+    );
+    assert!(codex.is_available());
+    assert_eq!(codex.version.as_deref(), Some("codex-cli 0.180.0"));
+    assert_eq!(codex.resolved_path, Some(temp.path().join("codex")));
+
+    let claude = reports
+        .iter()
+        .find(|report| report.kind == AgentKind::Claude)
+        .expect("claude report");
+    assert_eq!(claude.status, ProbeStatus::Available);
+    assert_eq!(claude.version.as_deref(), Some("claude 2.1.0"));
+
+    let opencode = reports
+        .iter()
+        .find(|report| report.kind == AgentKind::OpenCode)
+        .expect("opencode report");
+    assert_eq!(opencode.status, ProbeStatus::Available);
+    assert_eq!(opencode.version.as_deref(), Some("opencode v2.6.7"));
+
+    let agy = reports
+        .iter()
+        .find(|report| report.kind == AgentKind::Agy)
+        .expect("agy report");
+    assert_eq!(agy.status, ProbeStatus::Available);
+    assert_eq!(agy.version.as_deref(), Some("1.6.5"));
+
+    let custom_default = reports
+        .iter()
+        .find(|report| report.kind == AgentKind::Custom)
+        .expect("custom report");
+    assert_eq!(custom_default.status, ProbeStatus::MissingCommandOverride);
+
+    let custom_with_override = probe_agent_with_options(
+        AgentKind::Custom,
+        &AgentProbeOptions::default()
+            .with_command_override(custom_path.to_string_lossy().into_owned()),
+    );
+    assert_eq!(custom_with_override.status, ProbeStatus::Available);
+    assert_eq!(custom_with_override.version, None);
+    assert_eq!(custom_with_override.resolved_path, Some(custom_path));
+}
+
+#[cfg(unix)]
+#[test]
+fn handles_non_executable_directory_nonzero_and_timeout_during_probing() {
+    let temp = TempDir::new("probe-edge");
+
+    write_script(temp.path(), "codex", "#!/bin/sh\necho 'nope'\n", false);
+    let non_exec = probe_agent_with_options(
+        AgentKind::Codex,
+        &AgentProbeOptions::default().with_path_env(temp.path().as_os_str()),
+    );
+    assert_eq!(non_exec.status, ProbeStatus::NotExecutable);
+    assert!(!non_exec.is_ready());
+    assert!(non_exec
+        .diagnostic
+        .as_deref()
+        .is_some_and(|message| message.contains("execute permission")));
+
+    let dir_as_binary = temp.path().join("claude");
+    fs::create_dir_all(&dir_as_binary).expect("create dir named claude");
+    let dir_report = probe_agent_with_options(
+        AgentKind::Claude,
+        &AgentProbeOptions::default().with_path_env(temp.path().as_os_str()),
+    );
+    assert_eq!(dir_report.status, ProbeStatus::NotExecutable);
+    assert!(dir_report
+        .diagnostic
+        .as_deref()
+        .is_some_and(|message| message.contains("directory")));
+
+    write_script(temp.path(), "opencode", "#!/bin/sh\nexit 2\n", true);
+    let failing_version = probe_agent_with_options(
+        AgentKind::OpenCode,
+        &AgentProbeOptions::default().with_path_env(temp.path().as_os_str()),
+    );
+    assert_eq!(failing_version.status, ProbeStatus::AvailableUnverified);
+    assert!(failing_version.is_ready());
+    assert!(!failing_version.is_available());
+    assert!(failing_version
+        .diagnostic
+        .as_deref()
+        .is_some_and(|message| message.contains("status 2")));
+
+    write_script(temp.path(), "agy", "#!/bin/sh\nexec sleep 5\n", true);
+    let timed_out = probe_agent_with_options(
+        AgentKind::Agy,
+        &AgentProbeOptions::default()
+            .with_path_env(temp.path().as_os_str())
+            .with_version_timeout(Duration::from_millis(80)),
+    );
+    assert_eq!(timed_out.status, ProbeStatus::AvailableUnverified);
+    assert!(timed_out.is_ready());
+    assert!(timed_out
+        .diagnostic
+        .as_deref()
+        .is_some_and(|message| message.contains("timed out")));
+}
+
+#[cfg(unix)]
+#[test]
+fn prepare_launch_resolves_binary_surfaces_unverified_warnings_and_fails_fast_when_missing() {
+    let temp = TempDir::new("prepare-launch");
+    let codex_bin = write_script(
+        temp.path(),
+        "codex",
+        "#!/bin/sh\necho 'codex-cli 0.180.0'\n",
+        true,
+    );
+    write_script(temp.path(), "agy", "#!/bin/sh\nexit 1\n", true);
+
+    let probe_options = AgentProbeOptions::default().with_path_env(temp.path().as_os_str());
+    let codex_plan = prepare_launch(
+        &AgentLaunchRequest {
+            kind: AgentKind::Codex,
+            command_override: None,
+            args: Vec::new(),
+            system_prompt: None,
+            task_prompt: Some("inspect repo".to_string()),
+        },
+        &probe_options,
+    )
+    .expect("codex launch prepares");
+    assert_eq!(
+        codex_plan.command.program,
+        codex_bin.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        codex_plan
+            .probe
+            .as_ref()
+            .and_then(|report| report.version.as_deref()),
+        Some("codex-cli 0.180.0")
+    );
+    assert!(codex_plan.warnings.is_empty());
+
+    let agy_plan = prepare_launch(
+        &AgentLaunchRequest {
+            kind: AgentKind::Agy,
+            command_override: None,
+            args: Vec::new(),
+            system_prompt: None,
+            task_prompt: None,
+        },
+        &probe_options,
+    )
+    .expect("unverified binary still prepares with warning");
+    assert_eq!(
+        agy_plan.probe.as_ref().map(|report| report.status),
+        Some(ProbeStatus::AvailableUnverified)
+    );
+    assert_eq!(agy_plan.warnings.len(), 1);
+
+    let missing_claude = prepare_launch(
+        &AgentLaunchRequest {
+            kind: AgentKind::Claude,
+            command_override: None,
+            args: Vec::new(),
+            system_prompt: None,
+            task_prompt: None,
+        },
+        &probe_options,
+    )
+    .expect_err("missing binary fails fast");
+    assert!(matches!(
+        missing_claude,
+        AdapterError::ProgramNotAvailable {
+            kind: AgentKind::Claude,
+            ..
+        }
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn resolves_relative_custom_binary_against_working_directory() {
+    let temp = TempDir::new("relative-bin");
+    let bin_dir = temp.path().join("bin");
+    fs::create_dir_all(&bin_dir).expect("create bin dir");
+    let script = write_script(
+        &bin_dir,
+        "local-agent",
+        "#!/bin/sh\necho 'custom 1.0'\n",
+        true,
+    );
+
+    let report = probe_agent_with_options(
+        AgentKind::Custom,
+        &AgentProbeOptions::default()
+            .with_command_override("./bin/local-agent")
+            .with_working_dir(temp.path())
+            .with_version_args(vec!["--version".to_string()]),
+    );
+    assert_eq!(report.status, ProbeStatus::Available);
+    assert_eq!(report.version.as_deref(), Some("custom 1.0"));
+    assert_eq!(
+        report.resolved_path,
+        Some(temp.path().join("./bin/local-agent"))
+    );
+    assert_eq!(
+        fs::canonicalize(report.resolved_path.expect("resolved")).expect("canonical"),
+        fs::canonicalize(script).expect("canonical script")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn path_search_skips_non_executable_shadow_and_respects_skip_version_check() {
+    let first_dir = TempDir::new("path-first");
+    let second_dir = TempDir::new("path-second");
+
+    write_script(first_dir.path(), "codex", "#!/bin/sh\necho bad\n", false);
+    let real_bin = write_script(
+        second_dir.path(),
+        "codex",
+        "#!/bin/sh\necho 'should not execute when skipped'\nexit 1\n",
+        true,
+    );
+
+    let joined_path =
+        std::env::join_paths([first_dir.path(), second_dir.path()]).expect("join PATH");
+    let report = probe_agent_with_options(
+        AgentKind::Codex,
+        &AgentProbeOptions::default()
+            .with_path_env(joined_path)
+            .with_version_check(false),
+    );
+    assert_eq!(report.status, ProbeStatus::Available);
+    assert_eq!(report.resolved_path, Some(real_bin));
+    assert_eq!(report.version, None);
+}
+
+#[test]
+fn custom_adapter_impl_remains_source_compatible_with_default_trait_methods() {
+    struct MinimalAdapter;
+
+    impl AgentAdapter for MinimalAdapter {
+        fn build_command(
+            &self,
+            request: &AgentLaunchRequest,
+        ) -> Result<AgentCommand, AdapterError> {
+            DefaultAgentAdapter.build_command(request)
+        }
+    }
+
+    let adapter = MinimalAdapter;
+    assert_eq!(adapter.capabilities(AgentKind::Codex).display_name, "Codex");
+    let plan = adapter
+        .build_launch_plan(
+            &AgentLaunchRequest {
+                kind: AgentKind::OpenCode,
+                command_override: None,
+                args: Vec::new(),
+                system_prompt: None,
+                task_prompt: Some("review diff".to_string()),
+            },
+            &AgentLaunchOptions::default(),
+        )
+        .expect("default launch plan builds");
+    assert_eq!(plan.command.program, "opencode");
+    assert_eq!(
+        plan.command.initial_input.as_deref(),
+        Some("Task:\nreview diff\n")
+    );
+}
+
+#[test]
+#[ignore = "opt-in host check for installed local agent CLIs"]
+fn opt_in_probes_local_host_agent_clis() {
+    let reports = probe_all_agents();
+    assert_eq!(reports.len(), 5);
+}

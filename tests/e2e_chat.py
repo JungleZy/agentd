@@ -1,0 +1,720 @@
+#!/usr/bin/env python3
+"""Run the chat UI against a real headless Chrome instance.
+
+This test intentionally uses Chrome DevTools Protocol directly so it does not
+require npm, Playwright, or a browser automation service in the repository.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import socket
+import shutil
+import struct
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CHROME = os.environ.get("AGENTD_E2E_CHROME", "/opt/google/chrome/chrome")
+SCREENSHOT = os.environ.get("AGENTD_E2E_SCREENSHOT")
+
+
+def http_json(url: str, method: str = "GET", body=None, token: str | None = None):
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(url, data=data, method=method)
+    if body is not None:
+        request.add_header("content-type", "application/json")
+    if token:
+        request.add_header("authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            payload = response.read()
+            return response.status, (json.loads(payload.decode()) if payload else None)
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode(errors="replace")
+        raise AssertionError(f"{method} {url} returned {error.code}: {detail}") from error
+
+
+class DevTools:
+    def __init__(self, websocket_url: str):
+        parsed = urllib.parse.urlsplit(websocket_url)
+        self.sock = socket.create_connection((parsed.hostname, parsed.port), timeout=10)
+        key = base64.b64encode(os.urandom(16)).decode()
+        path = parsed.path or "/"
+        self.sock.sendall(
+            (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: {parsed.hostname}:{parsed.port}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            ).encode()
+        )
+        response = self._read_until(b"\r\n\r\n")
+        if b" 101 " not in response:
+            raise AssertionError(f"CDP websocket handshake failed: {response!r}")
+        self.next_id = 0
+
+    def _read_until(self, marker: bytes) -> bytes:
+        data = b""
+        while marker not in data:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise AssertionError("socket closed during CDP handshake")
+            data += chunk
+        return data
+
+    def _frame(self, payload: bytes) -> bytes:
+        mask = os.urandom(4)
+        length = len(payload)
+        if length < 126:
+            header = bytes([0x81, 0x80 | length])
+        elif length < 65536:
+            header = bytes([0x81, 0x80 | 126]) + struct.pack("!H", length)
+        else:
+            header = bytes([0x81, 0x80 | 127]) + struct.pack("!Q", length)
+        masked = bytes(value ^ mask[index % 4] for index, value in enumerate(payload))
+        return header + mask + masked
+
+    def _recv_exact(self, size: int) -> bytes:
+        data = bytearray()
+        while len(data) < size:
+            chunk = self.sock.recv(size - len(data))
+            if not chunk:
+                raise AssertionError("CDP websocket closed")
+            data.extend(chunk)
+        return bytes(data)
+
+    def _recv(self) -> bytes:
+        header = self._recv_exact(2)
+        opcode = header[0] & 0x0F
+        length = header[1] & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", self._recv_exact(2))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", self._recv_exact(8))[0]
+        masked = header[1] & 0x80
+        mask = self._recv_exact(4) if masked else b""
+        payload = self._recv_exact(length)
+        if masked:
+            payload = bytes(value ^ mask[index % 4] for index, value in enumerate(payload))
+        if opcode == 0x8:
+            raise AssertionError("CDP websocket closed by browser")
+        if opcode != 0x1:
+            return self._recv()
+        return payload
+
+    def evaluate(self, expression: str):
+        self.next_id += 1
+        request_id = self.next_id
+        message = {
+            "id": request_id,
+            "method": "Runtime.evaluate",
+            "params": {
+                "expression": expression,
+                "awaitPromise": True,
+                "returnByValue": True,
+                "userGesture": True,
+            },
+        }
+        self.sock.sendall(self._frame(json.dumps(message).encode()))
+        while True:
+            response = json.loads(self._recv().decode())
+            if response.get("id") != request_id:
+                continue
+            if "exceptionDetails" in response.get("result", {}):
+                raise AssertionError(response["result"]["exceptionDetails"])
+            result = response.get("result", {}).get("result", {})
+            if "value" in result:
+                return result["value"]
+            return None
+
+    def command(self, method: str, params=None):
+        self.next_id += 1
+        request_id = self.next_id
+        message = {"id": request_id, "method": method, "params": params or {}}
+        self.sock.sendall(self._frame(json.dumps(message).encode()))
+        while True:
+            response = json.loads(self._recv().decode())
+            if response.get("id") != request_id:
+                continue
+            if "error" in response:
+                raise AssertionError(response["error"])
+            return response.get("result", {})
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def wait_for(predicate, timeout=15, description="condition"):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            value = predicate()
+        except (OSError, urllib.error.URLError):
+            value = False
+        if value:
+            return value
+        time.sleep(0.15)
+    raise AssertionError(f"timed out waiting for {description}")
+
+
+def free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        return listener.getsockname()[1]
+
+
+def main():
+    if not os.path.exists(CHROME):
+        raise SystemExit(f"Chrome not found at {CHROME}")
+    binary = os.path.join(ROOT, "target", "debug", "agentd")
+    if not os.path.exists(binary):
+        subprocess.run(["cargo", "build", "-p", "agentd"], cwd=ROOT, check=True)
+    port = free_port()
+    cdp_port = free_port()
+    remote_port = free_port()
+    base = f"http://127.0.0.1:{port}"
+    remote_base = f"http://127.0.0.1:{remote_port}"
+    data_dir = tempfile.mkdtemp(prefix="agentd-e2e-data-")
+    remote_data_dir = tempfile.mkdtemp(prefix="agentd-e2e-remote-data-")
+    chrome_dir = tempfile.mkdtemp(prefix="agentd-e2e-chrome-")
+    project_dir = tempfile.mkdtemp(prefix="agentd-e2e-project-")
+    remote_project_dir = tempfile.mkdtemp(prefix="agentd-e2e-remote-project-")
+    remote_readonly_project_dir = tempfile.mkdtemp(prefix="agentd-e2e-remote-readonly-project-")
+    recovered_project_dir = tempfile.mkdtemp(prefix="agentd-e2e-recovered-project-")
+    ui_project_dir = tempfile.mkdtemp(prefix="agentd-e2e-ui-project-")
+    artifact_path = os.path.join(data_dir, "browser-artifact.txt")
+    with open(artifact_path, "w", encoding="utf-8") as artifact_file:
+        artifact_file.write("browser artifact")
+    source_file = os.path.join(project_dir, "README.md")
+    with open(source_file, "w", encoding="utf-8") as project_file:
+        project_file.write("browser file\n")
+    service = None
+    remote_service = None
+    chrome = None
+    devtools = None
+    try:
+        service = subprocess.Popen(
+            [binary, "serve", "--bind", f"127.0.0.1:{port}", "--data-dir", data_dir],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        wait_for(lambda: http_json(f"{base}/api/v1/health")[0] == 200, description="agentd health")
+
+        scopes = ["host:read", "project:read", "project:write", "task:write", "run:control", "terminal:operate", "file:read", "file:write"]
+        admin_scopes = [*scopes, "host:admin"]
+        remote_environment = os.environ.copy()
+        remote_environment["AGENTD_CORS_ORIGINS"] = base
+        remote_service = subprocess.Popen(
+            [binary, "serve", "--bind", f"127.0.0.1:{remote_port}", "--data-dir", remote_data_dir],
+            cwd=ROOT,
+            env=remote_environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        wait_for(lambda: http_json(f"{remote_base}/api/v1/health")[0] == 200, description="remote agentd health")
+        _, remote_pair = http_json(f"{remote_base}/api/v1/pair/create", "POST", {
+            "client_name": "browser-remote-e2e",
+            "requested_scopes": admin_scopes,
+            "expires_in_secs": 300,
+        })
+        remote_fragment = urllib.parse.urlsplit(remote_pair["invitation"]).fragment
+        _, remote_exchanged = http_json(f"{remote_base}/api/v1/pair/exchange", "POST", {
+            "protocol": 1,
+            "bootstrap_token": remote_fragment,
+            "client_name": "browser-remote-api",
+            "requested_scopes": admin_scopes,
+        })
+        remote_token = remote_exchanged["refresh_token"]
+        remote_project_id = http_json(f"{remote_base}/api/v1/projects", "POST", {
+            "name": "Remote Browser E2E",
+            "root_path": remote_project_dir,
+        }, remote_token)[1]["project"]["id"]
+        _, remote_ui_pair = http_json(f"{remote_base}/api/v1/pair/create", "POST", {
+            "client_name": "browser-remote-ui",
+            "requested_scopes": scopes,
+            "expires_in_secs": 300,
+        })
+        readonly_scopes = ["host:read", "project:read", "file:read"]
+        _, remote_readonly_pair = http_json(f"{remote_base}/api/v1/pair/create", "POST", {
+            "client_name": "browser-remote-readonly-ui",
+            "requested_scopes": readonly_scopes,
+            "expires_in_secs": 300,
+        })
+        remote_readonly_project_id = http_json(f"{remote_base}/api/v1/projects", "POST", {
+            "name": "Remote Readonly E2E",
+            "root_path": remote_readonly_project_dir,
+        }, remote_token)[1]["project"]["id"]
+        _, pair = http_json(f"{base}/api/v1/pair/create", "POST", {
+            "client_name": "browser-e2e",
+            "requested_scopes": scopes,
+            "expires_in_secs": 300,
+        })
+        fragment = urllib.parse.urlsplit(pair["invitation"]).fragment
+        _, exchanged = http_json(f"{base}/api/v1/pair/exchange", "POST", {
+            "protocol": 1,
+            "bootstrap_token": fragment,
+            "client_name": "browser-e2e",
+            "requested_scopes": scopes,
+        })
+        token = exchanged["refresh_token"]
+        project_id = http_json(f"{base}/api/v1/projects", "POST", {
+            "name": "Browser E2E",
+            "root_path": project_dir,
+        }, token)[1]["project"]["id"]
+        bot_id = http_json(f"{base}/api/v1/projects/{project_id}/bots", "POST", {
+            "name": "E2E worker",
+            "role": "developer",
+            "agent_kind": "custom",
+        }, token)[1]["bot"]["id"]
+        task = http_json(f"{base}/api/v1/projects/{project_id}/tasks", "POST", {
+            "title": "Chat browser test",
+            "description": "exercise pagination search and unread badges",
+            "assignee_bot_id": bot_id,
+        }, token)[1]["task"]
+        task = http_json(f"{base}/api/v1/tasks/{task['id']}/transition", "POST", {
+            "expected_version": task["version"], "status": "ready",
+        }, token)[1]["task"]
+        task = http_json(f"{base}/api/v1/tasks/{task['id']}/transition", "POST", {
+            "expected_version": task["version"], "status": "dispatching",
+        }, token)[1]["task"]
+        run_id = http_json(f"{base}/api/v1/projects/{project_id}/runs", "POST", {
+            "task_id": task["id"], "bot_id": bot_id,
+        }, token)[1]["run"]["id"]
+        command = "for i in $(seq 1 60); do printf 'needle-%s\\n' \"$i\"; sleep .04; done"
+        http_json(f"{base}/api/v1/runs/{run_id}/start", "POST", {
+            "command": "sh", "args": ["-c", command],
+        }, token)
+        wait_for(
+            lambda: len(http_json(f"{base}/api/v1/runs/{run_id}/messages?limit=100", token=token)[1]["messages"]) >= 55,
+            timeout=15,
+            description="persisted agent output",
+        )
+
+        chrome = subprocess.Popen([
+            CHROME, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+            f"--remote-debugging-port={cdp_port}", f"--user-data-dir={chrome_dir}",
+            "--window-size=1440,1200", f"{base}/",
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        def target():
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json/list", timeout=5) as response:
+                    pages = json.loads(response.read().decode())
+            except (OSError, urllib.error.URLError):
+                return None
+            return next((page for page in pages if page.get("type") == "page"), None)
+        page = wait_for(target, description="Chrome CDP page")
+        devtools = DevTools(page["webSocketDebuggerUrl"])
+        wait_for(lambda: devtools.evaluate("document.readyState") == "complete", description="Web UI load")
+        wait_for(
+            lambda: "Browser E2E" in (devtools.evaluate("document.body.textContent") or ""),
+            description="project rendered in Web UI",
+        )
+        page_text = devtools.evaluate("document.body.textContent") or ""
+        assert "E2E worker" in page_text
+        assert "Chat browser test" in page_text
+        wait_for(
+            lambda: "README.md" in (devtools.evaluate("document.querySelector('#files-list').textContent") or ""),
+            description="project file list",
+        )
+        devtools.evaluate("[...document.querySelectorAll('#files-list [data-file-kind=file]')].find(item => item.dataset.filePath === 'README.md')?.click()")
+        wait_for(
+            lambda: "browser file" in (devtools.evaluate("document.querySelector('#file-editor').value") or ""),
+            description="project file editor",
+        )
+        devtools.evaluate("document.querySelector('#file-editor').value = 'browser file updated\\n'; document.querySelector('#file-save-button').click()")
+        wait_for(
+            lambda: http_json(f"{base}/api/v1/projects/{project_id}/files/README.md", token=token)[1]["content"] == "browser file updated\n",
+            description="project file save",
+        )
+        http_json(f"{base}/api/v1/projects/{project_id}/files/README.md", "PUT", {
+            "content": "remote concurrent change\n",
+        }, token)
+        devtools.evaluate("document.querySelector('#file-editor').value = 'stale browser edit\\n'; document.querySelector('#file-save-button').click()")
+        wait_for(
+            lambda: http_json(f"{base}/api/v1/projects/{project_id}/files/README.md", token=token)[1]["content"] == "remote concurrent change\n",
+            description="file conflict preserves concurrent content",
+        )
+        devtools.evaluate("window.prompt = () => 'created-by-ui.txt'; document.querySelector('#file-new-button').click()")
+        wait_for(
+            lambda: "created-by-ui.txt" in (devtools.evaluate("document.querySelector('#files-list').textContent") or ""),
+            description="file creation through UI",
+        )
+        devtools.evaluate("window.confirm = () => true; document.querySelector('#file-delete-button').click()")
+        wait_for(
+            lambda: "created-by-ui.txt" not in (devtools.evaluate("document.querySelector('#files-list').textContent") or ""),
+            description="file deletion through UI",
+        )
+        devtools.evaluate("window.prompt = () => 'ui-directory'; document.querySelector('#directory-new-button').click()")
+        wait_for(
+            lambda: "ui-directory" in (devtools.evaluate("document.querySelector('#files-list').textContent") or ""),
+            description="directory creation through UI",
+        )
+        devtools.evaluate("[...document.querySelectorAll('#files-list [data-file-kind=directory]')].find(item => item.dataset.filePath === 'ui-directory')?.click()")
+        wait_for(
+            lambda: devtools.evaluate("document.querySelector('#files-path').value") == "ui-directory",
+            description="directory navigation through UI",
+        )
+        for file_name in ("batch-a.txt", "batch-b.txt"):
+            devtools.evaluate(f"window.prompt = () => {json.dumps(file_name)}; document.querySelector('#file-new-button').click()")
+            wait_for(
+                lambda file_name=file_name: file_name in (devtools.evaluate("document.querySelector('#files-list').textContent") or ""),
+                description=f"batch file {file_name} creation through UI",
+            )
+        for directory_name in ("copy-target", "move-target"):
+            devtools.evaluate(f"window.prompt = () => {json.dumps(directory_name)}; document.querySelector('#directory-new-button').click()")
+            wait_for(
+                lambda directory_name=directory_name: directory_name in (devtools.evaluate("document.querySelector('#files-list').textContent") or ""),
+                description=f"batch {directory_name} directory creation through UI",
+            )
+        devtools.evaluate("[...document.querySelectorAll('#files-list [data-file-select]')].forEach(input => { if (!input.checked) input.click(); })")
+        wait_for(
+            lambda: devtools.evaluate("!document.querySelector('#files-batch-delete-button').disabled") is True,
+            description="batch delete selection",
+        )
+        devtools.evaluate("window.prompt = () => 'copy-target'; window.confirm = () => true; document.querySelector('#files-batch-copy-button').click()")
+        wait_for(
+            lambda: "文件已批量复制" in (devtools.evaluate("document.querySelector('#notice').textContent") or ""),
+            description="batch file copy through UI",
+        )
+        devtools.evaluate("[...document.querySelectorAll('#files-list [data-file-kind=directory]')].find(item => item.dataset.filePath === 'ui-directory/copy-target')?.click()")
+        wait_for(
+            lambda: devtools.evaluate("document.querySelector('#files-path').value") == "ui-directory/copy-target",
+            description="copied files rendered in target directory",
+        )
+        wait_for(
+            lambda: all(file_name in (devtools.evaluate("document.querySelector('#files-list').textContent") or "") for file_name in ("batch-a.txt", "batch-b.txt")),
+            description="copied files rendered in target directory",
+        )
+        devtools.evaluate("document.querySelector('#files-list [data-file-kind=directory][data-file-path=' + JSON.stringify('ui-directory') + ']')?.click()")
+        wait_for(
+            lambda: devtools.evaluate("document.querySelector('#files-path').value") == "ui-directory",
+            description="return to source directory after copy",
+        )
+        devtools.evaluate("[...document.querySelectorAll('#files-list [data-file-select]')].forEach(input => { if (!input.checked) input.click(); })")
+        move_selection_state = devtools.evaluate("JSON.stringify({path: document.querySelector('#files-path').value, files: [...document.querySelectorAll('#files-list [data-file-select]')].map(input => ({path: input.dataset.fileSelect, checked: input.checked})), disabled: document.querySelector('#files-batch-move-button')?.disabled})")
+        assert devtools.evaluate("document.querySelectorAll('#files-list [data-file-select]').length") == 2, move_selection_state
+        wait_for(
+            lambda: devtools.evaluate("!document.querySelector('#files-batch-move-button').disabled") is True,
+            description="batch move selection",
+        )
+        devtools.evaluate("window.prompt = () => 'move-target'; window.confirm = () => true; document.querySelector('#files-batch-move-button').click()")
+        wait_for(
+            lambda: any(message in (devtools.evaluate("document.querySelector('#notice').textContent") or "") for message in ("文件已批量移动", "批量移动失败")),
+            description="batch file move through UI",
+        )
+        assert "批量移动失败" not in (devtools.evaluate("document.querySelector('#notice').textContent") or "")
+        wait_for(
+            lambda: "batch-a.txt" not in (devtools.evaluate("document.querySelector('#files-list').textContent") or "") and "batch-b.txt" not in (devtools.evaluate("document.querySelector('#files-list').textContent") or ""),
+            description="moved files leave source directory",
+        )
+        devtools.evaluate("[...document.querySelectorAll('#files-list [data-file-kind=directory]')].find(item => item.dataset.filePath === 'ui-directory/move-target')?.click()")
+        wait_for(
+            lambda: devtools.evaluate("document.querySelector('#files-path').value") == "ui-directory/move-target",
+            description="moved files rendered in target directory",
+        )
+        wait_for(
+            lambda: all(file_name in (devtools.evaluate("document.querySelector('#files-list').textContent") or "") for file_name in ("batch-a.txt", "batch-b.txt")),
+            description="moved files rendered in target directory",
+        )
+        devtools.evaluate("document.querySelector('#files-list [data-file-kind=directory][data-file-path=' + JSON.stringify('ui-directory') + ']')?.click()")
+        wait_for(
+            lambda: devtools.evaluate("document.querySelector('#files-path').value") == "ui-directory",
+            description="return to source directory after move",
+        )
+        devtools.evaluate("[...document.querySelectorAll('#files-list [data-file-kind=directory]')].find(item => item.dataset.filePath === 'ui-directory/copy-target')?.click()")
+        wait_for(
+            lambda: devtools.evaluate("document.querySelector('#files-path').value") == "ui-directory/copy-target",
+            description="copied files available for batch cleanup",
+        )
+        wait_for(
+            lambda: all(file_name in (devtools.evaluate("document.querySelector('#files-list').textContent") or "") for file_name in ("batch-a.txt", "batch-b.txt")),
+            description="copied files available for batch cleanup",
+        )
+        devtools.evaluate("[...document.querySelectorAll('#files-list [data-file-select]')].forEach(input => { if (!input.checked) input.click(); })")
+        devtools.evaluate("window.confirm = () => true; document.querySelector('#files-batch-delete-button').click()")
+        wait_for(
+            lambda: "batch-a.txt" not in (devtools.evaluate("document.querySelector('#files-list').textContent") or "") and "batch-b.txt" not in (devtools.evaluate("document.querySelector('#files-list').textContent") or ""),
+            description="batch copied file deletion through UI",
+        )
+        devtools.evaluate("document.querySelector('#files-list [data-file-kind=directory][data-file-path=' + JSON.stringify('ui-directory') + ']')?.click()")
+        wait_for(
+            lambda: devtools.evaluate("document.querySelector('#files-path').value") == "ui-directory",
+            description="return to directory after copied file cleanup",
+        )
+        devtools.evaluate("document.querySelector('#files-list [data-file-kind=directory][data-file-path=' + JSON.stringify('') + ']')?.click()")
+        wait_for(
+            lambda: devtools.evaluate("document.querySelector('#files-path').value") == "",
+            description="return to project root after batch operation",
+        )
+        wait_for(
+            lambda: devtools.evaluate("document.querySelector('.run-unread')?.textContent || ''"),
+            description="Run unread badge",
+        )
+        badge = devtools.evaluate("document.querySelector('.run-unread')?.textContent || ''")
+        assert badge.startswith("未读 "), badge
+
+        devtools.evaluate("document.querySelector('.add-host').open = true")
+        devtools.evaluate(f"""(() => {{
+            const form = document.querySelector('#host-form');
+            form.querySelector('input[name=name]').value = 'Remote Readonly';
+            form.querySelector('input[name=url]').value = {json.dumps(remote_readonly_pair['invitation'])};
+            form.dispatchEvent(new SubmitEvent('submit', {{bubbles: true, cancelable: true, submitter: form.querySelector('button[type=submit]')}}));
+        }})()""")
+        wait_for(
+            lambda: "Remote Readonly" in (devtools.evaluate("document.querySelector('#host-list').textContent") or ""),
+            description="remote readonly host added through pairing UI",
+        )
+        devtools.evaluate("(() => { const select = document.querySelector('#host-select'); const option = [...select.options].find(item => item.textContent === 'Remote Readonly'); if (option) { select.value = option.value; select.dispatchEvent(new Event('change', {bubbles: true})); } })()")
+        wait_for(
+            lambda: devtools.evaluate("document.querySelector('#project-name').textContent") == "Remote Readonly E2E",
+            description="remote readonly host switch",
+        )
+        readonly_token = devtools.evaluate("JSON.parse(localStorage.getItem('agentd.web.hosts.v1')).find(host => host.name === 'Remote Readonly')?.token")
+        assert readonly_token, "readonly browser token should be persisted after pairing"
+        readonly_status = devtools.evaluate(
+            f"fetch({json.dumps(remote_base + f'/api/v1/projects/{remote_readonly_project_id}/files/permission-probe.txt')}, {{method: 'PUT', headers: {{'Authorization': 'Bearer ' + {json.dumps(readonly_token)}, 'Content-Type': 'application/json'}}, body: JSON.stringify({{content: 'denied'}})}}).then(response => response.status)"
+        )
+        assert readonly_status == 403, readonly_status
+        readonly_controls = devtools.evaluate("JSON.stringify({file: document.querySelector('#file-new-button').disabled, directory: document.querySelector('#directory-new-button').disabled, delete: document.querySelector('#files-batch-delete-button').disabled, copy: document.querySelector('#files-batch-copy-button').disabled, move: document.querySelector('#files-batch-move-button').disabled})")
+        assert devtools.evaluate("document.querySelector('#file-new-button').disabled && document.querySelector('#directory-new-button').disabled && document.querySelector('#files-batch-delete-button').disabled && document.querySelector('#files-batch-copy-button').disabled && document.querySelector('#files-batch-move-button').disabled") is True, readonly_controls
+
+        devtools.evaluate("document.querySelector('.add-host').open = true")
+        devtools.evaluate(f"""(() => {{
+            const form = document.querySelector('#host-form');
+            form.querySelector('input[name=name]').value = 'Remote Host';
+            form.querySelector('input[name=url]').value = {json.dumps(remote_ui_pair['invitation'])};
+            form.dispatchEvent(new SubmitEvent('submit', {{bubbles: true, cancelable: true, submitter: form.querySelector('button[type=submit]')}}));
+        }})()""")
+        wait_for(
+            lambda: "Remote Host" in (devtools.evaluate("document.querySelector('#host-list').textContent") or ""),
+            description="remote host added through pairing UI",
+        )
+        wait_for(
+            lambda: "Remote Browser E2E" in (devtools.evaluate("document.querySelector('#project-list').textContent") or ""),
+            description="remote host project loaded",
+        )
+        devtools.evaluate("(() => { const select = document.querySelector('#host-select'); const option = [...select.options].find(item => item.textContent === 'Remote Host'); if (option) { select.value = option.value; select.dispatchEvent(new Event('change', {bubbles: true})); } })()")
+        wait_for(
+            lambda: "Remote Browser E2E" in (devtools.evaluate("document.querySelector('#project-list').textContent") or ""),
+            description="read-write remote project list",
+        )
+        devtools.evaluate("[...document.querySelectorAll('#project-list [data-project-id]')].find(item => item.textContent.includes('Remote Browser E2E'))?.click()")
+        wait_for(
+            lambda: devtools.evaluate("document.querySelector('#project-name').textContent") == "Remote Browser E2E",
+            description="remote host switch",
+        )
+        devtools.evaluate("window.prompt = () => 'remote-permission-ok.txt'; document.querySelector('#file-new-button').click()")
+        wait_for(
+            lambda: "remote-permission-ok.txt" in (devtools.evaluate("document.querySelector('#files-list').textContent") or ""),
+            description="read-write remote host permits file write",
+        )
+        devtools.evaluate("window.confirm = () => true; document.querySelector('#file-delete-button').click()")
+        wait_for(
+            lambda: "remote-permission-ok.txt" not in (devtools.evaluate("document.querySelector('#files-list').textContent") or ""),
+            description="remote permission test cleanup",
+        )
+        remote_service.terminate()
+        remote_service.wait(timeout=5)
+        remote_service = None
+        wait_for(
+            lambda: devtools.evaluate("document.querySelector('#connection-state').textContent") == "连接失败",
+            timeout=20,
+            description="remote host disconnect state",
+        )
+        remote_service = subprocess.Popen(
+            [binary, "serve", "--bind", f"127.0.0.1:{remote_port}", "--data-dir", remote_data_dir],
+            cwd=ROOT,
+            env=remote_environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        wait_for(lambda: http_json(f"{remote_base}/api/v1/health")[0] == 200, description="remote agentd restart")
+        wait_for(
+            lambda: devtools.evaluate("document.querySelector('#connection-state').textContent") == "已连接",
+            timeout=20,
+            description="remote host reconnect state",
+        )
+        recovered_project = http_json(f"{remote_base}/api/v1/projects", "POST", {
+            "name": "Remote Reconnected E2E",
+            "root_path": recovered_project_dir,
+        }, remote_token)[1]["project"]
+        wait_for(
+            lambda: "Remote Reconnected E2E" in (devtools.evaluate("document.querySelector('#project-list').textContent") or ""),
+            timeout=8,
+            description="remote event stream after reconnect",
+        )
+        devtools.evaluate("[...document.querySelectorAll('.host-item')].find(item => item.textContent.includes('Remote Host'))?.querySelector('[data-host-action=retry]')?.click()")
+        wait_for(
+            lambda: devtools.evaluate("document.querySelector('#connection-state').textContent") == "已连接",
+            description="remote host retry action",
+        )
+        remote_client_id = devtools.evaluate("JSON.parse(localStorage.getItem('agentd.web.hosts.v1')).find(host => host.name === 'Remote Host')?.clientId")
+        remote_browser_token = devtools.evaluate("JSON.parse(localStorage.getItem('agentd.web.hosts.v1')).find(host => host.name === 'Remote Host')?.token")
+        assert remote_client_id, "browser remote client id should be persisted after pairing"
+        assert remote_browser_token, "browser remote token should be persisted after pairing"
+        revoke_status, revoke_body = http_json(
+            f"{remote_base}/api/v1/clients/{remote_client_id}/revoke",
+            "POST",
+            token=remote_token,
+        )
+        assert revoke_status == 204 and revoke_body is None
+        revoked_status = devtools.evaluate(
+            f"fetch({json.dumps(remote_base + '/api/v1/projects')}, {{headers: {{Authorization: 'Bearer ' + {json.dumps(remote_browser_token)}}}}}).then(response => response.status)"
+        )
+        assert revoked_status == 401, revoked_status
+        devtools.evaluate("[...document.querySelectorAll('.host-item')].find(item => item.textContent.includes('Remote Host'))?.querySelector('[data-host-action=retry]')?.click()")
+        wait_for(
+            lambda: devtools.evaluate("document.querySelector('#connection-state').textContent") == "连接失败",
+            timeout=15,
+            description="remote browser credential revocation",
+        )
+        devtools.evaluate("window.confirm = () => true; [...document.querySelectorAll('.host-item')].find(item => item.textContent.includes('Remote Host'))?.querySelector('[data-host-action=remove]')?.click()")
+        wait_for(
+            lambda: "Remote Host" not in (devtools.evaluate("document.querySelector('#host-list').textContent") or ""),
+            description="remote host removal action",
+        )
+        devtools.evaluate("[...document.querySelectorAll('.host-item')].find(item => item.textContent.includes('本机 Host'))?.click()")
+        wait_for(
+            lambda: devtools.evaluate("document.querySelector('#project-name').textContent") == "Browser E2E",
+            description="local host switch back",
+        )
+
+        devtools.evaluate("document.querySelector('[data-action=\\\"run-log\\\"]')?.click()")
+        wait_for(
+            lambda: int(devtools.evaluate("document.querySelectorAll('#chat-messages .chat-message.agent').length") or 0) >= 50,
+            description="chat history page",
+        )
+        assert devtools.evaluate("Boolean(document.querySelector('[data-action=\\\"terminal-run\\\"]'))") is True
+        devtools.evaluate("document.querySelector('[data-action=\\\"terminal-run\\\"]').click()")
+        wait_for(
+            lambda: devtools.evaluate("document.querySelector('#terminal-state').textContent") == "已连接",
+            description="terminal WebSocket connection",
+        )
+        wait_for(
+            lambda: "[terminal ready]" in (devtools.evaluate("document.querySelector('#terminal-output').textContent") or ""),
+            description="terminal ready event",
+        )
+        devtools.evaluate("document.querySelector('#terminal-log-button').click()")
+        wait_for(
+            lambda: "needle-42" in (devtools.evaluate("document.querySelector('#terminal-output').textContent") or ""),
+            description="terminal history log",
+        )
+        live_message = "browser-live-message"
+        http_json(f"{base}/api/v1/runs/{run_id}/messages", "POST", {
+            "protocol": 1, "body": live_message,
+        }, token)
+        wait_for(
+            lambda: live_message in (devtools.evaluate("document.querySelector('#chat-messages').textContent") or ""),
+            description="live chat event",
+        )
+        assert devtools.evaluate("!document.querySelector('#chat-load-more').hidden") is True
+        devtools.evaluate("document.querySelector('#chat-load-more').click()")
+        wait_for(
+            lambda: int(devtools.evaluate("document.querySelectorAll('#chat-messages .chat-message.agent').length") or 0) >= 55,
+            description="older chat messages",
+        )
+        devtools.evaluate("document.querySelector('#chat-search-input').value='needle-42'; document.querySelector('#chat-search-button').click()")
+        wait_for(
+            lambda: "needle-42" in (devtools.evaluate("document.querySelector('#chat-messages').textContent") or ""),
+            description="chat search result",
+        )
+        devtools.evaluate("document.querySelector('#chat-mark-read').click()")
+        wait_for(
+            lambda: not bool(devtools.evaluate("document.querySelector('.run-unread')")),
+            description="Run unread badge cleared",
+        )
+        devtools.evaluate(f"""(() => {{
+            document.querySelector('#new-project-button').click();
+            const dialog = document.querySelector('#project-dialog');
+            dialog.querySelector('input[name=name]').value = 'UI Created Project';
+            dialog.querySelector('input[name=root_path]').value = {json.dumps(ui_project_dir)};
+            dialog.querySelector('button[type=submit]').click();
+        }})()""")
+        wait_for(
+            lambda: "UI Created Project" in (devtools.evaluate("document.querySelector('#project-list').textContent") or ""),
+            description="project creation through UI",
+        )
+        document = devtools.command("DOM.getDocument", {"depth": -1})
+        node = devtools.command("DOM.querySelector", {
+            "nodeId": document["root"]["nodeId"],
+            "selector": "#artifact-form input[type=file]",
+        })
+        devtools.command("DOM.setFileInputFiles", {"nodeId": node["nodeId"], "files": [artifact_path]})
+        valid = devtools.evaluate("document.querySelector('#artifact-form').checkValidity() && document.querySelector('#artifact-form input[type=file]').files.length === 1")
+        assert valid is True, valid
+        devtools.evaluate("document.querySelector('#artifact-form').dispatchEvent(new SubmitEvent('submit', {bubbles: true, cancelable: true, submitter: document.querySelector('#artifact-form button[type=submit]')}))")
+        wait_for(
+            lambda: "attachment" in (devtools.evaluate("document.querySelector('#artifacts-list').textContent") or ""),
+            description="artifact rendered in UI",
+        )
+        devtools.evaluate("window.prompt = () => 'browser-artifact.txt'; document.querySelector('[data-action=\\\"import-artifact\\\"]').click()")
+        wait_for(
+            lambda: "Artifact 已导入项目" in (devtools.evaluate("document.querySelector('#notice').textContent") or ""),
+            description="artifact import through UI",
+        )
+        devtools.evaluate("window.confirm = () => true; document.querySelector('[data-action=\\\"delete-artifact\\\"]').click()")
+        wait_for(
+            lambda: "还没有 Artifact" in (devtools.evaluate("document.querySelector('#artifacts-list').textContent") or ""),
+            description="artifact deletion through UI",
+        )
+        devtools.evaluate("const filter = document.querySelector('#event-filter'); filter.value = 'run'; filter.dispatchEvent(new Event('input', {bubbles: true}))")
+        wait_for(
+            lambda: int(devtools.evaluate("document.querySelectorAll('#events-list .event-row').length") or 0) > 0,
+            description="event filter results",
+        )
+        devtools.evaluate("document.querySelector('#event-filter').value = ''; document.querySelector('#event-filter').dispatchEvent(new Event('input', {bubbles: true}))")
+        if SCREENSHOT:
+            screenshot = devtools.command("Page.captureScreenshot", {"format": "png", "captureBeyondViewport": True})
+            with open(SCREENSHOT, "wb") as screenshot_file:
+                screenshot_file.write(base64.b64decode(screenshot["data"]))
+        print("browser E2E passed")
+    finally:
+        if devtools:
+            devtools.close()
+        if chrome:
+            chrome.terminate()
+            try:
+                chrome.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                chrome.kill()
+                chrome.wait(timeout=5)
+        if service:
+            service.terminate()
+            try:
+                service.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                service.kill()
+                service.wait(timeout=5)
+        if remote_service:
+            remote_service.terminate()
+            try:
+                remote_service.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                remote_service.kill()
+                remote_service.wait(timeout=5)
+        shutil.rmtree(chrome_dir, ignore_errors=True)
+        shutil.rmtree(data_dir, ignore_errors=True)
+        shutil.rmtree(project_dir, ignore_errors=True)
+        shutil.rmtree(remote_data_dir, ignore_errors=True)
+        shutil.rmtree(remote_project_dir, ignore_errors=True)
+        shutil.rmtree(remote_readonly_project_dir, ignore_errors=True)
+        shutil.rmtree(recovered_project_dir, ignore_errors=True)
+        shutil.rmtree(ui_project_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

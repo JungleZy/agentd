@@ -1,0 +1,219 @@
+use super::*;
+
+pub(crate) async fn stop_process(process: &Arc<ManagedProcess>) -> Result<(), ProcessError> {
+    if process.finished.is_done() {
+        return Ok(());
+    }
+    if !process.stop_requested.swap(true, Ordering::AcqRel) {
+        request_stop(process).await?;
+    }
+    if timeout(STOP_TIMEOUT, process.child_reaped.wait())
+        .await
+        .is_err()
+    {
+        let _ = request_stop(process).await;
+        return Err(ProcessError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "process did not exit before the stop timeout",
+        )));
+    }
+    if timeout(OUTPUT_DRAIN_TIMEOUT, process.finished.wait())
+        .await
+        .is_err()
+    {
+        process.abort_readers().await;
+        let _ = timeout(OUTPUT_DRAIN_TIMEOUT, process.finished.wait()).await;
+    }
+    Ok(())
+}
+
+pub(crate) async fn request_stop(process: &ManagedProcess) -> Result<(), ProcessError> {
+    match &process.stopper {
+        ProcessStopper::Pipe { stop, pid } => {
+            let _ = stop.send(true);
+            force_kill_process(*pid)
+        }
+        ProcessStopper::Pty { killer, pid } => {
+            let killer = killer.clone();
+            let pid = *pid;
+            tokio::task::spawn_blocking(move || {
+                #[cfg(unix)]
+                if pid.is_some() {
+                    return force_kill_process(pid);
+                }
+                killer
+                    .lock()
+                    .map_err(|_| ProcessError::Pty("PTY killer lock poisoned".to_string()))?
+                    .kill()
+                    .map_err(ProcessError::Io)
+            })
+            .await
+            .map_err(|error| ProcessError::Pty(error.to_string()))??;
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn force_kill_process(pid: Option<u32>) -> Result<(), ProcessError> {
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        let pid = i32::try_from(pid).map_err(|_| {
+            ProcessError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "process ID does not fit in a platform PID",
+            ))
+        })?;
+        // Both pipe and PTY children are put in a private process group. Killing
+        // the group prevents a shell child from keeping inherited pipes open.
+        let result = unsafe { libc::kill(-pid, libc::SIGKILL) };
+        if result != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(ProcessError::Io(error));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+    Ok(())
+}
+
+pub(crate) fn spawn_reader(
+    process: Arc<ManagedProcess>,
+    mut reader: impl AsyncRead + Unpin + Send + 'static,
+    stream: OutputStream,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut buffer = [0_u8; 8192];
+        loop {
+            let read = match reader.read(&mut buffer).await {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(_) => break,
+            };
+            let sequence = process.next_sequence.fetch_add(1, Ordering::AcqRel);
+            let chunk = OutputChunk {
+                process_id: process.process_id,
+                run_id: process.run_id,
+                stream,
+                sequence,
+                data: buffer[..read].to_vec(),
+                occurred_at: Utc::now(),
+            };
+            record_output(process.clone(), chunk).await;
+        }
+        process.readers_done.finish_one();
+    })
+}
+
+pub(crate) fn spawn_blocking_reader(
+    process: Arc<ManagedProcess>,
+    mut reader: Box<dyn Read + Send>,
+) -> JoinHandle<()> {
+    let handle = Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let mut buffer = [0_u8; 8192];
+        loop {
+            let read = match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(_) => break,
+            };
+            let sequence = process.next_sequence.fetch_add(1, Ordering::AcqRel);
+            let chunk = OutputChunk {
+                process_id: process.process_id,
+                run_id: process.run_id,
+                stream: OutputStream::Pty,
+                sequence,
+                data: buffer[..read].to_vec(),
+                occurred_at: Utc::now(),
+            };
+            handle.block_on(record_output(process.clone(), chunk));
+        }
+        process.readers_done.finish_one();
+    })
+}
+
+pub(crate) async fn record_output(process: Arc<ManagedProcess>, chunk: OutputChunk) {
+    let mut output = process.output.lock().await;
+    output.push_back(chunk.clone());
+    let mut size: usize = output.iter().map(|item| item.data.len()).sum();
+    while size > OUTPUT_LIMIT_BYTES {
+        if let Some(oldest) = output.pop_front() {
+            size = size.saturating_sub(oldest.data.len());
+        } else {
+            break;
+        }
+    }
+    drop(output);
+    let _ = process.events.send(ProcessEvent::Output(chunk));
+}
+
+pub(crate) async fn wait_pipe_child(
+    mut child: Child,
+    mut stop: watch::Receiver<bool>,
+) -> Result<ProcessStatus, ProcessError> {
+    let status = tokio::select! {
+        status = child.wait() => status?,
+        changed = stop.changed() => {
+            if changed.is_ok() && *stop.borrow() {
+                let _ = child.start_kill();
+            }
+            child.wait().await?
+        }
+    };
+    Ok(ProcessStatus::Exited(status.code()))
+}
+
+pub(crate) async fn wait_pty_child(
+    child: Box<dyn PtyChild + Send + Sync>,
+) -> Result<ProcessStatus, ProcessError> {
+    tokio::task::spawn_blocking(move || {
+        let mut child = child;
+        let status = child.wait().map_err(ProcessError::Io)?;
+        Ok(ProcessStatus::Exited(Some(status.exit_code() as i32)))
+    })
+    .await
+    .map_err(|error| ProcessError::Pty(error.to_string()))?
+}
+
+pub(crate) fn spawn_waiter(process: Arc<ManagedProcess>, child: WaitableChild) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let child_status = match child {
+            WaitableChild::Pipe { child, stop } => wait_pipe_child(child, stop).await,
+            WaitableChild::Pty { child } => wait_pty_child(child).await,
+        }
+        .unwrap_or(ProcessStatus::Failed);
+        process.child_reaped.finish_one();
+        process.readers_done.wait().await;
+        let final_status = if process.stop_requested.load(Ordering::Acquire) {
+            ProcessStatus::Stopped
+        } else {
+            child_status
+        };
+        *process.status.lock().await = final_status;
+        let _ = process.events.send(ProcessEvent::Exited {
+            process_id: process.process_id,
+            run_id: process.run_id,
+            status: final_status,
+        });
+        process.finished.finish_one();
+    })
+}
+
+impl ManagedProcess {
+    pub(crate) async fn abort_readers(&self) {
+        let mut tasks = self.reader_tasks.lock().await;
+        for task in tasks.drain(..) {
+            task.abort();
+        }
+        self.readers_done.cancel();
+    }
+
+    pub(crate) async fn abort_background_tasks(&self) {
+        self.abort_readers().await;
+        if let Some(task) = self.waiter_task.lock().await.take() {
+            task.abort();
+        }
+    }
+}

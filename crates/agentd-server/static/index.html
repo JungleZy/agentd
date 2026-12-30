@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#3d86ef" />
+    <title>agentd 控制台</title>
+    <link rel="stylesheet" href="/assets/style.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="topbar">
+        <div class="brand"><span class="brand-mark">A</span><div><strong>agentd</strong><small>项目智能体控制台</small></div></div>
+        <div class="topbar-actions">
+          <span id="connection-state" class="status-pill">未连接</span>
+          <select id="host-select" aria-label="选择主机"></select>
+          <button id="refresh-button" class="button ghost" type="button">刷新</button>
+        </div>
+      </header>
+
+      <main class="layout">
+        <nav class="qq-rail" aria-label="主导航">
+          <button class="rail-item active" data-scroll-target="workspace" title="项目">⌂<small>项目</small></button>
+          <button class="rail-item" data-scroll-target="bots-list" title="Bots">◎<small>Bots</small></button>
+          <button class="rail-item" data-scroll-target="runs-list" title="Run">▶<small>Run</small></button>
+          <button class="rail-item" data-scroll-target="chat-messages" title="对话">▣<small>对话</small></button>
+          <button class="rail-item" data-scroll-target="events-list" title="事件">≋<small>事件</small></button>
+        </nav>
+        <aside class="sidebar">
+          <section class="panel host-panel">
+            <div class="section-heading"><h2>远程主机</h2><button id="invite-button" class="icon-button" type="button" title="生成配对邀请">+</button></div>
+            <div id="host-list" class="host-list"></div>
+            <details class="add-host">
+              <summary>连接另一台 agentd</summary>
+              <form id="host-form" class="stack-form">
+                <label>名称<input name="name" placeholder="开发机 A" required /></label>
+                <label>地址<input name="url" placeholder="http://100.x.x.x:8732 或配对邀请" required /></label>
+                <label>Bearer Token<input name="token" type="password" placeholder="可选，或使用邀请链接" /></label>
+                <button class="button primary" type="submit">保存并连接</button>
+              </form>
+            </details>
+            <p class="hint">远程连接使用 Tailscale 或其他安全隧道。令牌只保存在当前浏览器。</p>
+          </section>
+          <section class="panel host-summary" id="host-summary"></section>
+          <section class="panel project-list-panel">
+            <div class="section-heading"><h2>项目</h2><span class="muted">群组</span></div>
+            <div id="project-list" class="project-list"></div>
+          </section>
+        </aside>
+
+        <section class="content">
+          <div id="notice" class="notice" hidden></div>
+          <section class="panel project-toolbar">
+            <div>
+              <span class="eyebrow">当前工作区</span>
+              <select id="project-select" aria-label="选择项目"></select>
+            </div>
+            <button id="new-project-button" class="button primary" type="button">新建项目</button>
+          </section>
+
+          <section id="empty-state" class="panel empty-state" hidden>
+            <div class="empty-icon">◈</div>
+            <h2>还没有项目</h2>
+            <p>创建一个项目后，就可以在同一个项目群里配置角色 Bot、拆分任务并查看远程主机状态。</p>
+            <button id="empty-create-button" class="button primary" type="button">创建第一个项目</button>
+          </section>
+
+          <section id="workspace" hidden>
+            <div class="project-heading">
+              <div><span class="eyebrow">项目</span><h1 id="project-name">-</h1><p id="project-path" class="muted"></p></div>
+              <div id="project-stats" class="stats"></div>
+            </div>
+            <div class="dashboard-grid">
+              <section class="panel resource-panel">
+                <div class="section-heading"><div><span class="eyebrow">角色协作</span><h2>Bots</h2></div><button id="new-bot-button" class="button small" type="button">添加 Bot</button></div>
+                <div id="bots-list" class="resource-list"></div>
+                <form id="bot-form" class="inline-form" hidden>
+                  <input name="name" placeholder="Bot 名称" required />
+                  <input name="role" placeholder="角色，例如 Coordinator" required />
+                  <select name="agent_kind"><option value="custom">Custom</option><option value="codex">Codex</option><option value="claude">Claude Code</option><option value="open_code">OpenCode</option><option value="agy">Agy</option></select>
+                  <input name="system_prompt" placeholder="系统提示词（可选）" />
+                  <button class="button primary small" type="submit">保存</button>
+                  <button class="button ghost small" id="cancel-bot-button" type="button">取消</button>
+                </form>
+              </section>
+
+              <section class="panel resource-panel task-panel">
+                <div class="section-heading"><div><span class="eyebrow">执行队列</span><h2>任务</h2></div><button id="new-task-button" class="button small" type="button">添加任务</button></div>
+                <form id="task-form" class="task-form" hidden>
+                  <input name="title" placeholder="任务标题" required />
+                  <textarea name="description" placeholder="任务说明"></textarea>
+                  <select name="assignee_bot_id" id="task-assignee"><option value="">未分配</option></select>
+                  <button class="button primary small" type="submit">创建任务</button>
+                  <button class="button ghost small" id="cancel-task-button" type="button">取消</button>
+                </form>
+                <div id="tasks-list" class="task-list"></div>
+              </section>
+            </div>
+            <div class="ops-grid">
+              <section class="panel resource-panel">
+                <div class="section-heading"><div><span class="eyebrow">隔离环境</span><h2>Worktree</h2></div><button id="new-worktree-button" class="button small" type="button">创建 Worktree</button></div>
+                <form id="worktree-form" class="task-form" hidden>
+                  <select name="task_id" id="worktree-task"><option value="">不关联任务</option></select>
+                  <input name="branch" placeholder="分支名，可选" />
+                  <input name="path" placeholder="相对路径，可选" />
+                  <input name="base_ref" placeholder="基线，例如 main" />
+                  <button class="button primary small" type="submit">创建</button>
+                  <button class="button ghost small" id="cancel-worktree-button" type="button">取消</button>
+                </form>
+                <div id="worktrees-list" class="resource-list"></div>
+              </section>
+
+              <section class="panel resource-panel">
+                <div class="section-heading"><div><span class="eyebrow">Agent 会话</span><h2>Run</h2></div><button id="new-run-button" class="button small" type="button">创建 Run</button></div>
+                <form id="run-form" class="task-form" hidden>
+                  <select name="task_id" id="run-task" required></select>
+                  <select name="bot_id" id="run-bot" required></select>
+                  <select name="worktree_id" id="run-worktree"><option value="">使用项目目录</option></select>
+                  <input name="worktree_path" placeholder="或填写工作目录，可选" />
+                  <button class="button primary small" type="submit">创建</button>
+                  <button class="button ghost small" id="cancel-run-button" type="button">取消</button>
+                </form>
+                <div id="runs-list" class="task-list"></div>
+              </section>
+
+              <section class="panel resource-panel artifact-panel">
+                <div class="section-heading"><div><span class="eyebrow">交付物</span><h2>Artifact</h2></div></div>
+                <form id="artifact-form" class="task-form">
+                  <input name="file" type="file" required />
+                  <input name="kind" value="attachment" placeholder="类型，例如 report" required />
+                  <select name="task_id" id="artifact-task"><option value="">不关联任务</option></select>
+                  <button class="button primary small" type="submit">上传 Artifact</button>
+                </form>
+                <div id="artifacts-list" class="resource-list"></div>
+              </section>
+            </div>
+            <section class="panel files-panel">
+              <div class="section-heading"><div><span class="eyebrow">项目文件</span><h2>文件浏览器</h2></div><div class="file-toolbar"><input id="files-path" placeholder="当前目录，例如 src" aria-label="文件目录" /><button id="directory-new-button" class="button ghost small" type="button">新建目录</button><button id="file-new-button" class="button ghost small" type="button">新建文件</button><button id="files-batch-delete-button" class="button ghost small" type="button" disabled>批量删除</button><button id="files-batch-copy-button" class="button ghost small" type="button" disabled>批量复制</button><button id="files-batch-move-button" class="button ghost small" type="button" disabled>批量移动</button><button id="files-refresh-button" class="button ghost small" type="button">刷新</button></div></div>
+              <div class="file-browser">
+                <div id="files-list" class="files-list"><p class="no-data">加载项目文件中。</p></div>
+                <div class="file-editor-pane"><div id="file-editor-meta" class="file-editor-meta">选择文件后可以查看和保存。</div><textarea id="file-editor" class="file-editor" placeholder="选择一个 UTF-8 文件"></textarea><div class="file-editor-actions"><button id="file-delete-button" class="button ghost small" type="button" disabled>删除文件</button><button id="file-save-button" class="button primary small" type="button" disabled>保存文件</button></div></div>
+              </div>
+            </section>
+            <section class="panel chat-panel">
+              <div class="section-heading"><div><span class="eyebrow">Agent 协作</span><h2>对话</h2></div><div class="chat-toolbar"><select id="terminal-run-select" aria-label="选择对话 Run"><option value="">选择一个 Run</option></select><button id="terminal-connect-button" class="button small" type="button">连接对话</button><span id="terminal-state" class="status-pill">未连接</span></div></div>
+              <div class="chat-history-toolbar"><div class="chat-search"><input id="chat-search-input" placeholder="搜索聊天记录" aria-label="搜索聊天记录" /><button id="chat-search-button" class="button ghost small" type="button">搜索</button></div><button id="chat-load-more" class="button ghost small" type="button" hidden>加载更早消息</button><span id="chat-unread" class="status-pill" hidden></span><button id="chat-mark-read" class="button ghost small" type="button" hidden>标记已读</button></div>
+              <div id="chat-messages" class="chat-messages"><div class="chat-empty">选择一个正在运行的 Run，开始和 Agent 对话。</div></div>
+              <form id="terminal-input-form" class="chat-input-form"><textarea id="terminal-input" rows="2" autocomplete="off" placeholder="给 Agent 发消息，Enter 发送，Shift+Enter 换行" disabled></textarea><button class="button primary" type="submit" disabled>发送</button></form>
+              <details class="terminal-log-details"><summary>终端控制与日志</summary><div class="terminal-controls"><button id="terminal-log-button" class="button ghost small" type="button">加载历史日志</button><label class="terminal-size-field">列<input id="terminal-cols" type="number" min="20" max="240" value="100" /></label><label class="terminal-size-field">行<input id="terminal-rows" type="number" min="8" max="80" value="28" /></label><button id="terminal-resize-button" class="button ghost small" type="button">调整 PTY</button></div><pre id="terminal-output" class="terminal-output">日志会显示在这里。</pre></details>
+            </section>
+            <section class="panel activity-panel">
+              <div class="section-heading"><div><span class="eyebrow">实时变化</span><h2>事件</h2></div><div class="event-controls"><input id="event-filter" placeholder="筛选事件或实体" aria-label="筛选事件" /><span id="event-cursor" class="muted"></span></div></div>
+              <div id="events-list" class="events-list"></div>
+            </section>
+          </section>
+        </section>
+      </main>
+    </div>
+
+    <dialog id="project-dialog">
+      <form id="project-form" method="dialog" class="dialog-form">
+        <div class="section-heading"><h2>新建项目</h2><button id="close-project-button" class="icon-button" type="button">×</button></div>
+        <label>项目名称<input name="name" placeholder="我的项目" required /></label>
+        <label>项目根目录<input name="root_path" placeholder="/home/me/src/project" required /></label>
+        <div class="dialog-actions"><button id="cancel-project-button" class="button ghost" type="button">取消</button><button class="button primary" type="submit">创建项目</button></div>
+      </form>
+    </dialog>
+
+    <script src="/assets/chat-state.js" defer></script>
+    <script src="/assets/app.js" defer></script>
+  </body>
+</html>

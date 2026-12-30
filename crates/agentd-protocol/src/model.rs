@@ -1,0 +1,116 @@
+use agentd_domain::{
+    AgentKind, Artifact, BotId, BotRun, DomainEvent, Host, Message, Project, ProjectId, Task,
+    Worktree,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ConnectRequest {
+    pub protocol: u32,
+    pub client_id: String,
+    pub last_event_seq: Option<i64>,
+    #[serde(default)]
+    pub requested_scopes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ConnectResponse {
+    pub protocol: u32,
+    pub accepted: bool,
+    pub agentd_version: String,
+    pub host_id: Uuid,
+    pub host: Host,
+    pub capabilities: Vec<String>,
+    pub granted_scopes: Vec<String>,
+    pub event_replay: String,
+    pub last_event_seq: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PairCreateRequest {
+    pub client_name: String,
+    #[serde(default)]
+    pub requested_scopes: Vec<String>,
+    pub expires_in_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PairCreateResponse {
+    pub protocol: u32,
+    pub invitation: String,
+    pub expires_at: String,
+    pub requested_scopes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PairExchangeRequest {
+    pub protocol: u32,
+    pub bootstrap_token: String,
+    pub client_name: String,
+    #[serde(default)]
+    pub requested_scopes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PairExchangeResponse {
+    pub protocol: u32,
+    pub client_id: Uuid,
+    pub host_id: Uuid,
+    pub refresh_token: String,
+    pub granted_scopes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CommandRequest {
+    pub request_id: Uuid,
+    pub command: String,
+    #[serde(default)]
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandResponse {
+    pub request_id: Uuid,
+    pub command: String,
+    pub accepted: bool,
+    pub result: Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BotSummary {
+    pub id: BotId,
+    pub project_id: ProjectId,
+    pub name: String,
+    pub role: String,
+    pub agent_kind: AgentKind,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub version: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SnapshotResponse {
+    pub protocol: u32,
+    pub host: Host,
+    pub projects: Vec<Project>,
+    pub bots: Vec<BotSummary>,
+    pub tasks: Vec<Task>,
+    pub runs: Vec<BotRun>,
+    pub worktrees: Vec<Worktree>,
+    pub messages: Vec<Message>,
+    pub artifacts: Vec<Artifact>,
+    pub events: Vec<DomainEvent>,
+    pub last_event_seq: i64,
+    pub unread_counts: BTreeMap<Uuid, usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EventEnvelope {
+    pub r#type: &'static str,
+    pub protocol: u32,
+    pub event: DomainEvent,
+}

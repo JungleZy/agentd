@@ -1,0 +1,357 @@
+use super::*;
+
+#[test]
+fn parses_https_invitation_and_strips_fragment() {
+    let (base, token) = parse_invitation("https://example.ts.net/#bootstrap-token").unwrap();
+    assert_eq!(base.as_str(), "https://example.ts.net/");
+    assert_eq!(token, "bootstrap-token");
+}
+
+#[test]
+fn accepts_loopback_http_and_rejects_public_http() {
+    assert!(parse_invitation("http://127.0.0.1:8732/#token").is_ok());
+    assert!(parse_invitation("http://[::1]:8732/#token").is_ok());
+    assert!(matches!(
+        parse_invitation("http://example.test/#token"),
+        Err(RemoteError::UnsafeUrl)
+    ));
+}
+
+#[test]
+fn rejects_invitation_url_ambiguity() {
+    for invitation in [
+        "https://user:pass@example.ts.net/#token",
+        "https://example.ts.net/path/#token",
+        "https://example.ts.net/?redirect=other/#token",
+        "https://example.ts.net/",
+        "https:/#token",
+        "ftp://example.ts.net/#token",
+    ] {
+        assert!(parse_invitation(invitation).is_err(), "{invitation}");
+    }
+}
+
+#[test]
+fn websocket_paths_are_fixed_to_the_validated_origin() {
+    let base = Url::parse("https://example.ts.net/").unwrap();
+    assert_eq!(
+        websocket_url(&base, "/events/ws").unwrap().as_str(),
+        "wss://example.ts.net/api/v1/events/ws"
+    );
+    assert_eq!(
+        websocket_url(&base, "/runs/00000000-0000-0000-0000-000000000000/terminal")
+            .unwrap()
+            .as_str(),
+        "wss://example.ts.net/api/v1/runs/00000000-0000-0000-0000-000000000000/terminal"
+    );
+}
+
+#[test]
+fn file_paths_are_scoped_to_a_project() {
+    let base = Url::parse("https://example.ts.net/").unwrap();
+    let project = Uuid::nil();
+    assert_eq!(
+            project_file_url(&base, project, "src/main file.rs")
+                .unwrap()
+                .as_str(),
+            "https://example.ts.net/api/v1/projects/00000000-0000-0000-0000-000000000000/files/src/main%20file.rs"
+        );
+    assert!(project_file_url(&base, project, "../secret").is_err());
+    assert!(project_file_url(&base, project, "/etc/passwd").is_err());
+}
+
+#[test]
+fn artifact_inputs_reject_unsafe_paths_and_kinds() {
+    assert!(validate_artifact_kind("log").is_ok());
+    assert!(validate_artifact_kind("").is_err());
+    assert!(validate_artifact_kind("logs/output").is_err());
+    assert!(validate_relative_path("artifacts/output.bin").is_ok());
+    assert!(validate_relative_path("../outside.bin").is_err());
+    assert!(validate_relative_path("/tmp/outside.bin").is_err());
+}
+
+#[test]
+fn debug_does_not_include_refresh_token() {
+    let client = RemoteClient {
+        base_url: Url::parse("https://example.ts.net/").unwrap(),
+        client: build_http_client().unwrap(),
+        client_id: Uuid::nil(),
+        host_id: Uuid::nil(),
+        refresh_token: "secret-refresh-token".to_string(),
+    };
+    assert!(!format!("{client:?}").contains("secret-refresh-token"));
+    assert!(!format!("{:?}", client.metadata()).contains("secret-refresh-token"));
+}
+
+#[test]
+fn metadata_requires_an_origin_without_fragment() {
+    let metadata = RemoteClientMetadata {
+        protocol: PROTOCOL_VERSION,
+        base_url: "https://example.ts.net/#bootstrap".to_string(),
+        client_id: Uuid::nil(),
+        host_id: Uuid::nil(),
+    };
+    assert!(matches!(
+        RemoteClient::from_metadata(metadata, "refresh"),
+        Err(RemoteError::UnsafeUrl)
+    ));
+}
+
+#[tokio::test]
+async fn artifact_methods_complete_a_paired_http_flow() {
+    let root = std::env::temp_dir().join(format!("agentd-remote-artifacts-{}", Uuid::new_v4()));
+    tokio::fs::create_dir_all(&root)
+        .await
+        .expect("project root creates");
+    let database =
+        std::sync::Arc::new(agentd_storage::Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project(
+            "remote-artifacts".to_string(),
+            root.to_string_lossy().to_string(),
+        )
+        .expect("project creates");
+    let scopes = vec!["file:read".to_string(), "file:write".to_string()];
+    let (_, bootstrap_token) = database
+        .create_pairing_grant(
+            "remote-test".to_string(),
+            &scopes,
+            chrono::Utc::now() + chrono::Duration::minutes(5),
+        )
+        .expect("pairing grant creates");
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("listener binds");
+    let address = listener.local_addr().expect("listener address reads");
+    let artifact_root =
+        root.with_file_name(format!("agentd-remote-artifacts-state-{}", Uuid::new_v4()));
+    let app = agentd_server::router_with_state(agentd_server::AppState {
+        database: database.clone(),
+        processes: agentd_execution::ProcessManager::default(),
+        worktrees: agentd_worktrees::GitWorktreeManager,
+        artifact_root: artifact_root.clone(),
+        artifact_upload_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let invitation = format!("http://127.0.0.1:{}#{bootstrap_token}", address.port());
+    let client = RemoteClient::pair_with_scopes(&invitation, "remote-test", &scopes)
+        .await
+        .expect("remote pairing succeeds");
+    client
+        .create_directory(project.id, "files")
+        .await
+        .expect("remote directory creation succeeds");
+    client
+        .create_directory(project.id, "files/copies")
+        .await
+        .expect("remote copy directory creation succeeds");
+    client
+        .create_directory(project.id, "files/moved")
+        .await
+        .expect("remote move directory creation succeeds");
+    client
+        .write_file(project.id, "files/source.txt", "remote file", None)
+        .await
+        .expect("remote file write succeeds");
+    client
+        .batch_copy_files(
+            project.id,
+            &[FileTransfer {
+                source: "files/source.txt".to_string(),
+                destination: "files/copies/source.txt".to_string(),
+                expected_hash: None,
+            }],
+        )
+        .await
+        .expect("remote batch copy succeeds");
+    assert_eq!(
+        tokio::fs::read_to_string(root.join("files/copies/source.txt"))
+            .await
+            .expect("copied remote file reads"),
+        "remote file"
+    );
+    client
+        .batch_move_files(
+            project.id,
+            &[FileTransfer {
+                source: "files/source.txt".to_string(),
+                destination: "files/moved/source.txt".to_string(),
+                expected_hash: None,
+            }],
+        )
+        .await
+        .expect("remote batch move succeeds");
+    assert!(!root.join("files/source.txt").exists());
+    client
+        .delete_file(project.id, "files/moved/source.txt", None)
+        .await
+        .expect("remote file delete succeeds");
+    let uploaded = client
+        .upload_artifact(
+            project.id,
+            None,
+            "log",
+            Some("text/plain"),
+            b"remote artifact",
+        )
+        .await
+        .expect("remote upload succeeds");
+    let artifact_id = uploaded["artifact"]["id"]
+        .as_str()
+        .expect("artifact ID is a string")
+        .parse::<Uuid>()
+        .expect("artifact ID parses");
+    let listed = client
+        .list_artifacts(project.id, None)
+        .await
+        .expect("remote list succeeds");
+    assert_eq!(listed["artifacts"][0]["id"], artifact_id.to_string());
+    let second_uploaded = client
+        .upload_artifact(
+            project.id,
+            None,
+            "log",
+            Some("text/plain"),
+            b"remote second artifact",
+        )
+        .await
+        .expect("second remote upload succeeds");
+    let second_artifact_id = second_uploaded["artifact"]["id"]
+        .as_str()
+        .expect("second artifact ID is a string")
+        .parse::<Uuid>()
+        .expect("second artifact ID parses");
+    let first_page = client
+        .list_artifacts_page(project.id, None, None, Some(1))
+        .await
+        .expect("remote first artifact page succeeds");
+    let next_cursor = first_page["next_cursor"]
+        .as_str()
+        .expect("remote first artifact page has a cursor");
+    let second_page = client
+        .list_artifacts_page(project.id, None, Some(next_cursor), Some(1))
+        .await
+        .expect("remote second artifact page succeeds");
+    let page_ids = [
+        first_page["artifacts"][0]["id"]
+            .as_str()
+            .expect("remote first page artifact ID is a string")
+            .parse::<Uuid>()
+            .expect("remote first page artifact ID parses"),
+        second_page["artifacts"][0]["id"]
+            .as_str()
+            .expect("remote second page artifact ID is a string")
+            .parse::<Uuid>()
+            .expect("remote second page artifact ID parses"),
+    ];
+    assert!(page_ids.contains(&artifact_id));
+    assert!(page_ids.contains(&second_artifact_id));
+    assert!(second_page["next_cursor"].is_null());
+    assert_eq!(
+        client
+            .download_artifact(artifact_id)
+            .await
+            .expect("remote download succeeds"),
+        b"remote artifact"
+    );
+    let imported = client
+        .import_artifact(artifact_id, "reports/artifact.log", false)
+        .await
+        .expect("remote import succeeds");
+    assert_eq!(imported["path"], "reports/artifact.log");
+    assert_eq!(
+        tokio::fs::read_to_string(root.join("reports/artifact.log"))
+            .await
+            .expect("imported artifact reads"),
+        "remote artifact"
+    );
+    client
+        .delete_artifact(artifact_id)
+        .await
+        .expect("remote artifact delete succeeds");
+    let resumable_content = b"remote resumable artifact";
+    let resumable = client
+        .create_artifact_upload(
+            project.id,
+            None,
+            "log",
+            Some("text/plain"),
+            resumable_content.len() as u64,
+            Some(&sha256_hex(resumable_content)),
+        )
+        .await
+        .expect("resumable session creates");
+    let resumable_id = resumable["upload_id"]
+        .as_str()
+        .expect("resumable ID is a string")
+        .parse::<Uuid>()
+        .expect("resumable ID parses");
+    client
+        .upload_artifact_chunk(
+            resumable_id,
+            0,
+            resumable_content.len() as u64,
+            &resumable_content[..6],
+        )
+        .await
+        .expect("first resumable chunk uploads");
+    let resumable_artifact = client
+        .resume_artifact_upload(resumable_id, resumable_content, 4)
+        .await
+        .expect("resumable upload completes");
+    let resumable_artifact_id = resumable_artifact["artifact"]["id"]
+        .as_str()
+        .expect("resumable artifact ID is a string")
+        .parse::<Uuid>()
+        .expect("resumable artifact ID parses");
+    assert_eq!(
+        client
+            .download_artifact(resumable_artifact_id)
+            .await
+            .expect("resumable artifact downloads"),
+        resumable_content
+    );
+    let stream_content = b"remote streamed artifact";
+    let stream_path = root.join("stream-source.bin");
+    tokio::fs::write(&stream_path, stream_content)
+        .await
+        .expect("stream source writes");
+    let stream_file = tokio::fs::File::open(&stream_path)
+        .await
+        .expect("stream source opens");
+    let streamed = client
+        .upload_artifact_resumable_reader(
+            project.id,
+            ArtifactUploadOptions {
+                task_id: None,
+                kind: "binary",
+                mime_type: Some("application/octet-stream"),
+                size_bytes: stream_content.len() as u64,
+                sha256: None,
+            },
+            stream_file,
+            5,
+        )
+        .await
+        .expect("streamed upload completes");
+    let streamed_id = streamed["artifact"]["id"]
+        .as_str()
+        .expect("streamed artifact ID is a string")
+        .parse::<Uuid>()
+        .expect("streamed artifact ID parses");
+    assert_eq!(
+        client
+            .download_artifact(streamed_id)
+            .await
+            .expect("streamed artifact downloads"),
+        stream_content
+    );
+    server.abort();
+    let _ = server.await;
+    tokio::fs::remove_dir_all(root)
+        .await
+        .expect("project root removes");
+    tokio::fs::remove_dir_all(artifact_root)
+        .await
+        .expect("artifact state root removes");
+}

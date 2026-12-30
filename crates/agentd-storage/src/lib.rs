@@ -1,0 +1,112 @@
+use agentd_domain::{
+    transition_delivery_status, transition_task_status, AgentKind, Artifact, ArtifactId,
+    ArtifactUpload, ArtifactUploadId, Bot, BotId, BotRun, DeliveryStatus, DomainEvent, EventId,
+    Host, HostId, Message, MessageId, MessageRole, Project, ProjectId, RunId, RunStatus, Task,
+    TaskDependency, TaskId, TaskStatus,
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde_json::Value;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use thiserror::Error;
+use tokio::sync::watch;
+use uuid::Uuid;
+
+mod artifacts;
+mod auth;
+mod bots;
+mod database;
+mod events;
+mod events_store;
+mod helpers;
+mod messages;
+mod projects;
+mod runs;
+mod tasks;
+mod worktrees;
+
+pub use auth::{AuthClient, PairingGrant};
+pub use events::{EventPage, Snapshot, SnapshotBot, EVENT_PAGE_SIZE, EVENT_REPLAY_WINDOW};
+pub(crate) use helpers::*;
+
+pub type SharedDatabase = Arc<Database>;
+
+#[derive(Debug, Clone)]
+pub struct MessagePage {
+    pub messages: Vec<Message>,
+    pub next_cursor: Option<MessageId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArtifactInput {
+    pub project_id: ProjectId,
+    pub task_id: Option<TaskId>,
+    pub kind: String,
+    pub path: String,
+    pub sha256: Option<String>,
+    pub mime_type: Option<String>,
+    pub size_bytes: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArtifactUploadInput {
+    pub id: ArtifactUploadId,
+    pub project_id: ProjectId,
+    pub task_id: Option<TaskId>,
+    pub kind: String,
+    pub mime_type: Option<String>,
+    pub expected_size_bytes: i64,
+    pub expected_sha256: Option<String>,
+    pub path: String,
+}
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("database error: {0}")]
+    Database(#[from] rusqlite::Error),
+    #[error("serialization error: {0}")]
+    Serialization(#[from] serde_json::Error),
+    #[error("invalid identifier: {0}")]
+    InvalidIdentifier(String),
+    #[error("record not found: {kind} {id}")]
+    NotFound { kind: &'static str, id: String },
+    #[error("record already exists: {kind} {id}")]
+    AlreadyExists { kind: &'static str, id: String },
+    #[error("version conflict for {kind} {id}, expected {expected}, actual {actual}")]
+    VersionConflict {
+        kind: &'static str,
+        id: String,
+        expected: i64,
+        actual: i64,
+    },
+    #[error("invalid task transition from {from:?} to {to:?}")]
+    InvalidTaskTransition { from: TaskStatus, to: TaskStatus },
+    #[error("invalid delivery transition from {from:?} to {to:?}")]
+    InvalidDeliveryTransition {
+        from: DeliveryStatus,
+        to: DeliveryStatus,
+    },
+    #[error("invalid run transition from {from:?} to {to:?}")]
+    InvalidRunTransition {
+        from: agentd_domain::RunStatus,
+        to: agentd_domain::RunStatus,
+    },
+    #[error("task dependencies are not complete")]
+    DependenciesNotComplete,
+    #[error("task is not ready for dispatch, current status {status:?}")]
+    TaskNotReady { status: TaskStatus },
+    #[error("task already has an active run")]
+    TaskHasActiveRun { task_id: TaskId },
+    #[error("task dependency would create a cycle")]
+    DependencyCycle,
+}
+
+pub struct Database {
+    connection: Mutex<Connection>,
+    event_updates: watch::Sender<i64>,
+}
+
+#[cfg(test)]
+mod tests;

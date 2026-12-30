@@ -1,0 +1,286 @@
+use super::*;
+
+impl Database {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let connection = Connection::open(path)?;
+        connection.pragma_update(None, "journal_mode", "WAL")?;
+        connection.pragma_update(None, "foreign_keys", "ON")?;
+        let (event_updates, _) = watch::channel(0_i64);
+        let database = Self {
+            connection: Mutex::new(connection),
+            event_updates,
+        };
+        database.migrate()?;
+        database.ensure_host()?;
+        database
+            .event_updates
+            .send_replace(database.latest_event_sequence()?);
+        Ok(database)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StorageError> {
+        let connection = Connection::open_in_memory()?;
+        connection.pragma_update(None, "foreign_keys", "ON")?;
+        let (event_updates, _) = watch::channel(0_i64);
+        let database = Self {
+            connection: Mutex::new(connection),
+            event_updates,
+        };
+        database.migrate()?;
+        database.ensure_host()?;
+        database
+            .event_updates
+            .send_replace(database.latest_event_sequence()?);
+        Ok(database)
+    }
+
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.connection
+            .lock()
+            .expect("database mutex must not be poisoned")
+    }
+
+    fn migrate(&self) -> Result<(), StorageError> {
+        let connection = self.lock();
+        connection.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL,
+                root_path TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS host_meta (
+                id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                hostname TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS bots (
+                id TEXT PRIMARY KEY NOT NULL,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                agent_kind TEXT NOT NULL,
+                system_prompt TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS tasks (
+                id TEXT PRIMARY KEY NOT NULL,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL,
+                delivery_status TEXT NOT NULL,
+                assignee_bot_id TEXT REFERENCES bots(id) ON DELETE SET NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS task_dependencies (
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                depends_on_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                PRIMARY KEY (task_id, depends_on_task_id),
+                CHECK (task_id <> depends_on_task_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS bot_runs (
+                id TEXT PRIMARY KEY NOT NULL,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE RESTRICT,
+                agent_kind TEXT NOT NULL,
+                worktree_path TEXT,
+                process_id TEXT,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS worktrees (
+                id TEXT PRIMARY KEY NOT NULL,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+                path TEXT NOT NULL,
+                branch TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS artifacts (
+                id TEXT PRIMARY KEY NOT NULL,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+                kind TEXT NOT NULL,
+                path TEXT NOT NULL,
+                sha256 TEXT,
+                mime_type TEXT,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS artifact_uploads (
+                id TEXT PRIMARY KEY NOT NULL,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+                kind TEXT NOT NULL,
+                mime_type TEXT,
+                expected_size_bytes INTEGER NOT NULL,
+                expected_sha256 TEXT,
+                path TEXT NOT NULL,
+                received_bytes INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS artifact_uploads_project_id_idx
+                ON artifact_uploads(project_id);
+
+            CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY NOT NULL,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+                run_id TEXT REFERENCES bot_runs(id) ON DELETE CASCADE,
+                sender_bot_id TEXT REFERENCES bots(id) ON DELETE SET NULL,
+                recipient_bot_id TEXT REFERENCES bots(id) ON DELETE SET NULL,
+                role TEXT NOT NULL DEFAULT 'user',
+                source_sequence INTEGER,
+                body TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS events (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                id TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                entity_kind TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                occurred_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS command_receipts (
+                request_id TEXT PRIMARY KEY NOT NULL,
+                response TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pairing_grants (
+                id TEXT PRIMARY KEY NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                client_name TEXT NOT NULL,
+                requested_scopes TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                used_at TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS remote_clients (
+                id TEXT PRIMARY KEY NOT NULL,
+                host_id TEXT NOT NULL REFERENCES host_meta(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                refresh_token_hash TEXT NOT NULL UNIQUE,
+                granted_scopes TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                last_seen_at TEXT,
+                revoked_at TEXT,
+                version INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE INDEX IF NOT EXISTS bots_project_id_idx ON bots(project_id);
+            CREATE INDEX IF NOT EXISTS tasks_project_id_idx ON tasks(project_id);
+            CREATE INDEX IF NOT EXISTS bot_runs_task_id_idx ON bot_runs(task_id);
+            CREATE INDEX IF NOT EXISTS worktrees_project_id_idx ON worktrees(project_id);
+            CREATE INDEX IF NOT EXISTS artifacts_task_id_idx ON artifacts(task_id);
+            CREATE INDEX IF NOT EXISTS messages_task_id_idx ON messages(task_id);
+            CREATE INDEX IF NOT EXISTS events_entity_idx ON events(entity_kind, entity_id);
+            CREATE INDEX IF NOT EXISTS remote_clients_host_id_idx ON remote_clients(host_id);
+
+            CREATE TABLE IF NOT EXISTS message_read_cursors (
+                client_id TEXT NOT NULL REFERENCES remote_clients(id) ON DELETE CASCADE,
+                run_id TEXT NOT NULL REFERENCES bot_runs(id) ON DELETE CASCADE,
+                message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (client_id, run_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS message_read_cursors_run_id_idx
+                ON message_read_cursors(run_id);
+            "#,
+        )?;
+        ensure_message_columns(&connection)?;
+        connection.execute_batch(
+            "CREATE INDEX IF NOT EXISTS messages_run_id_idx ON messages(run_id);\n             CREATE UNIQUE INDEX IF NOT EXISTS messages_run_source_idx
+                ON messages(run_id, source_sequence)
+                WHERE run_id IS NOT NULL AND source_sequence IS NOT NULL;",
+        )?;
+        Ok(())
+    }
+
+    fn ensure_host(&self) -> Result<(), StorageError> {
+        let connection = self.lock();
+        let existing: Option<String> = connection
+            .query_row("SELECT id FROM host_meta LIMIT 1", [], |row| row.get(0))
+            .optional()?;
+        if existing.is_some() {
+            return Ok(());
+        }
+        let now = Utc::now();
+        let name = std::env::var("AGENTD_HOST_NAME").unwrap_or_else(|_| "Local host".to_string());
+        let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".to_string());
+        connection.execute(
+            "INSERT INTO host_meta (id, name, platform, hostname, created_at, updated_at, version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                HostId::new_v4().to_string(),
+                name,
+                std::env::consts::OS,
+                hostname,
+                now.to_rfc3339(),
+                now.to_rfc3339(),
+                1_i64,
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+fn ensure_message_columns(connection: &Connection) -> Result<(), StorageError> {
+    let mut statement = connection.prepare("PRAGMA table_info(messages)")?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !columns.iter().any(|column| column == "run_id") {
+        connection.execute(
+            "ALTER TABLE messages ADD COLUMN run_id TEXT REFERENCES bot_runs(id) ON DELETE CASCADE",
+            [],
+        )?;
+    }
+    if !columns.iter().any(|column| column == "role") {
+        connection.execute(
+            "ALTER TABLE messages ADD COLUMN role TEXT NOT NULL DEFAULT 'user'",
+            [],
+        )?;
+    }
+    if !columns.iter().any(|column| column == "source_sequence") {
+        connection.execute(
+            "ALTER TABLE messages ADD COLUMN source_sequence INTEGER",
+            [],
+        )?;
+    }
+    Ok(())
+}

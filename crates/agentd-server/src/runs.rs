@@ -1,0 +1,446 @@
+use super::*;
+
+pub(crate) async fn start_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<RunId>,
+    Json(request): Json<StartRunRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    authenticate(&headers, &state, "run:control")?;
+    if request.command.trim().is_empty() {
+        return Err(ApiError::BadRequest("command is required".to_string()));
+    }
+    launch_run(state, run_id, request.command, request.args, false, None).await
+}
+
+pub(crate) async fn start_agent_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<RunId>,
+    Json(request): Json<StartAgentRunRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    authenticate(&headers, &state, "run:control")?;
+    launch_agent_run(state, run_id, request).await
+}
+
+pub(crate) async fn restart_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<RunId>,
+    Json(request): Json<StartAgentRunRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    authenticate(&headers, &state, "run:control")?;
+    let run = state.database.get_run(run_id)?;
+    if matches!(
+        run.status,
+        agentd_domain::RunStatus::Starting
+            | agentd_domain::RunStatus::Running
+            | agentd_domain::RunStatus::WaitingUser
+            | agentd_domain::RunStatus::CancelRequested
+    ) {
+        return Err(ApiError::BadRequest(
+            "run must be stopped before it can restart".to_string(),
+        ));
+    }
+    let replacement = state.database.create_run(
+        run.project_id,
+        run.task_id,
+        run.bot_id,
+        run.worktree_path.clone(),
+    )?;
+    let (status, Json(mut response)) = launch_agent_run(state, replacement.id, request).await?;
+    response["restarted_from"] = json!(run.id);
+    Ok((status, Json(response)))
+}
+
+async fn launch_agent_run(
+    state: AppState,
+    run_id: RunId,
+    request: StartAgentRunRequest,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let run = state.database.get_run(run_id)?;
+    let bot = state.database.get_bot(run.bot_id)?;
+    let task = state.database.get_task(run.task_id)?;
+    let command = build_command(&AgentLaunchRequest {
+        kind: run.agent_kind,
+        command_override: request.command_override,
+        args: request.args,
+        system_prompt: Some(bot.system_prompt),
+        task_prompt: request.task_prompt.or_else(|| {
+            let description = task.description.trim();
+            if description.is_empty() {
+                Some(task.title)
+            } else {
+                Some(format!("{}\n\n{}", task.title, description))
+            }
+        }),
+    })?;
+    launch_run(
+        state,
+        run_id,
+        command.program,
+        command.args,
+        command.requires_pty,
+        command.initial_input,
+    )
+    .await
+}
+
+pub(crate) async fn launch_run(
+    state: AppState,
+    run_id: RunId,
+    command: String,
+    args: Vec<String>,
+    use_pty: bool,
+    initial_input: Option<String>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let run = state.database.get_run(run_id)?;
+    if run.process_id.is_some()
+        && matches!(
+            run.status,
+            agentd_domain::RunStatus::Starting | agentd_domain::RunStatus::Running
+        )
+    {
+        return Err(ApiError::BadRequest(
+            "run already has an active process".to_string(),
+        ));
+    }
+    let project = state.database.get_project(run.project_id)?;
+    let starting = state.database.update_run(
+        run.id,
+        run.version,
+        agentd_domain::RunStatus::Starting,
+        None,
+    )?;
+    let working_directory = run
+        .worktree_path
+        .as_deref()
+        .unwrap_or(project.root_path.as_str());
+    let process_id = if use_pty {
+        state
+            .processes
+            .spawn_pty(
+                Some(run.id),
+                &command,
+                &args,
+                working_directory,
+                TerminalSize::default(),
+            )
+            .await
+    } else {
+        state
+            .processes
+            .spawn(Some(run.id), &command, &args, working_directory)
+            .await
+    };
+    let process_id = match process_id {
+        Ok(process_id) => process_id,
+        Err(error) => {
+            if let Ok(failed) = state.database.update_run(
+                starting.id,
+                starting.version,
+                agentd_domain::RunStatus::Failed,
+                None,
+            ) {
+                update_worktree_status_for_run(&state.database, &failed, WorktreeStatus::Retained);
+            }
+            return Err(ApiError::Process(error));
+        }
+    };
+    let running = match state.database.update_run(
+        starting.id,
+        starting.version,
+        agentd_domain::RunStatus::Running,
+        Some(process_id),
+    ) {
+        Ok(running) => running,
+        Err(error) => {
+            let _ = state.processes.stop(process_id).await;
+            return Err(ApiError::Storage(error));
+        }
+    };
+    if let Err(error) = update_task_status_for_run(&state.database, &running, TaskStatus::Running) {
+        let _ = state.processes.stop(process_id).await;
+        let _ = state.database.update_run(
+            running.id,
+            running.version,
+            agentd_domain::RunStatus::Failed,
+            Some(process_id),
+        );
+        return Err(ApiError::Storage(error));
+    }
+    update_worktree_status_for_run(&state.database, &running, WorktreeStatus::Active);
+    let message_events = match state.processes.subscribe(process_id).await {
+        Ok(events) => events,
+        Err(error) => {
+            let _ = state.processes.stop(process_id).await;
+            return Err(ApiError::Process(error));
+        }
+    };
+    spawn_run_message_persister(
+        state.database.clone(),
+        state.processes.clone(),
+        running.id,
+        process_id,
+        message_events,
+    );
+    spawn_run_reconciler(
+        state.database.clone(),
+        state.processes.clone(),
+        running.id,
+        process_id,
+    );
+    if let Some(input) = initial_input {
+        if let Err(error) = state.processes.send(process_id, input.as_bytes()).await {
+            let _ = state.processes.stop(process_id).await;
+            return Err(ApiError::Process(error));
+        }
+    }
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "run": running, "process_id": process_id, "pty": use_pty })),
+    ))
+}
+
+pub(crate) fn spawn_run_message_persister(
+    database: Arc<Database>,
+    processes: ProcessManager,
+    run_id: RunId,
+    process_id: ProcessId,
+    mut events: tokio::sync::broadcast::Receiver<ProcessEvent>,
+) {
+    tokio::spawn(async move {
+        if let Ok(chunks) = processes.output(process_id).await {
+            for chunk in chunks {
+                persist_agent_output(&database, run_id, chunk);
+            }
+        }
+        loop {
+            match events.recv().await {
+                Ok(ProcessEvent::Output(chunk)) => {
+                    persist_agent_output(&database, run_id, chunk);
+                }
+                Ok(ProcessEvent::Exited { .. })
+                | Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if let Ok(chunks) = processes.output(process_id).await {
+                        for chunk in chunks {
+                            persist_agent_output(&database, run_id, chunk);
+                        }
+                    }
+                }
+                Ok(ProcessEvent::Started { .. }) => {}
+            }
+        }
+    });
+}
+
+fn persist_agent_output(database: &Database, run_id: RunId, chunk: OutputChunk) {
+    let body = String::from_utf8_lossy(&chunk.data).into_owned();
+    if body.is_empty() {
+        return;
+    }
+    let _ = database.create_run_message(run_id, MessageRole::Agent, body, Some(chunk.sequence));
+}
+
+pub(crate) fn spawn_run_reconciler(
+    database: Arc<Database>,
+    processes: ProcessManager,
+    run_id: RunId,
+    process_id: ProcessId,
+) {
+    tokio::spawn(async move {
+        let Ok(status) = processes.wait(process_id).await else {
+            return;
+        };
+        let next_status = match status {
+            ProcessStatus::Exited(Some(0)) => agentd_domain::RunStatus::Completed,
+            ProcessStatus::Stopped => agentd_domain::RunStatus::Cancelled,
+            ProcessStatus::Exited(_) | ProcessStatus::Failed => agentd_domain::RunStatus::Failed,
+            ProcessStatus::Starting | ProcessStatus::Running => return,
+        };
+        let Ok(run) = database.get_run(run_id) else {
+            return;
+        };
+        if !matches!(
+            run.status,
+            agentd_domain::RunStatus::Starting | agentd_domain::RunStatus::Running
+        ) {
+            return;
+        }
+        if let Ok(updated) = database.update_run(run.id, run.version, next_status, Some(process_id))
+        {
+            let task_status = match next_status {
+                agentd_domain::RunStatus::Completed => Some(TaskStatus::Review),
+                agentd_domain::RunStatus::Failed => Some(TaskStatus::Failed),
+                _ => None,
+            };
+            if let Some(task_status) = task_status {
+                let _ = update_task_status_for_run(&database, &updated, task_status);
+            }
+            let worktree_status = match next_status {
+                agentd_domain::RunStatus::Completed => WorktreeStatus::Review,
+                agentd_domain::RunStatus::Cancelled | agentd_domain::RunStatus::Failed => {
+                    WorktreeStatus::Retained
+                }
+                _ => return,
+            };
+            update_worktree_status_for_run(&database, &updated, worktree_status);
+        }
+    });
+}
+
+pub(crate) fn update_task_status_for_run(
+    database: &Database,
+    run: &agentd_domain::BotRun,
+    next_status: TaskStatus,
+) -> Result<(), StorageError> {
+    let task = database.get_task(run.task_id)?;
+    if task.status == next_status {
+        return Ok(());
+    }
+    if matches!(
+        (task.status, next_status),
+        (TaskStatus::Dispatching, TaskStatus::Running)
+            | (TaskStatus::Running, TaskStatus::Review | TaskStatus::Failed)
+    ) {
+        database.transition_task(task.id, task.version, next_status)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn update_worktree_status_for_run(
+    database: &Database,
+    run: &agentd_domain::BotRun,
+    status: WorktreeStatus,
+) {
+    let Some(path) = run.worktree_path.as_deref() else {
+        return;
+    };
+    let Ok(Some(worktree)) = database.get_worktree_by_path(run.project_id, path) else {
+        return;
+    };
+    if worktree.status == status {
+        return;
+    }
+    let _ = database.update_worktree_status(worktree.id, worktree.version, status);
+}
+
+pub(crate) async fn stop_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<RunId>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    authenticate(&headers, &state, "run:control")?;
+    Ok(Json(
+        json!({ "run": stop_run_inner(&state, run_id).await? }),
+    ))
+}
+
+pub(crate) async fn stop_run_inner(
+    state: &AppState,
+    run_id: RunId,
+) -> Result<agentd_domain::BotRun, ApiError> {
+    let run = state.database.get_run(run_id)?;
+    if matches!(
+        run.status,
+        agentd_domain::RunStatus::Completed
+            | agentd_domain::RunStatus::Failed
+            | agentd_domain::RunStatus::Cancelled
+    ) {
+        return Ok(run);
+    }
+    let process_id = run
+        .process_id
+        .ok_or_else(|| ApiError::BadRequest("run has no process".to_string()))?;
+    state.processes.stop(process_id).await?;
+    let updated = match state.database.update_run(
+        run.id,
+        run.version,
+        agentd_domain::RunStatus::Cancelled,
+        Some(process_id),
+    ) {
+        Ok(updated) => updated,
+        Err(StorageError::VersionConflict { .. }) => {
+            let latest = state.database.get_run(run_id)?;
+            if matches!(
+                latest.status,
+                agentd_domain::RunStatus::Completed
+                    | agentd_domain::RunStatus::Failed
+                    | agentd_domain::RunStatus::Cancelled
+            ) {
+                latest
+            } else {
+                return Err(ApiError::Storage(StorageError::VersionConflict {
+                    kind: "run",
+                    id: run_id.to_string(),
+                    expected: run.version,
+                    actual: latest.version,
+                }));
+            }
+        }
+        Err(error) => return Err(ApiError::Storage(error)),
+    };
+    Ok(updated)
+}
+
+pub(crate) async fn send_run_input(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<RunId>,
+    Json(request): Json<RunInputRequest>,
+) -> Result<StatusCode, ApiError> {
+    authenticate(&headers, &state, "terminal:operate")?;
+    let run = state.database.get_run(run_id)?;
+    let process_id = run
+        .process_id
+        .ok_or_else(|| ApiError::BadRequest("run has no process".to_string()))?;
+    state
+        .processes
+        .send(process_id, request.input.as_bytes())
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn resize_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<RunId>,
+    Json(request): Json<ResizeRunRequest>,
+) -> Result<StatusCode, ApiError> {
+    authenticate(&headers, &state, "terminal:operate")?;
+    let run = state.database.get_run(run_id)?;
+    let process_id = run
+        .process_id
+        .ok_or_else(|| ApiError::BadRequest("run has no process".to_string()))?;
+    state
+        .processes
+        .resize(
+            process_id,
+            TerminalSize {
+                rows: request.rows,
+                cols: request.cols,
+                pixel_width: request.pixel_width,
+                pixel_height: request.pixel_height,
+            },
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn read_run_output(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<RunId>,
+) -> Result<Json<RunOutputResponse>, ApiError> {
+    authenticate(&headers, &state, "project:read")?;
+    let run = state.database.get_run(run_id)?;
+    let process_id = run
+        .process_id
+        .ok_or_else(|| ApiError::BadRequest("run has no process".to_string()))?;
+    Ok(Json(RunOutputResponse {
+        process_id,
+        status: state.processes.status(process_id).await?,
+        chunks: state.processes.output(process_id).await?,
+    }))
+}
