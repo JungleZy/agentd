@@ -1,8 +1,413 @@
 use super::*;
 
-use agentd_domain::{AgentKind, TaskStatus};
+use agentd_domain::{AgentKind, DeliveryStatus, TaskStatus};
 use agentd_storage::Database;
 use std::sync::Arc;
+
+fn policy_input(
+    project_policy: MergePolicy,
+    task_policy_override: Option<MergePolicy>,
+) -> MergeEvaluationInput {
+    MergeEvaluationInput {
+        project_policy,
+        task_policy_override,
+        task_status: TaskStatus::Review,
+        delivery_status: DeliveryStatus::Proposed,
+        tests_passed: true,
+        review_approved: true,
+        coordinator_recommends_approval: true,
+        actor_role: MergeActorRole::AuthorizedUser,
+        actor_scopes: vec!["task:write".to_string()],
+    }
+}
+
+#[test]
+fn merge_policy_manual_requires_authorized_user_scope() {
+    let mut input = policy_input(MergePolicy::Manual, None);
+    assert_eq!(evaluate_merge_policy(&input), MergeDecision::Approve);
+
+    input.actor_role = MergeActorRole::Coordinator;
+    assert_eq!(
+        evaluate_merge_policy(&input),
+        MergeDecision::WaitForManualApproval
+    );
+    input.actor_role = MergeActorRole::AuthorizedUser;
+    input.actor_scopes.clear();
+    assert_eq!(
+        evaluate_merge_policy(&input),
+        MergeDecision::WaitForManualApproval
+    );
+}
+
+#[test]
+fn merge_policy_auto_after_tests_and_override() {
+    let mut input = policy_input(MergePolicy::Manual, Some(MergePolicy::AutoAfterTests));
+    input.tests_passed = false;
+    assert_eq!(evaluate_merge_policy(&input), MergeDecision::WaitForTests);
+    input.tests_passed = true;
+    assert_eq!(evaluate_merge_policy(&input), MergeDecision::Approve);
+}
+
+#[test]
+fn merge_policy_auto_after_review_and_coordinator_decides() {
+    let mut input = policy_input(MergePolicy::AutoAfterReview, None);
+    input.review_approved = false;
+    assert_eq!(evaluate_merge_policy(&input), MergeDecision::WaitForReview);
+    input.review_approved = true;
+    assert_eq!(evaluate_merge_policy(&input), MergeDecision::Approve);
+
+    input.project_policy = MergePolicy::CoordinatorDecides;
+    input.coordinator_recommends_approval = false;
+    assert_eq!(
+        evaluate_merge_policy(&input),
+        MergeDecision::WaitForCoordinator
+    );
+    input.coordinator_recommends_approval = true;
+    input.actor_role = MergeActorRole::Coordinator;
+    assert_eq!(evaluate_merge_policy(&input), MergeDecision::Approve);
+}
+
+#[test]
+fn merge_policy_rejects_worker_and_invalid_states() {
+    let mut input = policy_input(MergePolicy::Manual, None);
+    input.actor_role = MergeActorRole::Worker;
+    assert!(matches!(
+        evaluate_merge_policy(&input),
+        MergeDecision::Deny { .. }
+    ));
+    input.actor_role = MergeActorRole::AuthorizedUser;
+    input.task_status = TaskStatus::Running;
+    assert!(matches!(
+        evaluate_merge_policy(&input),
+        MergeDecision::Deny { .. }
+    ));
+    input.task_status = TaskStatus::Review;
+    input.delivery_status = DeliveryStatus::None;
+    assert!(matches!(
+        evaluate_merge_policy(&input),
+        MergeDecision::Deny { .. }
+    ));
+}
+
+#[test]
+fn project_tool_catalog_marks_high_privilege_tools() {
+    let descriptors = project_tool_descriptors();
+    for name in ["task.merge", "project.push", "worktree.cleanup"] {
+        let descriptor = descriptors
+            .iter()
+            .find(|descriptor| descriptor.name == name)
+            .expect("high privilege descriptor exists");
+        assert!(descriptor.high_privilege);
+        assert!(descriptor.requires_coordinator_or_user);
+    }
+    assert!(descriptors
+        .iter()
+        .any(|descriptor| descriptor.name == "project.read"));
+    assert!(descriptors
+        .iter()
+        .any(|descriptor| descriptor.name == "message.send"));
+}
+
+fn project_fixture() -> (
+    Arc<Database>,
+    agentd_domain::Project,
+    agentd_domain::Bot,
+    agentd_domain::Bot,
+) {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("tools".to_string(), "relative-root".to_string())
+        .expect("project creates");
+    let coordinator = database
+        .create_bot(
+            project.id,
+            "coord".to_string(),
+            "coordinator".to_string(),
+            AgentKind::Codex,
+            String::new(),
+        )
+        .expect("coordinator creates");
+    let worker = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("worker creates");
+    (database, project, coordinator, worker)
+}
+
+fn coordinator_actor(
+    project_id: agentd_domain::ProjectId,
+    bot_id: agentd_domain::BotId,
+) -> ToolActorContext {
+    ToolActorContext {
+        project_id,
+        bot_id: Some(bot_id),
+        role: ToolActorRole::Coordinator,
+        scopes: vec![
+            "project:read".to_string(),
+            "project:write".to_string(),
+            "task:write".to_string(),
+        ],
+    }
+}
+
+fn worker_actor(
+    project_id: agentd_domain::ProjectId,
+    bot_id: agentd_domain::BotId,
+) -> ToolActorContext {
+    ToolActorContext {
+        project_id,
+        bot_id: Some(bot_id),
+        role: ToolActorRole::Worker,
+        scopes: vec!["project:read".to_string(), "task:write".to_string()],
+    }
+}
+
+#[test]
+fn project_tools_execute_database_backed_reads_and_writes() {
+    let (database, project, coordinator, worker) = project_fixture();
+    let executor = ProjectToolExecutor::new(database.clone());
+    let actor = coordinator_actor(project.id, coordinator.id);
+
+    assert!(matches!(
+        executor
+            .execute(
+                &actor,
+                ProjectToolRequest::ProjectRead {
+                    project_id: project.id
+                }
+            )
+            .expect("project reads"),
+        ProjectToolResponse::Project { .. }
+    ));
+    assert!(matches!(
+        executor
+            .execute(&actor, ProjectToolRequest::BotList { project_id: project.id })
+            .expect("bot list reads"),
+        ProjectToolResponse::Bots { bots } if bots.len() == 2
+    ));
+    let created = executor
+        .execute(
+            &actor,
+            ProjectToolRequest::TaskCreate {
+                project_id: project.id,
+                title: "first".to_string(),
+                description: "description".to_string(),
+                assignee_bot_id: None,
+            },
+        )
+        .expect("task creates");
+    let task = match created {
+        ProjectToolResponse::Task { task } => task,
+        _ => panic!("task response expected"),
+    };
+    let assigned = executor
+        .execute(
+            &actor,
+            ProjectToolRequest::TaskAssign {
+                project_id: project.id,
+                task_id: task.id,
+                expected_version: task.version,
+                assignee_bot_id: Some(worker.id),
+            },
+        )
+        .expect("task assigns");
+    let task = match assigned {
+        ProjectToolResponse::Task { task } => task,
+        _ => panic!("task response expected"),
+    };
+    let message = executor
+        .execute(
+            &actor,
+            ProjectToolRequest::MessageSend {
+                project_id: project.id,
+                task_id: Some(task.id),
+                recipient_bot_id: Some(worker.id),
+                body: "hello".to_string(),
+            },
+        )
+        .expect("message sends");
+    assert!(matches!(message, ProjectToolResponse::Message { .. }));
+}
+
+#[test]
+fn project_tools_enforce_project_scope_and_worker_restrictions() {
+    let (database, project, coordinator, worker) = project_fixture();
+    let other_project = database
+        .create_project("other".to_string(), "other-root".to_string())
+        .expect("other project creates");
+    let executor = ProjectToolExecutor::new(database.clone());
+    let mut worker = worker_actor(project.id, worker.id);
+    assert!(matches!(
+        executor.execute(
+            &worker,
+            ProjectToolRequest::TaskCreate {
+                project_id: project.id,
+                title: "forbidden".to_string(),
+                description: String::new(),
+                assignee_bot_id: None,
+            }
+        ),
+        Err(ToolError::RoleDenied)
+    ));
+    worker.project_id = other_project.id;
+    assert!(matches!(
+        executor.execute(
+            &worker,
+            ProjectToolRequest::TaskList {
+                project_id: project.id,
+            }
+        ),
+        Err(ToolError::ProjectMismatch)
+    ));
+
+    let coordinator = coordinator_actor(project.id, coordinator.id);
+    let task = database
+        .create_task(
+            project.id,
+            "owned".to_string(),
+            String::new(),
+            Some(worker.bot_id.unwrap()),
+        )
+        .expect("task creates");
+    let completed = database
+        .transition_task(task.id, task.version, TaskStatus::Ready)
+        .expect("task ready");
+    assert!(matches!(
+        executor.execute(
+            &coordinator,
+            ProjectToolRequest::TaskUpdate {
+                project_id: project.id,
+                task_id: completed.id,
+                expected_version: completed.version,
+                status: Some(TaskStatus::Completed),
+                delivery_status: None,
+            }
+        ),
+        Err(ToolError::Storage(_))
+            | Err(ToolError::VersionConflict)
+            | Err(ToolError::InvalidRequest)
+    ));
+}
+
+#[test]
+fn project_tools_check_scopes_and_versions() {
+    let (database, project, coordinator, _worker) = project_fixture();
+    let executor = ProjectToolExecutor::new(database.clone());
+    let no_scope = ToolActorContext {
+        project_id: project.id,
+        bot_id: Some(coordinator.id),
+        role: ToolActorRole::Coordinator,
+        scopes: vec![],
+    };
+    assert!(matches!(
+        executor.execute(
+            &no_scope,
+            ProjectToolRequest::TaskList {
+                project_id: project.id,
+            }
+        ),
+        Err(ToolError::MissingScope { .. })
+    ));
+
+    let actor = coordinator_actor(project.id, coordinator.id);
+    let task = database
+        .create_task(project.id, "versioned".to_string(), String::new(), None)
+        .expect("task creates");
+    assert!(matches!(
+        executor.execute(
+            &actor,
+            ProjectToolRequest::TaskUpdate {
+                project_id: project.id,
+                task_id: task.id,
+                expected_version: task.version + 1,
+                status: Some(TaskStatus::Ready),
+                delivery_status: None,
+            }
+        ),
+        Err(ToolError::VersionConflict)
+    ));
+}
+
+#[test]
+fn worker_can_report_review_but_cannot_complete_assign_or_schedule() {
+    let (database, project, coordinator, worker) = project_fixture();
+    let executor = ProjectToolExecutor::new(database.clone());
+    let worker_actor = worker_actor(project.id, worker.id);
+    let task = database
+        .create_task(
+            project.id,
+            "worker task".to_string(),
+            String::new(),
+            Some(worker.id),
+        )
+        .expect("task creates");
+    let ready = database
+        .transition_task(task.id, task.version, TaskStatus::Ready)
+        .expect("task ready");
+    let (dispatching, run) = database
+        .dispatch_task(project.id, ready.id, worker.id, None)
+        .expect("task dispatches");
+    let running = database
+        .transition_task(dispatching.id, dispatching.version, TaskStatus::Running)
+        .expect("task runs");
+    let review = executor
+        .execute(
+            &worker_actor,
+            ProjectToolRequest::TaskUpdate {
+                project_id: project.id,
+                task_id: running.id,
+                expected_version: running.version,
+                status: Some(TaskStatus::Review),
+                delivery_status: None,
+            },
+        )
+        .expect("worker reports review");
+    let review = match review {
+        ProjectToolResponse::Task { task } => task,
+        _ => panic!("task response expected"),
+    };
+    assert!(matches!(
+        executor.execute(
+            &worker_actor,
+            ProjectToolRequest::TaskUpdate {
+                project_id: project.id,
+                task_id: review.id,
+                expected_version: review.version,
+                status: Some(TaskStatus::Completed),
+                delivery_status: None,
+            }
+        ),
+        Err(ToolError::RoleDenied)
+    ));
+    assert!(matches!(
+        executor.execute(
+            &worker_actor,
+            ProjectToolRequest::TaskAssign {
+                project_id: project.id,
+                task_id: review.id,
+                expected_version: review.version,
+                assignee_bot_id: None,
+            }
+        ),
+        Err(ToolError::RoleDenied)
+    ));
+    assert!(matches!(
+        executor.execute(
+            &worker_actor,
+            ProjectToolRequest::ProjectSchedule {
+                project_id: project.id,
+                coordinator_bot_id: coordinator.id,
+            }
+        ),
+        Err(ToolError::RoleDenied)
+    ));
+    assert_eq!(run.task_id, review.id);
+}
 
 #[test]
 fn coordinator_dispatches_assigned_ready_tasks_and_reports_blocked_tasks() {
