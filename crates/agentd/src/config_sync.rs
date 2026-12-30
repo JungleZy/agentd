@@ -311,7 +311,13 @@ fn write_atomic(path: &Path, content: &str, force: bool) -> Result<()> {
         }
         drop(file);
         check_destination(path, force)?;
-        replace_file(&temp_path, path)?;
+        replace_file(&temp_path, path).map_err(|error| {
+            anyhow!(
+                "replace temporary config {} with {}: {error}",
+                temp_path.display(),
+                path.display()
+            )
+        })?;
         sync_directory(parent)?;
         Ok::<(), anyhow::Error>(())
     })();

@@ -426,6 +426,7 @@ fn config_import_creates_and_updates_bot_documents_with_overwrite_control() {
     let bot = database.list_bots(project_id).unwrap().pop().unwrap();
     assert_eq!(bot.soul_markdown, "project soul");
     assert_eq!(bot.memory_markdown, "project memory");
+    drop(database);
 
     fs::write(
         project_root.join(".agentd/bots/developer/SOUL.md"),

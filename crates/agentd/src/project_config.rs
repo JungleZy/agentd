@@ -287,18 +287,18 @@ pub fn load_project(root: &Path) -> Result<ProjectConfig, String> {
             let role = path.file_name().unwrap().to_string_lossy().to_string();
             validate_role_name(&role)?;
             let dir = inside(&root, &path)?;
-            let role_markdown =
-                read_optional_markdown(&root, &dir.join("role.md"), &role, "role.md")?;
             let soul_markdown =
                 read_optional_markdown(&root, &dir.join("SOUL.md"), &role, "SOUL.md")?;
+            let role_markdown =
+                read_optional_markdown(&root, &dir.join("role.md"), &role, "role.md")?;
             let role_markdown = role_markdown
                 .or_else(|| soul_markdown.clone())
                 .ok_or_else(|| format!("bot {role} requires role.md or SOUL.md"))?;
 
-            let legacy_memory =
-                read_optional_markdown(&root, &dir.join("memory.md"), &role, "memory.md")?;
             let orca_memory =
                 read_optional_markdown(&root, &dir.join("MEMORY.md"), &role, "MEMORY.md")?;
+            let legacy_memory =
+                read_optional_markdown(&root, &dir.join("memory.md"), &role, "memory.md")?;
             // Prefer Orca's spelling when both files exist.  The legacy field
             // remains populated for projects that only use memory.md.
             let memory_markdown = orca_memory.or(legacy_memory);
