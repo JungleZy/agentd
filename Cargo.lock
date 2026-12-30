@@ -10,6 +10,7 @@ dependencies = [
  "agentd-domain",
  "agentd-execution",
  "agentd-orchestration",
+ "agentd-remote",
  "agentd-server",
  "agentd-storage",
  "agentd-worktrees",
