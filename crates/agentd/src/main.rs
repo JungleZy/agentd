@@ -3,9 +3,11 @@ use clap::Parser;
 use tracing_subscriber::EnvFilter;
 mod cli;
 mod commands;
+mod host_config;
 mod paths;
 mod project_config;
 mod runtime;
+mod secrets;
 mod signals;
 #[tokio::main]
 async fn main() -> Result<()> {
