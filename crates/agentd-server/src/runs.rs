@@ -61,7 +61,7 @@ async fn launch_agent_run(
     let run = state.database.get_run(run_id)?;
     let bot = state.database.get_bot(run.bot_id)?;
     let task = state.database.get_task(run.task_id)?;
-    let command = build_command(&AgentLaunchRequest {
+    let launch_request = AgentLaunchRequest {
         kind: run.agent_kind,
         command_override: request.command_override,
         args: request.args,
@@ -74,16 +74,26 @@ async fn launch_agent_run(
                 Some(format!("{}\n\n{}", task.title, description))
             }
         }),
-    })?;
-    launch_run(
+    };
+    let launch_plan = build_launch_plan(
+        &launch_request,
+        &AgentLaunchOptions::default()
+            .with_launch_mode(LaunchMode::InteractivePty)
+            .with_prompt_delivery(PromptDelivery::PtyStdin)
+            .with_preflight_probe(true)
+            .with_resolve_program_path(true),
+    )?;
+    let (status, Json(response)) = launch_run_with_diagnostics(
         state,
         run_id,
-        command.program,
-        command.args,
-        command.requires_pty,
-        command.initial_input,
+        launch_plan.command.program,
+        launch_plan.command.args,
+        launch_plan.command.requires_pty,
+        launch_plan.command.initial_input,
+        launch_plan.warnings,
     )
-    .await
+    .await?;
+    Ok((status, Json(response)))
 }
 
 pub(crate) async fn launch_run(
@@ -93,6 +103,27 @@ pub(crate) async fn launch_run(
     args: Vec<String>,
     use_pty: bool,
     initial_input: Option<String>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    launch_run_with_diagnostics(
+        state,
+        run_id,
+        command,
+        args,
+        use_pty,
+        initial_input,
+        Vec::new(),
+    )
+    .await
+}
+
+async fn launch_run_with_diagnostics(
+    state: AppState,
+    run_id: RunId,
+    command: String,
+    args: Vec<String>,
+    use_pty: bool,
+    initial_input: Option<String>,
+    launch_warnings: Vec<String>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let run = state.database.get_run(run_id)?;
     if run.process_id.is_some()
@@ -196,10 +227,11 @@ pub(crate) async fn launch_run(
             return Err(ApiError::Process(error));
         }
     }
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({ "run": running, "process_id": process_id, "pty": use_pty })),
-    ))
+    let mut response = json!({ "run": running, "process_id": process_id, "pty": use_pty });
+    if !launch_warnings.is_empty() {
+        response["launch_warnings"] = json!(launch_warnings);
+    }
+    Ok((StatusCode::CREATED, Json(response)))
 }
 
 pub(crate) fn spawn_run_message_persister(

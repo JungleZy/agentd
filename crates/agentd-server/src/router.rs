@@ -34,6 +34,7 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/assets/style.css", get(web_stylesheet))
         .route("/api/v1/health", get(health))
         .route("/api/v1/hello", get(hello))
+        .route("/api/v1/agents/probe", get(probe_agents))
         .route("/api/v1/pair/create", post(pair_create))
         .route("/api/v1/pair/exchange", post(pair_exchange))
         .route("/api/v1/clients/{client_id}/revoke", post(revoke_client))

@@ -119,6 +119,23 @@ impl RemoteClient {
         Ok(value)
     }
 
+    pub async fn probe_agents(&self, check_version: bool) -> Result<Value, RemoteError> {
+        let mut url = api_url(&self.base_url, "/agents/probe")?;
+        url.query_pairs_mut().append_pair(
+            "check_version",
+            if check_version { "true" } else { "false" },
+        );
+        let response = self
+            .authorized(self.client.get(url))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
     pub async fn events_page(&self, after: i64) -> Result<Value, RemoteError> {
         validate_after(after)?;
         let mut url = api_url(&self.base_url, "/events")?;

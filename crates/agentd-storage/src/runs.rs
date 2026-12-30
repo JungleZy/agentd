@@ -1,6 +1,140 @@
 use super::*;
 
 impl Database {
+    pub fn recover_unsettled_runs(&self) -> Result<usize, StorageError> {
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        let mut statement = transaction.prepare(
+            "SELECT id, project_id, task_id, bot_id, agent_kind, worktree_path, process_id, status, created_at, updated_at, version FROM bot_runs WHERE status IN ('starting', 'running', 'waiting_user', 'cancel_requested') ORDER BY created_at ASC",
+        )?;
+        let runs = statement
+            .query_map([], map_run)?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+        let mut recovered = 0_usize;
+        for run in runs {
+            let next_status = match run.status {
+                RunStatus::CancelRequested => RunStatus::Cancelled,
+                RunStatus::Starting | RunStatus::Running | RunStatus::WaitingUser => {
+                    RunStatus::Failed
+                }
+                _ => continue,
+            };
+            let now = Utc::now();
+            let next_version = run.version + 1;
+            transaction.execute(
+                "UPDATE bot_runs SET process_id = NULL, status = ?1, updated_at = ?2, version = ?3 WHERE id = ?4 AND version = ?5",
+                params![
+                    encode_run_status(next_status),
+                    now.to_rfc3339(),
+                    next_version,
+                    run.id.to_string(),
+                    run.version,
+                ],
+            )?;
+            append_event_tx(
+                &transaction,
+                "run.status_changed",
+                "run",
+                run.id.to_string(),
+                serde_json::json!({
+                    "status": encode_run_status(next_status),
+                    "reason": "host_restarted",
+                    "version": next_version,
+                }),
+                now,
+            )?;
+
+            if let Some(task) = find_task_tx(&transaction, run.task_id)? {
+                let task_status = match task.status {
+                    TaskStatus::Dispatching | TaskStatus::Running => task
+                        .status
+                        .can_transition_to(TaskStatus::Failed)
+                        .then_some(TaskStatus::Failed),
+                    TaskStatus::WaitingUser | TaskStatus::CancelRequested => {
+                        if task.status.can_transition_to(TaskStatus::Cancelled) {
+                            Some(TaskStatus::Cancelled)
+                        } else if task.status.can_transition_to(TaskStatus::Failed) {
+                            Some(TaskStatus::Failed)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(task_status) = task_status {
+                    let task_version = task.version + 1;
+                    transaction.execute(
+                        "UPDATE tasks SET status = ?1, updated_at = ?2, version = ?3 WHERE id = ?4 AND version = ?5",
+                        params![
+                            encode_task_status(task_status),
+                            now.to_rfc3339(),
+                            task_version,
+                            task.id.to_string(),
+                            task.version,
+                        ],
+                    )?;
+                    append_event_tx(
+                        &transaction,
+                        "task.status_changed",
+                        "task",
+                        task.id.to_string(),
+                        serde_json::json!({
+                            "from": encode_task_status(task.status),
+                            "to": encode_task_status(task_status),
+                            "reason": "host_restarted",
+                            "version": task_version,
+                        }),
+                        now,
+                    )?;
+                }
+            }
+
+            if let Some(worktree_path) = run.worktree_path.as_deref() {
+                let worktree = transaction
+                    .query_row(
+                        "SELECT id, project_id, task_id, path, branch, status, created_at, updated_at, version FROM worktrees WHERE project_id = ?1 AND path = ?2 AND status = 'active' LIMIT 1",
+                        params![run.project_id.to_string(), worktree_path],
+                        map_worktree,
+                    )
+                    .optional()?;
+                if let Some(worktree) = worktree {
+                    let worktree_version = worktree.version + 1;
+                    transaction.execute(
+                        "UPDATE worktrees SET status = ?1, updated_at = ?2, version = ?3 WHERE id = ?4 AND version = ?5",
+                        params![
+                            encode_worktree_status(agentd_domain::WorktreeStatus::Retained),
+                            now.to_rfc3339(),
+                            worktree_version,
+                            worktree.id.to_string(),
+                            worktree.version,
+                        ],
+                    )?;
+                    append_event_tx(
+                        &transaction,
+                        "worktree.status_changed",
+                        "worktree",
+                        worktree.id.to_string(),
+                        serde_json::json!({
+                            "status": encode_worktree_status(agentd_domain::WorktreeStatus::Retained),
+                            "reason": "host_restarted",
+                            "version": worktree_version,
+                        }),
+                        now,
+                    )?;
+                }
+            }
+
+            recovered += 1;
+        }
+        transaction.commit()?;
+        drop(connection);
+        if recovered > 0 {
+            self.notify_events();
+        }
+        Ok(recovered)
+    }
+
     pub fn create_run(
         &self,
         project_id: ProjectId,

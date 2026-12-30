@@ -201,6 +201,11 @@ pub struct FileListQuery {
     pub path: Option<String>,
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct AgentProbeQuery {
+    pub check_version: Option<bool>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct FileWriteRequest {
     pub content: String,
