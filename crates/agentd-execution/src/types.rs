@@ -166,12 +166,14 @@ pub(crate) enum WaitableChild {
     },
 }
 
+type SharedPtyMaster = Arc<StdMutex<Option<Box<dyn MasterPty + Send>>>>;
+
 pub(crate) struct ManagedProcess {
     pub(crate) process_id: ProcessId,
     pub(crate) run_id: Option<RunId>,
     pub(crate) stopper: ProcessStopper,
     pub(crate) input: ProcessInput,
-    pub(crate) pty_master: Option<Arc<StdMutex<Box<dyn MasterPty + Send>>>>,
+    pub(crate) pty_master: Option<SharedPtyMaster>,
     pub(crate) output: Arc<Mutex<VecDeque<OutputChunk>>>,
     pub(crate) next_sequence: AtomicU64,
     pub(crate) status: Arc<Mutex<ProcessStatus>>,

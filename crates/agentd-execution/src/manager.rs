@@ -199,7 +199,7 @@ impl ProcessManager {
                 pid: child_pid,
             },
             input: ProcessInput::Pty(Arc::new(StdMutex::new(Some(writer)))),
-            pty_master: Some(Arc::new(StdMutex::new(pair.master))),
+            pty_master: Some(Arc::new(StdMutex::new(Some(pair.master)))),
             output: Arc::new(Mutex::new(VecDeque::new())),
             next_sequence: AtomicU64::new(1),
             status: Arc::new(Mutex::new(ProcessStatus::Starting)),
@@ -280,6 +280,7 @@ impl ProcessManager {
             let master = master
                 .lock()
                 .map_err(|_| ProcessError::Pty("PTY master lock poisoned".to_string()))?;
+            let master = master.as_ref().ok_or(ProcessError::PtyUnavailable)?;
             master
                 .resize(PtySize {
                     rows: size.rows,

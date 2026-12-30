@@ -233,6 +233,8 @@ pub(crate) fn spawn_waiter(process: Arc<ManagedProcess>, child: WaitableChild) -
         }
         .unwrap_or(ProcessStatus::Failed);
         process.child_reaped.finish_one();
+        #[cfg(windows)]
+        process.close_pty_handles();
         process.readers_done.wait().await;
         flush_redacted_output(process.clone()).await;
         let final_status = if process.stop_requested.load(Ordering::Acquire) {
@@ -251,6 +253,20 @@ pub(crate) fn spawn_waiter(process: Arc<ManagedProcess>, child: WaitableChild) -
 }
 
 impl ManagedProcess {
+    #[cfg(windows)]
+    pub(crate) fn close_pty_handles(&self) {
+        if let ProcessInput::Pty(writer) = &self.input {
+            if let Ok(mut writer) = writer.lock() {
+                *writer = None;
+            }
+        }
+        if let Some(master) = &self.pty_master {
+            if let Ok(mut master) = master.lock() {
+                *master = None;
+            }
+        }
+    }
+
     pub(crate) async fn abort_readers(&self) {
         let mut tasks = self.reader_tasks.lock().await;
         for task in tasks.drain(..) {
