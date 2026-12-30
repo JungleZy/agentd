@@ -368,7 +368,11 @@ fn reject_symlink_if_present(path: &Path, kind: &str) -> Result<()> {
 
 fn reject_symlink_components(path: &Path) -> Result<()> {
     let mut current = path;
+    let mut seen = HashSet::new();
     loop {
+        if !seen.insert(current.to_path_buf()) {
+            break;
+        }
         match fs::symlink_metadata(current) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(anyhow!(

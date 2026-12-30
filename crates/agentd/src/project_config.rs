@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -48,7 +49,11 @@ fn reject_symlink(path: &Path) -> Result<(), String> {
 
 fn reject_symlink_components(path: &Path) -> Result<(), String> {
     let mut current = path;
+    let mut seen = HashSet::new();
     loop {
+        if !seen.insert(current.to_path_buf()) {
+            break;
+        }
         match fs::symlink_metadata(current) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(format!(
