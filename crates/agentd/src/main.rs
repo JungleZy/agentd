@@ -3,6 +3,7 @@ use clap::Parser;
 use tracing_subscriber::EnvFilter;
 mod cli;
 mod commands;
+mod config_sync;
 mod host_config;
 mod mcp;
 mod paths;

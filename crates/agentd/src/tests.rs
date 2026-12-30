@@ -1,5 +1,6 @@
 use super::{
     cli::Cli,
+    config_sync,
     host_config::{HostEntry, HostStore},
     mcp::serve_stdio,
     paths,
@@ -180,6 +181,32 @@ fn cli_parses_commands() {
     .is_ok());
     assert!(Cli::try_parse_from(["agentd", "probe", "--json"]).is_ok());
     assert!(Cli::try_parse_from(["agentd", "config", "validate", ".", "--json"]).is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "config",
+        "import",
+        ".",
+        "--project-id",
+        "00000000-0000-0000-0000-000000000001",
+        "--data-dir",
+        "/tmp/agentd-state",
+        "--overwrite",
+        "--json"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "config",
+        "export",
+        ".",
+        "--project-id",
+        "00000000-0000-0000-0000-000000000001",
+        "--data-dir",
+        "/tmp/agentd-state",
+        "--force",
+        "--json"
+    ])
+    .is_ok());
     assert!(Cli::try_parse_from(["agentd", "status", "--url", "http://127.0.0.1:1"]).is_ok());
     assert!(Cli::try_parse_from(["agentd", "hosts", "list", "--json"]).is_ok());
     assert!(Cli::try_parse_from([
@@ -237,6 +264,231 @@ fn cli_parses_commands() {
         "/tmp/agentd-state"
     ])
     .is_ok());
+}
+
+fn config_sync_fixture() -> (PathBuf, PathBuf, Uuid) {
+    let project_root = temp();
+    fs::create_dir_all(project_root.join(".agentd/bots/developer")).unwrap();
+    fs::write(project_root.join(".agentd/project.toml"), "name = \"sync\"").unwrap();
+    fs::write(
+        project_root.join(".agentd/bots/developer/SOUL.md"),
+        "project soul",
+    )
+    .unwrap();
+    fs::write(
+        project_root.join(".agentd/bots/developer/MEMORY.md"),
+        "project memory",
+    )
+    .unwrap();
+
+    let data_dir = temp();
+    let database = Database::open(data_dir.join("agentd.sqlite3")).unwrap();
+    let project = database
+        .create_project("sync".into(), project_root.display().to_string())
+        .unwrap();
+    (project_root, data_dir, project.id)
+}
+
+#[test]
+fn config_import_creates_and_updates_bot_documents_with_overwrite_control() {
+    let (project_root, data_dir, project_id) = config_sync_fixture();
+    let created = config_sync::import_project(
+        project_root.clone(),
+        project_id,
+        Some(data_dir.clone()),
+        false,
+    )
+    .unwrap();
+    assert_eq!(created.created, vec!["developer"]);
+    assert!(created.updated.is_empty());
+    let database = Database::open(data_dir.join("agentd.sqlite3")).unwrap();
+    let bot = database.list_bots(project_id).unwrap().pop().unwrap();
+    assert_eq!(bot.soul_markdown, "project soul");
+    assert_eq!(bot.memory_markdown, "project memory");
+
+    fs::write(
+        project_root.join(".agentd/bots/developer/SOUL.md"),
+        "replacement soul",
+    )
+    .unwrap();
+    fs::write(
+        project_root.join(".agentd/bots/developer/MEMORY.md"),
+        "replacement memory",
+    )
+    .unwrap();
+    let skipped = config_sync::import_project(
+        project_root.clone(),
+        project_id,
+        Some(data_dir.clone()),
+        false,
+    )
+    .unwrap();
+    assert_eq!(skipped.skipped, vec!["developer"]);
+    let unchanged = Database::open(data_dir.join("agentd.sqlite3"))
+        .unwrap()
+        .list_bots(project_id)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(unchanged.soul_markdown, "project soul");
+    assert_eq!(unchanged.memory_markdown, "project memory");
+
+    let updated = config_sync::import_project(
+        project_root.clone(),
+        project_id,
+        Some(data_dir.clone()),
+        true,
+    )
+    .unwrap();
+    assert_eq!(updated.updated, vec!["developer"]);
+    let replaced = Database::open(data_dir.join("agentd.sqlite3"))
+        .unwrap()
+        .list_bots(project_id)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(replaced.soul_markdown, "replacement soul");
+    assert_eq!(replaced.memory_markdown, "replacement memory");
+    fs::remove_dir_all(project_root).unwrap();
+    fs::remove_dir_all(data_dir).unwrap();
+}
+
+#[test]
+fn config_export_writes_documents_and_controls_overwrite() {
+    let project_root = temp();
+    fs::create_dir_all(project_root.join(".agentd")).unwrap();
+    fs::write(
+        project_root.join(".agentd/project.toml"),
+        "name = \"export\"",
+    )
+    .unwrap();
+    let data_dir = temp();
+    let database = Database::open(data_dir.join("agentd.sqlite3")).unwrap();
+    let project = database
+        .create_project("export".into(), project_root.display().to_string())
+        .unwrap();
+    let bot = database
+        .create_bot(
+            project.id,
+            "developer".into(),
+            "developer".into(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .unwrap();
+    let bot = database
+        .update_bot_soul(bot.id, bot.version, "host soul".into())
+        .unwrap();
+    database
+        .update_bot_memory(bot.id, bot.version, "host memory".into())
+        .unwrap();
+    drop(database);
+
+    let created = config_sync::export_project(
+        project_root.clone(),
+        project.id,
+        Some(data_dir.clone()),
+        false,
+    )
+    .unwrap();
+    assert_eq!(created.created, vec!["developer"]);
+    assert_eq!(
+        fs::read_to_string(project_root.join(".agentd/bots/developer/SOUL.md")).unwrap(),
+        "host soul"
+    );
+    assert_eq!(
+        fs::read_to_string(project_root.join(".agentd/bots/developer/MEMORY.md")).unwrap(),
+        "host memory"
+    );
+    assert!(config_sync::export_project(
+        project_root.clone(),
+        project.id,
+        Some(data_dir.clone()),
+        false,
+    )
+    .is_err());
+
+    let database = Database::open(data_dir.join("agentd.sqlite3")).unwrap();
+    let current = database.list_bots(project.id).unwrap().pop().unwrap();
+    database
+        .update_bot_soul(current.id, current.version, "new host soul".into())
+        .unwrap();
+    drop(database);
+    let updated = config_sync::export_project(
+        project_root.clone(),
+        project.id,
+        Some(data_dir.clone()),
+        true,
+    )
+    .unwrap();
+    assert_eq!(updated.updated, vec!["developer"]);
+    assert_eq!(
+        fs::read_to_string(project_root.join(".agentd/bots/developer/SOUL.md")).unwrap(),
+        "new host soul"
+    );
+    fs::remove_dir_all(project_root).unwrap();
+    fs::remove_dir_all(data_dir).unwrap();
+}
+
+#[test]
+fn config_export_rejects_invalid_roles() {
+    let project_root = temp();
+    fs::create_dir_all(project_root.join(".agentd")).unwrap();
+    fs::write(
+        project_root.join(".agentd/project.toml"),
+        "name = \"export\"",
+    )
+    .unwrap();
+    let data_dir = temp();
+    let database = Database::open(data_dir.join("agentd.sqlite3")).unwrap();
+    let project = database
+        .create_project("export".into(), project_root.display().to_string())
+        .unwrap();
+    let bot = database
+        .create_bot(
+            project.id,
+            "invalid".into(),
+            "bad/role".into(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .unwrap();
+    database
+        .update_bot_soul(bot.id, bot.version, "host soul".into())
+        .unwrap();
+    drop(database);
+    assert!(config_sync::export_project(
+        project_root.clone(),
+        project.id,
+        Some(data_dir.clone()),
+        false,
+    )
+    .is_err());
+    fs::remove_dir_all(project_root).unwrap();
+    fs::remove_dir_all(data_dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn config_export_rejects_symlink_project_root() {
+    use std::os::unix::fs::symlink;
+
+    let target = temp();
+    fs::create_dir_all(target.join(".agentd")).unwrap();
+    fs::write(target.join(".agentd/project.toml"), "name = \"export\"").unwrap();
+    let link_parent = temp();
+    let link = link_parent.join("project-link");
+    symlink(&target, &link).unwrap();
+    let data_dir = temp();
+    let database = Database::open(data_dir.join("agentd.sqlite3")).unwrap();
+    let project = database
+        .create_project("export".into(), target.display().to_string())
+        .unwrap();
+    drop(database);
+    assert!(config_sync::export_project(link, project.id, Some(data_dir.clone()), false).is_err());
+    fs::remove_dir_all(target).unwrap();
+    fs::remove_dir_all(link_parent).unwrap();
+    fs::remove_dir_all(data_dir).unwrap();
 }
 
 #[test]

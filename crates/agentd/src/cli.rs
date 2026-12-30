@@ -81,6 +81,28 @@ pub(crate) enum ConfigCommand {
         #[arg(long)]
         json: bool,
     },
+    Import {
+        project_root: PathBuf,
+        #[arg(long)]
+        project_id: Uuid,
+        #[arg(long, env = "AGENTD_DATA_DIR")]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        overwrite: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    Export {
+        project_root: PathBuf,
+        #[arg(long)]
+        project_id: Uuid,
+        #[arg(long, env = "AGENTD_DATA_DIR")]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
