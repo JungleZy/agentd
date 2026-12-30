@@ -323,6 +323,21 @@ def main():
             lambda: "Browser E2E" in (devtools.evaluate("document.body.textContent") or ""),
             description="project rendered in Web UI",
         )
+        wait_for(
+            lambda: devtools.evaluate("document.querySelectorAll('#adapter-probe-list [data-adapter-kind]').length") == 5
+            and devtools.evaluate("document.querySelector('#adapter-panel').dataset.hostId") == "local",
+            description="local Host adapter probe rendered",
+        )
+        local_probe_host = devtools.evaluate("document.querySelector('#adapter-panel').dataset.hostId")
+        local_probe_kinds = devtools.evaluate("JSON.stringify([...document.querySelectorAll('#adapter-probe-list [data-adapter-kind]')].map(item => item.dataset.adapterKind))")
+        assert local_probe_host == "local", local_probe_host
+        assert json.loads(local_probe_kinds) == ["codex", "claude", "open_code", "agy", "custom"], local_probe_kinds
+        devtools.evaluate("document.querySelector('#adapter-full-probe-button').click()")
+        wait_for(
+            lambda: devtools.evaluate("document.querySelector('#adapter-panel').dataset.hostId") == local_probe_host
+            and "已加载" in (devtools.evaluate("document.querySelector('#adapter-probe-state').textContent") or ""),
+            description="local full adapter probe refresh",
+        )
         page_text = devtools.evaluate("document.body.textContent") or ""
         assert "E2E worker" in page_text
         assert "Chat browser test" in page_text
@@ -483,6 +498,13 @@ def main():
             lambda: devtools.evaluate("document.querySelector('#project-name').textContent") == "Remote Readonly E2E",
             description="remote readonly host switch",
         )
+        wait_for(
+            lambda: devtools.evaluate("document.querySelectorAll('#adapter-probe-list [data-adapter-kind]').length") == 5
+            and devtools.evaluate("document.querySelector('#adapter-panel').dataset.hostId") not in ("", local_probe_host),
+            description="remote readonly Host adapter probe rendered",
+        )
+        readonly_probe_host = devtools.evaluate("document.querySelector('#adapter-panel').dataset.hostId")
+        assert readonly_probe_host != local_probe_host, readonly_probe_host
         readonly_token = devtools.evaluate("JSON.parse(localStorage.getItem('agentd.web.hosts.v1')).find(host => host.name === 'Remote Readonly')?.token")
         assert readonly_token, "readonly browser token should be persisted after pairing"
         readonly_status = devtools.evaluate(
@@ -517,6 +539,13 @@ def main():
             lambda: devtools.evaluate("document.querySelector('#project-name').textContent") == "Remote Browser E2E",
             description="remote host switch",
         )
+        wait_for(
+            lambda: devtools.evaluate("document.querySelectorAll('#adapter-probe-list [data-adapter-kind]').length") == 5
+            and devtools.evaluate("document.querySelector('#adapter-panel').dataset.hostId") not in ("", local_probe_host, readonly_probe_host),
+            description="second remote Host adapter probe rendered",
+        )
+        second_remote_probe_host = devtools.evaluate("document.querySelector('#adapter-panel').dataset.hostId")
+        assert second_remote_probe_host not in (local_probe_host, readonly_probe_host), second_remote_probe_host
         devtools.evaluate("window.prompt = () => 'remote-permission-ok.txt'; document.querySelector('#file-new-button').click()")
         wait_for(
             lambda: "remote-permission-ok.txt" in (devtools.evaluate("document.querySelector('#files-list').textContent") or ""),
@@ -591,6 +620,11 @@ def main():
         wait_for(
             lambda: devtools.evaluate("document.querySelector('#project-name').textContent") == "Browser E2E",
             description="local host switch back",
+        )
+        wait_for(
+            lambda: devtools.evaluate("document.querySelectorAll('#adapter-probe-list [data-adapter-kind]').length") == 5
+            and devtools.evaluate("document.querySelector('#adapter-panel').dataset.hostId") == local_probe_host,
+            description="local Host adapter probe restored after switches",
         )
 
         devtools.evaluate("document.querySelector('[data-action=\\\"run-log\\\"]')?.click()")

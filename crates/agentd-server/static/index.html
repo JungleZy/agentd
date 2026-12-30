@@ -42,6 +42,17 @@
             <p class="hint">远程连接使用 Tailscale 或其他安全隧道。令牌只保存在当前浏览器。</p>
           </section>
           <section class="panel host-summary" id="host-summary"></section>
+          <section class="panel adapter-panel" id="adapter-panel" data-host-id="">
+            <div class="section-heading">
+              <div><span class="eyebrow">当前 Host</span><h2>Adapters / 适配器</h2></div>
+              <div class="adapter-toolbar">
+                <button id="adapter-refresh-button" class="button ghost small" type="button">刷新</button>
+                <button id="adapter-full-probe-button" class="button small" type="button">完整探测</button>
+              </div>
+            </div>
+            <p id="adapter-probe-state" class="adapter-probe-state" aria-live="polite">连接 Host 后探测适配器。</p>
+            <div id="adapter-probe-list" class="adapter-probe-list" aria-live="polite"></div>
+          </section>
           <section class="panel project-list-panel">
             <div class="section-heading"><h2>项目</h2><span class="muted">群组</span></div>
             <div id="project-list" class="project-list"></div>
@@ -143,6 +154,7 @@
             </section>
             <section class="panel chat-panel">
               <div class="section-heading"><div><span class="eyebrow">Agent 协作</span><h2>对话</h2></div><div class="chat-toolbar"><select id="terminal-run-select" aria-label="选择对话 Run"><option value="">选择一个 Run</option></select><button id="terminal-connect-button" class="button small" type="button">连接对话</button><span id="terminal-state" class="status-pill">未连接</span></div></div>
+              <div id="run-launch-warnings" class="launch-warning" hidden aria-live="polite"></div>
               <div class="chat-history-toolbar"><div class="chat-search"><input id="chat-search-input" placeholder="搜索聊天记录" aria-label="搜索聊天记录" /><button id="chat-search-button" class="button ghost small" type="button">搜索</button></div><button id="chat-load-more" class="button ghost small" type="button" hidden>加载更早消息</button><span id="chat-unread" class="status-pill" hidden></span><button id="chat-mark-read" class="button ghost small" type="button" hidden>标记已读</button></div>
               <div id="chat-messages" class="chat-messages"><div class="chat-empty">选择一个正在运行的 Run，开始和 Agent 对话。</div></div>
               <form id="terminal-input-form" class="chat-input-form"><textarea id="terminal-input" rows="2" autocomplete="off" placeholder="给 Agent 发消息，Enter 发送，Shift+Enter 换行" disabled></textarea><button class="button primary" type="submit" disabled>发送</button></form>

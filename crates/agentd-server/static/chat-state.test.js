@@ -32,3 +32,82 @@ test('formats unread state and preserves scroll after prepending', () => {
   assert.equal(chatState.unreadLabel(0), '');
   assert.equal(chatState.preserveScrollAfterPrepend(400, 120, 760), 480);
 });
+
+test('formats all adapter probe statuses and capabilities', () => {
+  const reports = chatState.formatAdapterProbe({
+    agents: [
+      {
+        kind: 'codex',
+        display_name: 'Codex',
+        status: 'available',
+        version: 'codex 1.2.3',
+        capabilities: { supports_pty: true, supports_cli_prompt: true },
+      },
+      {
+        kind: 'claude',
+        display_name: 'Claude Code',
+        status: 'available_unverified',
+        capabilities: { supports_pty: true, supports_cli_prompt: true },
+      },
+      { kind: 'open_code', status: 'not_found', capabilities: {} },
+      { kind: 'agy', status: 'not_executable', capabilities: {} },
+      {
+        kind: 'custom',
+        status: 'missing_command_override',
+        diagnostic: 'Provide a command override.',
+        capabilities: { supports_pty: true, supports_cli_prompt: false },
+      },
+    ],
+  });
+  assert.deepEqual(reports.map((report) => report.kind), ['codex', 'claude', 'open_code', 'agy', 'custom']);
+  assert.deepEqual(reports.map((report) => report.status), [
+    'available', 'available_unverified', 'not_found', 'not_executable', 'missing_command_override',
+  ]);
+  assert.equal(reports[0].statusLabel, '可用');
+  assert.equal(reports[0].versionLabel, 'codex 1.2.3');
+  assert.equal(reports[0].supportsPty, true);
+  assert.equal(reports[0].supportsCliPrompt, true);
+  assert.equal(reports[4].diagnostic, 'Provide a command override.');
+  assert.equal(chatState.adapterStatusLabel('not_found'), '未找到命令');
+});
+
+test('clears host-scoped state when changing host', () => {
+  const cleared = chatState.clearHostScopedState({
+    activeHostId: 'local',
+    activeProjectId: 'local-project',
+    data: { projects: ['stale'] },
+    hello: { id: 'local' },
+    adapterProbe: { hostId: 'local', agents: [] },
+    adapterProbeHostId: 'local',
+    eventCursor: 42,
+    chatRunId: 'run-1',
+    launchWarnings: ['old warning'],
+  }, 'remote');
+  assert.equal(cleared.activeHostId, 'remote');
+  assert.equal(cleared.activeProjectId, null);
+  assert.equal(cleared.data, null);
+  assert.equal(cleared.hello, null);
+  assert.equal(cleared.adapterProbe, null);
+  assert.equal(cleared.adapterProbeHostId, null);
+  assert.equal(cleared.eventCursor, 0);
+  assert.equal(cleared.chatRunId, null);
+  assert.deepEqual(cleared.launchWarnings, []);
+});
+
+test('extracts launch warnings from start-agent responses', () => {
+  assert.deepEqual(
+    chatState.extractLaunchWarnings({ launch_warnings: [' PATH fallback ', '', null, 'version not checked'] }),
+    ['PATH fallback', 'version not checked'],
+  );
+  assert.deepEqual(chatState.extractLaunchWarnings({ run: { launch_warnings: ['nested warning'] } }), ['nested warning']);
+  assert.deepEqual(chatState.extractLaunchWarnings({}), []);
+});
+
+test('formats host restart recovery event reasons', () => {
+  assert.equal(
+    chatState.formatEventReason({ payload: { reason: 'host_restarted' } }),
+    'Host 重启恢复（reason: host_restarted）',
+  );
+  assert.equal(chatState.formatEventReason({ payload: { reason: 'manual_retry' } }), 'reason: manual_retry');
+  assert.equal(chatState.formatEventReason({ payload: {} }), '');
+});
