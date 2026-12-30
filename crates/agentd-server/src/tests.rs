@@ -1,4 +1,5 @@
 use super::*;
+use agentd_domain::{BotId, Task};
 use agentd_storage::Database;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -34,6 +35,24 @@ fn issue_test_client(database: &Database) -> (Uuid, String) {
         .exchange_pairing_grant(&bootstrap_token, "test-client", &scopes)
         .expect("pairing exchanges");
     (client.id, refresh_token)
+}
+
+fn issue_scoped_test_client(database: &Database, requested_scopes: &[&str]) -> String {
+    let scopes = requested_scopes
+        .iter()
+        .map(|scope| (*scope).to_string())
+        .collect::<Vec<_>>();
+    let (_, bootstrap_token) = database
+        .create_pairing_grant(
+            "scoped-test-client".to_string(),
+            &scopes,
+            Utc::now() + ChronoDuration::minutes(5),
+        )
+        .expect("scoped pairing grant creates");
+    let (_, refresh_token) = database
+        .exchange_pairing_grant(&bootstrap_token, "scoped-test-client", &scopes)
+        .expect("scoped pairing grant exchanges");
+    refresh_token
 }
 
 #[tokio::test]
@@ -519,6 +538,15 @@ async fn hello_endpoint_returns_host_capabilities() {
         .await
         .expect("request succeeds");
     assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("hello body reads"),
+    )
+    .expect("hello body parses");
+    let capabilities = body["capabilities"].as_array().expect("capabilities array");
+    assert!(capabilities.iter().any(|value| value == "merge_policy"));
+    assert!(capabilities.iter().any(|value| value == "project_tools"));
 }
 
 #[tokio::test]
@@ -3155,4 +3183,399 @@ async fn worktree_diff_requires_auth_and_returns_safe_summary() {
     assert!(body["branch"].is_string());
     assert!(body["files"].is_array());
     assert!(!body.to_string().contains(root.to_string_lossy().as_ref()));
+}
+
+fn create_proposed_delivery_fixture(database: &Database, name: &str) -> (ProjectId, BotId, Task) {
+    let project = database
+        .create_project(name.to_string(), format!("/tmp/{name}"))
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            format!("{name}-bot"),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot creates");
+    let task = database
+        .create_task(
+            project.id,
+            format!("{name} task"),
+            String::new(),
+            Some(bot.id),
+        )
+        .expect("task creates");
+    let task = database
+        .transition_task(task.id, task.version, TaskStatus::Ready)
+        .expect("task becomes ready");
+    let (task, _) = database
+        .dispatch_task(project.id, task.id, bot.id, None)
+        .expect("task dispatches");
+    let task = database
+        .transition_task(task.id, task.version, TaskStatus::Running)
+        .expect("task becomes running");
+    let task = database
+        .transition_task(task.id, task.version, TaskStatus::Review)
+        .expect("task enters review");
+    let task = database
+        .transition_delivery(task.id, task.version, DeliveryStatus::Proposed)
+        .expect("delivery becomes proposed");
+    (project.id, bot.id, task)
+}
+
+#[tokio::test]
+async fn delivery_evaluate_endpoint_applies_policies_and_rejects_workers() {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let app = router(database.clone());
+    let (_, _, task) = create_proposed_delivery_fixture(&database, "delivery-policies");
+    let (_, token) = issue_test_client(&database);
+    let auth = format!("Bearer {token}");
+
+    let cases = [
+        ("manual", false, false, false),
+        ("auto_after_tests", true, false, false),
+        ("auto_after_review", false, true, false),
+        ("coordinator_decides", false, false, true),
+    ];
+    for (policy, tests_passed, review_approved, coordinator_recommends_approval) in cases {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/tasks/{}/delivery/evaluate", task.id))
+                    .header("authorization", &auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "expected_version": task.version,
+                            "project_policy": policy,
+                            "tests_passed": tests_passed,
+                            "review_approved": review_approved,
+                            "coordinator_recommends_approval": coordinator_recommends_approval,
+                            "actor_role": "authorized_user"
+                        })
+                        .to_string(),
+                    ))
+                    .expect("evaluation request builds"),
+            )
+            .await
+            .expect("evaluation responds");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("evaluation body reads"),
+        )
+        .expect("evaluation body parses");
+        assert_eq!(body["effective_policy"], policy);
+        assert_eq!(body["decision"], "approve");
+        assert_eq!(body["applied"], false);
+    }
+
+    let worker_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/tasks/{}/delivery/evaluate", task.id))
+                .header("authorization", &auth)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "expected_version": task.version,
+                        "project_policy": "auto_after_tests",
+                        "tests_passed": true,
+                        "actor_role": "worker"
+                    })
+                    .to_string(),
+                ))
+                .expect("worker evaluation request builds"),
+        )
+        .await
+        .expect("worker evaluation responds");
+    assert_eq!(worker_response.status(), StatusCode::OK);
+    let worker_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(worker_response.into_body(), usize::MAX)
+            .await
+            .expect("worker evaluation body reads"),
+    )
+    .expect("worker evaluation body parses");
+    assert!(worker_body["decision"]["deny"]["reason"]
+        .as_str()
+        .expect("worker denial reason")
+        .contains("workers"));
+
+    let applied_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/tasks/{}/delivery/evaluate", task.id))
+                .header("authorization", &auth)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "expected_version": task.version,
+                        "project_policy": "manual",
+                        "actor_role": "authorized_user",
+                        "apply_if_approved": true
+                    })
+                    .to_string(),
+                ))
+                .expect("apply evaluation request builds"),
+        )
+        .await
+        .expect("apply evaluation responds");
+    assert_eq!(applied_response.status(), StatusCode::OK);
+    let applied_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(applied_response.into_body(), usize::MAX)
+            .await
+            .expect("apply evaluation body reads"),
+    )
+    .expect("apply evaluation body parses");
+    assert_eq!(applied_body["applied"], true);
+    assert_eq!(applied_body["task"]["delivery_status"], "approved");
+    assert_eq!(
+        database
+            .get_task(task.id)
+            .expect("updated task loads")
+            .delivery_status,
+        DeliveryStatus::Approved
+    );
+
+    let stale_response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/tasks/{}/delivery/evaluate", task.id))
+                .header("authorization", &auth)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "expected_version": task.version,
+                        "project_policy": "manual",
+                        "actor_role": "authorized_user",
+                        "apply_if_approved": true
+                    })
+                    .to_string(),
+                ))
+                .expect("stale evaluation request builds"),
+        )
+        .await
+        .expect("stale evaluation responds");
+    assert_eq!(stale_response.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn project_tools_endpoints_enforce_scope_role_and_project() {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("tools-api".to_string(), "/tmp/tools-api".to_string())
+        .expect("project creates");
+    let other_project = database
+        .create_project("tools-other".to_string(), "/tmp/tools-other".to_string())
+        .expect("other project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot creates");
+    let task = database
+        .create_task(
+            project.id,
+            "tool task".to_string(),
+            String::new(),
+            Some(bot.id),
+        )
+        .expect("task creates");
+    let (_, token) = issue_test_client(&database);
+    let app = router(database.clone());
+
+    let listed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/projects/{}/tools", project.id))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("list request builds"),
+        )
+        .await
+        .expect("list response arrives");
+    assert_eq!(listed.status(), StatusCode::OK);
+    let listed_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(listed.into_body(), usize::MAX)
+            .await
+            .expect("list body reads"),
+    )
+    .expect("list body parses");
+    assert!(listed_body["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .any(|tool| tool["name"] == "task.list"));
+
+    let scoped_token = issue_scoped_test_client(&database, &["host:read"]);
+    let missing_scope = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/projects/{}/tools", project.id))
+                .header("authorization", format!("Bearer {scoped_token}"))
+                .body(Body::empty())
+                .expect("scope request builds"),
+        )
+        .await
+        .expect("scope response arrives");
+    assert_eq!(missing_scope.status(), StatusCode::FORBIDDEN);
+
+    let project_read_token = issue_scoped_test_client(&database, &["project:read"]);
+    let create_without_scope = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/tools/call", project.id))
+                .header("authorization", format!("Bearer {project_read_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "actor_role": "authorized_user",
+                        "request": {
+                            "tool": "task.create",
+                            "project_id": project.id,
+                            "title": "should be denied"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .expect("create scope request builds"),
+        )
+        .await
+        .expect("create scope response arrives");
+    assert_eq!(create_without_scope.status(), StatusCode::FORBIDDEN);
+
+    let listed_worker = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/projects/{}/tools?role=worker&bot_id={}",
+                    project.id, bot.id
+                ))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("worker list request builds"),
+        )
+        .await
+        .expect("worker list response arrives");
+    assert_eq!(listed_worker.status(), StatusCode::OK);
+
+    let list_call = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/tools/call", project.id))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "actor_role": "authorized_user",
+                        "request": {"tool": "task.list", "project_id": project.id}
+                    })
+                    .to_string(),
+                ))
+                .expect("tool call request builds"),
+        )
+        .await
+        .expect("tool call response arrives");
+    assert_eq!(list_call.status(), StatusCode::OK);
+    let list_call_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(list_call.into_body(), usize::MAX)
+            .await
+            .expect("tool call body reads"),
+    )
+    .expect("tool call body parses");
+    assert_eq!(list_call_body["result"]["response"], "tasks");
+
+    let worker_denied = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/tools/call", project.id))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "actor_role": "worker",
+                        "bot_id": bot.id,
+                        "request": {
+                            "tool": "task.update",
+                            "project_id": project.id,
+                            "task_id": task.id,
+                            "expected_version": task.version,
+                            "status": "completed"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .expect("worker call request builds"),
+        )
+        .await
+        .expect("worker call response arrives");
+    assert_eq!(worker_denied.status(), StatusCode::FORBIDDEN);
+
+    let worker_schedule_denied = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/tools/call", project.id))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "actor_role": "worker",
+                        "bot_id": bot.id,
+                        "request": {
+                            "tool": "project.schedule",
+                            "project_id": project.id,
+                            "coordinator_bot_id": bot.id
+                        }
+                    })
+                    .to_string(),
+                ))
+                .expect("worker schedule request builds"),
+        )
+        .await
+        .expect("worker schedule response arrives");
+    assert_eq!(worker_schedule_denied.status(), StatusCode::FORBIDDEN);
+
+    let cross_project = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/tools/call", project.id))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "actor_role": "authorized_user",
+                        "request": {"tool": "project.read", "project_id": other_project.id}
+                    })
+                    .to_string(),
+                ))
+                .expect("cross-project call builds"),
+        )
+        .await
+        .expect("cross-project response arrives");
+    assert_eq!(cross_project.status(), StatusCode::FORBIDDEN);
 }

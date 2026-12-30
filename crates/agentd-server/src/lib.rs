@@ -10,7 +10,11 @@ use agentd_domain::{
 use agentd_execution::{
     OutputChunk, ProcessError, ProcessEvent, ProcessId, ProcessManager, ProcessStatus, TerminalSize,
 };
-use agentd_orchestration::CoordinatorScheduler;
+use agentd_orchestration::{
+    effective_merge_policy, evaluate_merge_policy, CoordinatorScheduler, MergeActorRole,
+    MergeDecision, MergeEvaluationInput, MergePolicy, ProjectToolExecutor, ProjectToolRequest,
+    ToolActorContext, ToolActorRole, ToolError,
+};
 use agentd_protocol::{
     AgentCapabilitiesDto, AgentProbeListResponse, AgentProbeReportDto, BotSummary, CommandRequest,
     CommandResponse, ConnectRequest, ConnectResponse, EventEnvelope, PairCreateRequest,
@@ -57,6 +61,7 @@ mod runs;
 mod state;
 mod task_events;
 mod terminal;
+mod tools_http;
 mod web;
 mod worktrees;
 
@@ -72,6 +77,7 @@ pub(crate) use runs::*;
 pub use state::*;
 pub(crate) use task_events::*;
 pub(crate) use terminal::*;
+pub(crate) use tools_http::*;
 pub(crate) use web::*;
 pub(crate) use worktrees::*;
 

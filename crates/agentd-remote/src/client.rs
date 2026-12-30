@@ -1,6 +1,7 @@
 use super::*;
 use http::Request;
 use reqwest::StatusCode;
+use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, SeekFrom};
 use tokio_tungstenite::connect_async;
@@ -151,6 +152,79 @@ impl RemoteClient {
         }
         let response = self
             .authorized(self.client.get(url))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn evaluate_task_delivery<T: Serialize>(
+        &self,
+        task_id: Uuid,
+        request: &T,
+    ) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.post(api_url(
+                &self.base_url,
+                &format!("/tasks/{task_id}/delivery/evaluate"),
+            )?))
+            .json(request)
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn list_project_tools(
+        &self,
+        project_id: Uuid,
+        role: Option<&str>,
+        bot_id: Option<Uuid>,
+    ) -> Result<Value, RemoteError> {
+        let mut url = api_url(&self.base_url, &format!("/projects/{project_id}/tools"))?;
+        if let Some(role) = role {
+            url.query_pairs_mut().append_pair("role", role);
+        }
+        if let Some(bot_id) = bot_id {
+            url.query_pairs_mut()
+                .append_pair("bot_id", &bot_id.to_string());
+        }
+        let response = self
+            .authorized(self.client.get(url))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn call_project_tool<T: Serialize>(
+        &self,
+        project_id: Uuid,
+        actor_role: &str,
+        bot_id: Option<Uuid>,
+        request: &T,
+    ) -> Result<Value, RemoteError> {
+        let payload = json!({
+            "actor_role": actor_role,
+            "bot_id": bot_id,
+            "request": serde_json::to_value(request)
+                .map_err(|_| RemoteError::InvalidResponse)?,
+        });
+        let response = self
+            .authorized(self.client.post(api_url(
+                &self.base_url,
+                &format!("/projects/{project_id}/tools/call"),
+            )?))
+            .json(&payload)
             .send()
             .await
             .map_err(|_| RemoteError::Transport)?;

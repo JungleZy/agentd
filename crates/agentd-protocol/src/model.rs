@@ -90,6 +90,83 @@ pub struct WorktreeDiffFileDto {
     pub deletions: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MergePolicyDto {
+    #[default]
+    Manual,
+    AutoAfterTests,
+    AutoAfterReview,
+    CoordinatorDecides,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeActorRoleDto {
+    Worker,
+    Coordinator,
+    AuthorizedUser,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeDecisionDto {
+    Approve,
+    WaitForManualApproval,
+    WaitForTests,
+    WaitForReview,
+    WaitForCoordinator,
+    Deny { reason: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EvaluateTaskDeliveryRequestDto {
+    pub expected_version: i64,
+    #[serde(default)]
+    pub project_policy: MergePolicyDto,
+    pub task_policy_override: Option<MergePolicyDto>,
+    pub tests_passed: bool,
+    pub review_approved: bool,
+    pub coordinator_recommends_approval: bool,
+    pub actor_role: MergeActorRoleDto,
+    #[serde(default)]
+    pub apply_if_approved: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EvaluateTaskDeliveryResponseDto {
+    pub protocol: u32,
+    pub effective_policy: MergePolicyDto,
+    pub decision: MergeDecisionDto,
+    pub applied: bool,
+    pub task: Task,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectToolDescriptorDto {
+    pub name: String,
+    pub required_scopes: Vec<String>,
+    pub requires_coordinator_or_user: bool,
+    pub high_privilege: bool,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectToolsResponseDto {
+    pub protocol: u32,
+    pub project_id: ProjectId,
+    pub actor_role: String,
+    pub bot_id: Option<BotId>,
+    pub tools: Vec<ProjectToolDescriptorDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectToolCallResponseDto {
+    pub protocol: u32,
+    pub project_id: ProjectId,
+    pub result: Value,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct PairCreateRequest {
     pub client_name: String,

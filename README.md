@@ -109,7 +109,10 @@ GET  /api/v1/worktrees/{worktree_id}/status
 GET  /api/v1/worktrees/{worktree_id}/diff?max_bytes=262144
 POST /api/v1/tasks/{task_id}/transition
 POST /api/v1/tasks/{task_id}/delivery
+POST /api/v1/tasks/{task_id}/delivery/evaluate
 POST /api/v1/tasks/{task_id}/merge
+GET  /api/v1/projects/{project_id}/tools?role=authorized_user&bot_id=uuid
+POST /api/v1/projects/{project_id}/tools/call
 PATCH /api/v1/tasks/{task_id}/assignee
 GET  /api/v1/tasks/{task_id}/dependencies
 POST /api/v1/tasks/{task_id}/dependencies
@@ -147,6 +150,10 @@ DELETE /api/v1/artifacts/{artifact_id}
 POST /api/v1/artifacts/{artifact_id}/import
 WS   /api/v1/events/ws?after=0  # 需要 Bearer token
 ```
+
+`hello` 和 `connect` 的能力列表包含 `merge_policy` 与 `project_tools`。交付策略评估使用
+认证客户端实际获得的 scope。项目工具调用会在 Host 侧再次校验角色、Bot 和项目归属，以及
+每个工具声明的 scope。
 
 Web UI 的项目文件浏览器使用 `file:read` 和 `file:write` scope。它可以浏览项目根目录下的
 安全路径，读取、创建、保存和删除 UTF-8 文件，创建目录，并使用读取时的 SHA-256 做乐观并发检查。

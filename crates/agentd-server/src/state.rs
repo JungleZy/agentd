@@ -112,6 +112,38 @@ pub struct WorktreeDiffQuery {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct EvaluateDeliveryRequest {
+    pub expected_version: i64,
+    #[serde(default)]
+    pub project_policy: MergePolicy,
+    #[serde(default)]
+    pub task_policy_override: Option<MergePolicy>,
+    #[serde(default)]
+    pub tests_passed: bool,
+    #[serde(default)]
+    pub review_approved: bool,
+    #[serde(default)]
+    pub coordinator_recommends_approval: bool,
+    pub actor_role: MergeActorRole,
+    #[serde(default)]
+    pub apply_if_approved: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ProjectToolsQuery {
+    pub role: Option<ToolActorRole>,
+    pub bot_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProjectToolCallRequest {
+    pub actor_role: ToolActorRole,
+    #[serde(default)]
+    pub bot_id: Option<Uuid>,
+    pub request: ProjectToolRequest,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct RemoveWorktreeRequest {
     pub expected_version: i64,
     #[serde(default)]
