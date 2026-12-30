@@ -2,6 +2,7 @@
 
 use super::*;
 
+#[cfg(unix)]
 use tokio::time::{sleep, Duration};
 
 #[cfg(unix)]

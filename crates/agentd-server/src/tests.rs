@@ -3,7 +3,9 @@ use agentd_domain::{BotId, Task};
 use agentd_storage::{Database, EVENT_REPLAY_WINDOW};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use futures_util::{SinkExt, StreamExt};
+#[cfg(unix)]
+use futures_util::SinkExt;
+use futures_util::StreamExt;
 use tokio::net::TcpListener;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
