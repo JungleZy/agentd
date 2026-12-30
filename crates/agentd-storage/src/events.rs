@@ -20,6 +20,8 @@ pub struct SnapshotBot {
     pub name: String,
     pub role: String,
     pub agent_kind: AgentKind,
+    pub has_soul: bool,
+    pub has_memory: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub version: i64,
@@ -63,7 +65,7 @@ impl Database {
         };
         let bots = {
             let mut statement = transaction.prepare(
-                "SELECT id, project_id, name, role, agent_kind, created_at, updated_at, version FROM bots ORDER BY created_at ASC",
+                "SELECT id, project_id, name, role, agent_kind, soul_markdown, memory_markdown, created_at, updated_at, version FROM bots ORDER BY created_at ASC",
             )?;
             let rows = statement.query_map([], map_snapshot_bot)?;
             rows.collect::<Result<Vec<_>, _>>()?
@@ -155,9 +157,11 @@ fn map_snapshot_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotBot> {
         name: row.get(2)?,
         role: row.get(3)?,
         agent_kind: decode_agent_kind(row.get::<_, String>(4)?)?,
-        created_at: parse_time(row.get::<_, String>(5)?)?,
-        updated_at: parse_time(row.get::<_, String>(6)?)?,
-        version: row.get(7)?,
+        has_soul: !row.get::<_, String>(5)?.is_empty(),
+        has_memory: !row.get::<_, String>(6)?.is_empty(),
+        created_at: parse_time(row.get::<_, String>(7)?)?,
+        updated_at: parse_time(row.get::<_, String>(8)?)?,
+        version: row.get(9)?,
     })
 }
 

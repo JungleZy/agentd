@@ -70,9 +70,25 @@ impl Database {
                 role TEXT NOT NULL,
                 agent_kind TEXT NOT NULL,
                 system_prompt TEXT NOT NULL DEFAULT '',
+                soul_markdown TEXT NOT NULL DEFAULT '',
+                memory_markdown TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 version INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS bot_memory_notes (
+                id TEXT PRIMARY KEY NOT NULL,
+                bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                topic TEXT NOT NULL,
+                content TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1,
+                UNIQUE(bot_id, topic)
             );
 
             CREATE TABLE IF NOT EXISTS tasks (
@@ -203,6 +219,8 @@ impl Database {
             );
 
             CREATE INDEX IF NOT EXISTS bots_project_id_idx ON bots(project_id);
+            CREATE INDEX IF NOT EXISTS bot_memory_notes_bot_id_idx
+                ON bot_memory_notes(bot_id, updated_at DESC, topic ASC);
             CREATE INDEX IF NOT EXISTS tasks_project_id_idx ON tasks(project_id);
             CREATE INDEX IF NOT EXISTS bot_runs_task_id_idx ON bot_runs(task_id);
             CREATE INDEX IF NOT EXISTS worktrees_project_id_idx ON worktrees(project_id);
@@ -223,6 +241,7 @@ impl Database {
                 ON message_read_cursors(run_id);
             "#,
         )?;
+        ensure_bot_columns(&connection)?;
         ensure_message_columns(&connection)?;
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS messages_run_id_idx ON messages(run_id);\n             CREATE UNIQUE INDEX IF NOT EXISTS messages_run_source_idx
@@ -257,6 +276,26 @@ impl Database {
         )?;
         Ok(())
     }
+}
+
+fn ensure_bot_columns(connection: &Connection) -> Result<(), StorageError> {
+    let mut statement = connection.prepare("PRAGMA table_info(bots)")?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !columns.iter().any(|column| column == "soul_markdown") {
+        connection.execute(
+            "ALTER TABLE bots ADD COLUMN soul_markdown TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    if !columns.iter().any(|column| column == "memory_markdown") {
+        connection.execute(
+            "ALTER TABLE bots ADD COLUMN memory_markdown TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 fn ensure_message_columns(connection: &Connection) -> Result<(), StorageError> {

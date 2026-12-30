@@ -1,8 +1,9 @@
 use agentd_domain::{
     transition_delivery_status, transition_task_status, AgentKind, Artifact, ArtifactId,
-    ArtifactUpload, ArtifactUploadId, Bot, BotId, BotRun, DeliveryStatus, DomainEvent, EventId,
-    Host, HostId, Message, MessageId, MessageRole, Project, ProjectId, RunId, RunStatus, Task,
-    TaskDependency, TaskId, TaskStatus,
+    ArtifactUpload, ArtifactUploadId, Bot, BotId, BotMemoryNote, BotMemorySearchHit,
+    BotMemorySearchSource, BotRun, DeliveryStatus, DomainEvent, EventId, Host, HostId, Message,
+    MessageId, MessageRole, Project, ProjectId, RunId, RunStatus, Task, TaskDependency, TaskId,
+    TaskStatus,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Utc};
@@ -16,6 +17,7 @@ use uuid::Uuid;
 
 mod artifacts;
 mod auth;
+mod bot_memory;
 mod bots;
 mod database;
 mod events;
@@ -101,6 +103,17 @@ pub enum StorageError {
     TaskHasActiveRun { task_id: TaskId },
     #[error("task dependency would create a cycle")]
     DependencyCycle,
+    #[error("invalid bot memory {kind}: {reason}")]
+    InvalidBotMemory {
+        kind: &'static str,
+        reason: &'static str,
+    },
+    #[error("bot memory {kind} exceeds the {max_bytes} byte limit (got {size_bytes})")]
+    BotMemoryTooLarge {
+        kind: &'static str,
+        size_bytes: i64,
+        max_bytes: i64,
+    },
 }
 
 pub struct Database {
