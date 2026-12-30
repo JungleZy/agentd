@@ -1,11 +1,17 @@
 use super::{
     cli::Cli,
     host_config::{HostEntry, HostStore},
+    mcp::serve_stdio,
     project_config::load_project,
     secrets::SecretStore,
 };
+use agentd_domain::AgentKind;
+use agentd_orchestration::{ProjectToolExecutor, ToolActorContext, ToolActorRole};
+use agentd_storage::Database;
 use clap::Parser;
-use std::{fs, path::PathBuf};
+use serde_json::{json, Value};
+use std::{fs, io::Cursor, path::PathBuf, sync::Arc};
+use uuid::Uuid;
 fn temp() -> PathBuf {
     let p = std::env::temp_dir().join(format!(
         "agentd-test-{}-{}",
@@ -78,6 +84,22 @@ fn rejects_symlink() {
 #[test]
 fn cli_parses_commands() {
     assert!(Cli::try_parse_from(["agentd", "serve"]).is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "mcp",
+        "--project-id",
+        "00000000-0000-0000-0000-000000000001",
+        "--role",
+        "worker",
+        "--bot-id",
+        "00000000-0000-0000-0000-000000000002",
+        "--scope",
+        "project:read",
+        "task:write",
+        "--data-dir",
+        "/tmp/agentd-state"
+    ])
+    .is_ok());
     assert!(Cli::try_parse_from(["agentd", "probe", "--json"]).is_ok());
     assert!(Cli::try_parse_from(["agentd", "config", "validate", ".", "--json"]).is_ok());
     assert!(Cli::try_parse_from(["agentd", "status", "--url", "http://127.0.0.1:1"]).is_ok());
@@ -241,4 +263,253 @@ fn secret_store_rejects_overly_broad_permissions() {
     assert!(error.contains("permissions"));
     assert!(!error.contains("TOPSECRET"));
     fs::remove_dir_all(p).unwrap();
+}
+
+fn mcp_fixture() -> (
+    Arc<Database>,
+    agentd_domain::Project,
+    agentd_domain::Bot,
+    agentd_domain::Bot,
+    ProjectToolExecutor,
+) {
+    let database = Arc::new(Database::open_in_memory().unwrap());
+    let project = database
+        .create_project("mcp".into(), "/sensitive/absolute/project".into())
+        .unwrap();
+    let coordinator = database
+        .create_bot(
+            project.id,
+            "coord".into(),
+            "coordinator".into(),
+            AgentKind::Custom,
+            "TOPSECRET system prompt".into(),
+        )
+        .unwrap();
+    let worker = database
+        .create_bot(
+            project.id,
+            "worker".into(),
+            "developer".into(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .unwrap();
+    let executor = ProjectToolExecutor::new(database.clone());
+    (database, project, coordinator, worker, executor)
+}
+
+fn mcp_actor(
+    project_id: Uuid,
+    bot_id: Option<Uuid>,
+    role: ToolActorRole,
+    scopes: &[&str],
+) -> ToolActorContext {
+    ToolActorContext {
+        project_id,
+        bot_id,
+        role,
+        scopes: scopes.iter().map(|scope| (*scope).to_string()).collect(),
+    }
+}
+
+fn mcp_exchange(
+    requests: &[Value],
+    executor: &ProjectToolExecutor,
+    actor: &ToolActorContext,
+) -> Vec<Value> {
+    let input = requests
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut output = Vec::new();
+    serve_stdio(
+        Cursor::new(format!("{input}\n").into_bytes()),
+        &mut output,
+        executor,
+        actor,
+    )
+    .unwrap();
+    String::from_utf8(output)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn mcp_initialize_notifications_ping_and_tools_list_are_json_rpc() {
+    let (_database, project, coordinator, _worker, executor) = mcp_fixture();
+    let actor = mcp_actor(
+        project.id,
+        Some(coordinator.id),
+        ToolActorRole::Coordinator,
+        &["project:read", "task:write"],
+    );
+    let responses = mcp_exchange(
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"ping"}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}),
+        ],
+        &executor,
+        &actor,
+    );
+    assert_eq!(responses.len(), 3);
+    assert_eq!(responses[0]["result"]["protocolVersion"], "2024-11-05");
+    assert_eq!(responses[0]["result"]["serverInfo"]["name"], "agentd");
+    assert_eq!(responses[1]["result"], json!({}));
+    let tools = responses[2]["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|tool| tool["name"] == "task.create"));
+    assert!(tools
+        .iter()
+        .all(|tool| tool["inputSchema"].is_object() && tool["description"].is_string()));
+}
+
+#[test]
+fn mcp_tools_list_filters_worker_but_call_rechecks_permissions() {
+    let (database, project, coordinator, worker, executor) = mcp_fixture();
+    let worker_actor = mcp_actor(
+        project.id,
+        Some(worker.id),
+        ToolActorRole::Worker,
+        &["project:read", "task:write"],
+    );
+    let worker_tools = mcp_exchange(
+        &[json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})],
+        &executor,
+        &worker_actor,
+    );
+    assert!(!worker_tools[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["name"] == "task.create"));
+
+    let task = database
+        .create_task(
+            project.id,
+            "existing".into(),
+            String::new(),
+            Some(worker.id),
+        )
+        .unwrap();
+    let bypass = mcp_exchange(
+        &[
+            json!({
+                "jsonrpc":"2.0", "id":2, "method":"tools/call",
+                "params":{"name":"task.create","arguments":{"title":"denied"}}
+            }),
+            json!({
+                "jsonrpc":"2.0", "id":3, "method":"tools/call",
+                "params":{"name":"task.assign","arguments":{
+                    "task_id":task.id,"expected_version":task.version,"assignee_bot_id":null
+                }}
+            }),
+            json!({
+                "jsonrpc":"2.0", "id":4, "method":"tools/call",
+                "params":{"name":"project.schedule","arguments":{"coordinator_bot_id":coordinator.id}}
+            }),
+            json!({
+                "jsonrpc":"2.0", "id":5, "method":"tools/call",
+                "params":{"name":"task.update","arguments":{
+                    "task_id":task.id,"expected_version":task.version,"status":"completed"
+                }}
+            }),
+        ],
+        &executor,
+        &worker_actor,
+    );
+    assert_eq!(bypass.len(), 4);
+    for response in bypass {
+        assert_eq!(response["result"]["isError"], true);
+        assert!(response.to_string().contains("role"));
+    }
+}
+
+#[test]
+fn mcp_calls_execute_project_tools_and_redact_absolute_paths() {
+    let (database, project, coordinator, worker, executor) = mcp_fixture();
+    let actor = mcp_actor(
+        project.id,
+        Some(coordinator.id),
+        ToolActorRole::Coordinator,
+        &["project:read", "task:write"],
+    );
+    let requests = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project.read","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task.create","arguments":{"title":"scheduled","description":"desc","assignee_bot_id":worker.id}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task.list","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"task.update","arguments":{"task_id":Uuid::nil(),"expected_version":1,"status":"ready"}}}),
+    ];
+    let mut responses = mcp_exchange(&requests[..3], &executor, &actor);
+    assert!(!responses[0]["result"]["isError"].as_bool().unwrap());
+    let project_response = responses.remove(0).to_string();
+    assert!(!project_response.contains("/sensitive/absolute/project"));
+    assert!(!project_response.contains("TOPSECRET"));
+    assert!(responses
+        .iter()
+        .all(|response| response["result"]["isError"] == false));
+
+    let created_task = database.list_tasks(project.id).unwrap().pop().unwrap();
+    let update = mcp_exchange(
+        &[
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"task.update","arguments":{
+                "task_id":created_task.id,"expected_version":created_task.version,"status":"ready"
+            }}}),
+        ],
+        &executor,
+        &actor,
+    );
+    assert_eq!(update[0]["result"]["isError"], false);
+    let schedule = mcp_exchange(
+        &[
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"project.schedule","arguments":{"coordinator_bot_id":coordinator.id}}}),
+        ],
+        &executor,
+        &actor,
+    );
+    assert_eq!(schedule[0]["result"]["isError"], false);
+}
+
+#[test]
+fn mcp_rejects_cross_project_and_protocol_errors_without_sensitive_details() {
+    let (_database, project, _coordinator, worker, executor) = mcp_fixture();
+    let other_project = Uuid::new_v4();
+    let actor = mcp_actor(
+        project.id,
+        Some(worker.id),
+        ToolActorRole::Worker,
+        &["project:read"],
+    );
+    let responses = mcp_exchange(
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"task.list","arguments":{"project_id":other_project}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"unknown"}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task.list","arguments":"bad"}}),
+        ],
+        &executor,
+        &actor,
+    );
+    assert_eq!(responses[0]["result"]["isError"], true);
+    assert!(responses[0].to_string().contains("project"));
+    assert_eq!(responses[1]["error"]["code"], -32601);
+    assert_eq!(responses[2]["error"]["code"], -32602);
+    for response in responses {
+        let text = response.to_string();
+        assert!(!text.contains("/home/"));
+        assert!(!text.contains("SQL"));
+        assert!(!text.contains("TOPSECRET"));
+    }
+    let mut output = Vec::new();
+    serve_stdio(
+        Cursor::new(b"{invalid json}\n".to_vec()),
+        &mut output,
+        &executor,
+        &actor,
+    )
+    .unwrap();
+    let response: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(response["error"]["code"], -32700);
 }

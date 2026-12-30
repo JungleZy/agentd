@@ -1,5 +1,6 @@
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::{net::SocketAddr, path::PathBuf};
+use uuid::Uuid;
 #[derive(Debug, Parser)]
 #[command(
     name = "agentd",
@@ -15,6 +16,23 @@ pub(crate) enum Command {
     Serve {
         #[arg(long, default_value = "127.0.0.1:8732")]
         bind: SocketAddr,
+        #[arg(long, env = "AGENTD_DATA_DIR")]
+        data_dir: Option<PathBuf>,
+    },
+    Mcp {
+        /// Project whose tools are exposed by this MCP server.
+        #[arg(long)]
+        project_id: Uuid,
+        /// Role used for project-tool authorization.
+        #[arg(long, value_enum)]
+        role: McpRole,
+        /// Bot identity used when the role is a worker or coordinator.
+        #[arg(long)]
+        bot_id: Option<Uuid>,
+        /// Project-tool scopes granted to this actor.
+        #[arg(long, num_args = 1..)]
+        scope: Vec<String>,
+        /// Host state directory containing agentd.sqlite3.
         #[arg(long, env = "AGENTD_DATA_DIR")]
         data_dir: Option<PathBuf>,
     },
@@ -48,6 +66,13 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: SecretsCommand,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum McpRole {
+    Worker,
+    Coordinator,
+    User,
 }
 #[derive(Debug, Subcommand)]
 pub(crate) enum ConfigCommand {
