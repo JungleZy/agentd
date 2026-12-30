@@ -189,6 +189,17 @@ impl ProcessManager {
             .master
             .take_writer()
             .map_err(|error| ProcessError::Pty(error.to_string()))?;
+        #[cfg(windows)]
+        let writer = {
+            let mut writer = writer;
+            // portable-pty 0.9 creates ConPTY with
+            // PSEUDOCONSOLE_INHERIT_CURSOR. ConPTY sends a cursor-position
+            // request during startup and waits for the host to answer before
+            // it can continue. A fixed position is sufficient to unblock it.
+            writer.write_all(b"\x1b[1;1R").map_err(ProcessError::Io)?;
+            writer.flush().map_err(ProcessError::Io)?;
+            writer
+        };
         let process_id = Uuid::new_v4();
         let (events, _) = broadcast::channel(1024);
         let managed = Arc::new(ManagedProcess {
