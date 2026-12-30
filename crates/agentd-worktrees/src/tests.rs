@@ -1,8 +1,23 @@
 use super::*;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use uuid::Uuid;
+
+fn canonical_test_root(path: &Path) -> PathBuf {
+    let path = std::fs::canonicalize(path).expect("root canonicalizes");
+    #[cfg(windows)]
+    {
+        let value = path.to_string_lossy();
+        if let Some(rest) = value.strip_prefix("\\\\?\\UNC\\") {
+            return PathBuf::from(format!("\\\\{rest}"));
+        }
+        if let Some(rest) = value.strip_prefix("\\\\?\\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
 
 #[test]
 fn protects_default_integration_branches() {
@@ -95,7 +110,7 @@ async fn resolves_relative_path_against_repository_root() {
         .resolve_path(&root, Path::new("relative-worktree"))
         .await
         .expect("path resolves");
-    let canonical_root = std::fs::canonicalize(&root).expect("root canonicalizes");
+    let canonical_root = canonical_test_root(&root);
     assert_eq!(resolved, canonical_root.join("relative-worktree"));
     assert_ne!(resolved, canonical_root);
     let _ = std::fs::remove_dir_all(root);
