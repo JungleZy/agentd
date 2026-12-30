@@ -84,7 +84,7 @@ pub(crate) fn find_bot_tx(
 ) -> Result<Option<Bot>, StorageError> {
     transaction
         .query_row(
-            "SELECT id, project_id, name, role, agent_kind, system_prompt, created_at, updated_at, version FROM bots WHERE id = ?1",
+            "SELECT id, project_id, name, role, agent_kind, system_prompt, soul_markdown, memory_markdown, created_at, updated_at, version FROM bots WHERE id = ?1",
             [bot_id.to_string()],
             map_bot,
         )
@@ -98,7 +98,7 @@ pub(crate) fn find_bot(
 ) -> Result<Option<Bot>, StorageError> {
     connection
         .query_row(
-            "SELECT id, project_id, name, role, agent_kind, system_prompt, created_at, updated_at, version FROM bots WHERE id = ?1",
+            "SELECT id, project_id, name, role, agent_kind, system_prompt, soul_markdown, memory_markdown, created_at, updated_at, version FROM bots WHERE id = ?1",
             [bot_id.to_string()],
             map_bot,
         )
@@ -137,9 +137,11 @@ pub(crate) fn map_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<Bot> {
         role: row.get(3)?,
         agent_kind: decode_agent_kind(row.get::<_, String>(4)?)?,
         system_prompt: row.get(5)?,
-        created_at: parse_time(row.get::<_, String>(6)?)?,
-        updated_at: parse_time(row.get::<_, String>(7)?)?,
-        version: row.get(8)?,
+        soul_markdown: row.get(6)?,
+        memory_markdown: row.get(7)?,
+        created_at: parse_time(row.get::<_, String>(8)?)?,
+        updated_at: parse_time(row.get::<_, String>(9)?)?,
+        version: row.get(10)?,
     })
 }
 

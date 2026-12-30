@@ -54,6 +54,10 @@ pub struct Bot {
     pub role: String,
     pub agent_kind: AgentKind,
     pub system_prompt: String,
+    #[serde(default)]
+    pub soul_markdown: String,
+    #[serde(default)]
+    pub memory_markdown: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub version: i64,

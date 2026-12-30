@@ -17,6 +17,8 @@ impl Database {
             role,
             agent_kind,
             system_prompt,
+            soul_markdown: String::new(),
+            memory_markdown: String::new(),
             created_at: now,
             updated_at: now,
             version: 1,
@@ -24,7 +26,7 @@ impl Database {
         let mut connection = self.lock();
         let transaction = connection.transaction()?;
         transaction.execute(
-            "INSERT INTO bots (id, project_id, name, role, agent_kind, system_prompt, created_at, updated_at, version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO bots (id, project_id, name, role, agent_kind, system_prompt, soul_markdown, memory_markdown, created_at, updated_at, version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 bot.id.to_string(),
                 bot.project_id.to_string(),
@@ -32,6 +34,8 @@ impl Database {
                 &bot.role,
                 encode_agent_kind(bot.agent_kind),
                 &bot.system_prompt,
+                &bot.soul_markdown,
+                &bot.memory_markdown,
                 bot.created_at.to_rfc3339(),
                 bot.updated_at.to_rfc3339(),
                 bot.version,
@@ -63,7 +67,7 @@ impl Database {
     pub fn list_bots(&self, project_id: ProjectId) -> Result<Vec<Bot>, StorageError> {
         let connection = self.lock();
         let mut statement = connection.prepare(
-            "SELECT id, project_id, name, role, agent_kind, system_prompt, created_at, updated_at, version FROM bots WHERE project_id = ?1 ORDER BY created_at ASC",
+            "SELECT id, project_id, name, role, agent_kind, system_prompt, soul_markdown, memory_markdown, created_at, updated_at, version FROM bots WHERE project_id = ?1 ORDER BY created_at ASC",
         )?;
         let rows = statement.query_map([project_id.to_string()], map_bot)?;
         rows.collect::<Result<Vec<_>, _>>()

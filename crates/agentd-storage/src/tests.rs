@@ -687,3 +687,183 @@ fn recovers_unsettled_runs_tasks_and_worktrees_idempotently() {
         event_count_after
     );
 }
+
+#[test]
+fn bot_soul_and_memory_updates_are_versioned_and_events_are_redacted() {
+    let database = Database::open_in_memory().expect("database opens");
+    let project = database
+        .create_project("memory".to_string(), "/tmp/memory".to_string())
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            "system".to_string(),
+        )
+        .expect("bot creates");
+
+    let bot = database
+        .update_bot_soul(bot.id, bot.version, "secret soul".to_string())
+        .expect("soul updates");
+    assert_eq!(bot.soul_markdown, "secret soul");
+    assert_eq!(bot.version, 2);
+    let conflict = database
+        .update_bot_memory(bot.id, 1, "stale memory".to_string())
+        .expect_err("stale memory update conflicts");
+    assert!(matches!(conflict, StorageError::VersionConflict { .. }));
+
+    let bot = database
+        .update_bot_memory(bot.id, bot.version, "private memory".to_string())
+        .expect("memory updates");
+    let bot = database
+        .append_bot_memory_fact(bot.id, bot.version, "decided to ship".to_string())
+        .expect("fact appends");
+    assert!(bot.memory_markdown.contains("decided to ship"));
+    let events = database.list_events_after(0).expect("events list");
+    let updates = events
+        .iter()
+        .filter(|event| event.name == "bot.soul_updated" || event.name == "bot.memory_updated")
+        .collect::<Vec<_>>();
+    assert_eq!(updates.len(), 3);
+    assert!(updates
+        .iter()
+        .all(|event| !event.payload.to_string().contains("private memory")));
+    assert!(updates
+        .iter()
+        .all(|event| !event.payload.to_string().contains("decided to ship")));
+}
+
+#[test]
+fn bot_memory_notes_are_isolated_versioned_and_searchable() {
+    let database = Database::open_in_memory().expect("database opens");
+    let project = database
+        .create_project("memory".to_string(), "/tmp/memory".to_string())
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot creates");
+    let other_bot = database
+        .create_bot(
+            project.id,
+            "other".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("other bot creates");
+
+    let note = database
+        .upsert_bot_memory_note(
+            bot.id,
+            "Architecture",
+            "Use SQLite for durable state\nThe decision is final".to_string(),
+            None,
+        )
+        .expect("note creates");
+    assert_eq!(note.topic, "architecture");
+    assert_eq!(note.version, 1);
+    let note = database
+        .upsert_bot_memory_note(
+            bot.id,
+            "architecture",
+            "Use SQLite for durable state\nThe decision is final".to_string(),
+            Some(note.version),
+        )
+        .expect("note updates");
+    assert_eq!(note.version, 2);
+    let conflict = database
+        .upsert_bot_memory_note(bot.id, "architecture", "stale".to_string(), Some(1))
+        .expect_err("stale note update conflicts");
+    assert!(matches!(conflict, StorageError::VersionConflict { .. }));
+
+    database
+        .update_bot_memory(
+            bot.id,
+            bot.version,
+            "# Memory\n\n- SQLite decision\n- Keep the architecture small".to_string(),
+        )
+        .expect("main memory updates");
+    let hits = database
+        .search_bot_memory(bot.id, "sqlite", 50)
+        .expect("memory search works");
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().any(|hit| matches!(
+        &hit.source,
+        agentd_domain::BotMemorySearchSource::MainMemory
+    )));
+    assert!(hits.iter().any(|hit| matches!(
+        &hit.source,
+        agentd_domain::BotMemorySearchSource::Note { topic } if topic == "architecture"
+    )));
+    assert!(hits.iter().all(|hit| hit.snippet.len() <= 256));
+
+    database
+        .upsert_bot_memory_note(
+            other_bot.id,
+            "architecture",
+            "sqlite other bot".to_string(),
+            None,
+        )
+        .expect("other note creates");
+    assert_eq!(
+        database
+            .search_bot_memory(bot.id, "other bot", 50)
+            .expect("isolated search works")
+            .len(),
+        0
+    );
+    database
+        .delete_bot_memory_note(bot.id, "architecture", note.version)
+        .expect("note deletes");
+    assert!(matches!(
+        database.get_bot_memory_note(bot.id, "architecture"),
+        Err(StorageError::NotFound { .. })
+    ));
+}
+
+#[test]
+fn old_bots_schema_migrates_profile_columns() {
+    let path = std::env::temp_dir().join(format!("agentd-old-bots-{}.db", Uuid::new_v4()));
+    {
+        let connection = Connection::open(&path).expect("old database opens");
+        connection
+            .execute_batch(
+                "CREATE TABLE projects (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, root_path TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1);\
+                 CREATE TABLE bots (id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, name TEXT NOT NULL, role TEXT NOT NULL, agent_kind TEXT NOT NULL, system_prompt TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1);",
+            )
+            .expect("old schema creates");
+    }
+    let database = Database::open(&path).expect("old schema migrates");
+    let connection = database.lock();
+    let mut statement = connection
+        .prepare("PRAGMA table_info(bots)")
+        .expect("table info loads");
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .expect("columns query");
+    let columns = columns
+        .collect::<Result<Vec<_>, _>>()
+        .expect("columns collect");
+    drop(statement);
+    drop(connection);
+    assert!(columns.iter().any(|column| column == "soul_markdown"));
+    assert!(columns.iter().any(|column| column == "memory_markdown"));
+    assert!(database
+        .lock()
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'bot_memory_notes'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .is_ok());
+    drop(database);
+    std::fs::remove_file(path).expect("old database removes");
+}
