@@ -67,7 +67,7 @@ async fn launch_agent_run(
         kind: run.agent_kind,
         command_override: request.command_override,
         args: request.args,
-        system_prompt: Some(bot.system_prompt),
+        system_prompt: agentd_domain::compose_bot_prompt_context(&bot, 16 * 1024),
         task_prompt: request.task_prompt.or_else(|| {
             let description = task.description.trim();
             if description.is_empty() {

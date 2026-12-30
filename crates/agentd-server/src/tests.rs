@@ -73,6 +73,271 @@ async fn health_endpoint_is_available() {
 }
 
 #[tokio::test]
+async fn bot_soul_memory_api_enforces_scopes_versions_and_search_limits() {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("bot-memory".to_string(), "/tmp".to_string())
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            "Be careful".to_string(),
+        )
+        .expect("bot creates");
+    let (_, token) = issue_test_client(&database);
+    let read_only_token = issue_scoped_test_client(&database, &["project:read"]);
+    let app = router(database.clone());
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/bots/{}/soul", bot.id))
+                .body(Body::empty())
+                .expect("unauthenticated request builds"),
+        )
+        .await
+        .expect("unauthenticated response arrives");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/bots/{}/soul", bot.id))
+                .header("authorization", format!("Bearer {read_only_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "protocol": 1,
+                        "expected_version": 1,
+                        "soul_markdown": "# Soul"
+                    })
+                    .to_string(),
+                ))
+                .expect("read-only request builds"),
+        )
+        .await
+        .expect("read-only response arrives");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/bots/{}/soul", bot.id))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "protocol": 1,
+                        "expected_version": 1,
+                        "soul_markdown": "# Soul\nCareful"
+                    })
+                    .to_string(),
+                ))
+                .expect("soul update builds"),
+        )
+        .await
+        .expect("soul update arrives");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("soul body reads"),
+    )
+    .expect("soul body parses");
+    assert_eq!(body["soul_markdown"], "# Soul\nCareful");
+    assert_eq!(body["version"], 2);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/bots/{}/soul", bot.id))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "protocol": 1,
+                        "expected_version": 1,
+                        "soul_markdown": "stale"
+                    })
+                    .to_string(),
+                ))
+                .expect("stale soul update builds"),
+        )
+        .await
+        .expect("stale soul update arrives");
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/bots/{}/memory", bot.id))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "protocol": 1,
+                        "expected_version": 2,
+                        "memory_markdown": "# Memory\n\n- needle"
+                    })
+                    .to_string(),
+                ))
+                .expect("memory update builds"),
+        )
+        .await
+        .expect("memory update arrives");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/bots/{}/memory/facts", bot.id))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "protocol": 1,
+                        "expected_version": 3,
+                        "fact": "remember needle"
+                    })
+                    .to_string(),
+                ))
+                .expect("fact request builds"),
+        )
+        .await
+        .expect("fact response arrives");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!(
+                    "/api/v1/bots/{}/memory/notes/Journal/Today",
+                    bot.id
+                ))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "protocol": 1,
+                        "content": "needle in a note"
+                    })
+                    .to_string(),
+                ))
+                .expect("note upsert builds"),
+        )
+        .await
+        .expect("note upsert arrives");
+    assert_eq!(response.status(), StatusCode::OK);
+    let note_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("note body reads"),
+    )
+    .expect("note body parses");
+    assert_eq!(note_body["note"]["topic"], "journal/today");
+    assert_eq!(note_body["note"]["version"], 1);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/bots/{}/memory/notes", bot.id))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("notes list builds"),
+        )
+        .await
+        .expect("notes list arrives");
+    let notes_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("notes list body reads"),
+    )
+    .expect("notes list body parses");
+    assert_eq!(notes_body["notes"].as_array().map(Vec::len), Some(1));
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/bots/{}/memory/notes?q=needle&limit=1",
+                    bot.id
+                ))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("notes search builds"),
+        )
+        .await
+        .expect("notes search arrives");
+    let search_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("search body reads"),
+    )
+    .expect("search body parses");
+    assert_eq!(search_body["hits"].as_array().map(Vec::len), Some(1));
+    assert_eq!(search_body["limit"], 1);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!(
+                    "/api/v1/bots/{}/memory/notes/journal/today",
+                    bot.id
+                ))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "protocol": 1,
+                        "expected_version": 1,
+                        "content": "updated needle"
+                    })
+                    .to_string(),
+                ))
+                .expect("note update builds"),
+        )
+        .await
+        .expect("note update arrives");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!(
+                    "/api/v1/bots/{}/memory/notes/journal/today?expected_version=2",
+                    bot.id
+                ))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("note delete builds"),
+        )
+        .await
+        .expect("note delete arrives");
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
 async fn web_console_serves_embedded_ui_assets() {
     let app = router(Arc::new(
         Database::open_in_memory().expect("database opens"),
@@ -278,6 +543,106 @@ async fn start_agent_accepts_relative_command_from_project_root() {
         .await
         .expect("response arrives");
     assert_eq!(response.status(), StatusCode::CREATED);
+    let _ = tokio::fs::remove_dir_all(root).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn start_agent_injects_bot_soul_and_memory_context() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("agentd-memory-context-{}", Uuid::new_v4()));
+    tokio::fs::create_dir_all(&root)
+        .await
+        .expect("root creates");
+    let script = root.join("agent.sh");
+    tokio::fs::write(
+        &script,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf probe; exit 0; fi\nwhile IFS= read -r line; do printf '%s\\n' \"$line\"; case \"$line\" in Task:*) exit 0;; esac; done\n",
+    )
+    .await
+    .expect("script writes");
+    let mut permissions = tokio::fs::metadata(&script)
+        .await
+        .expect("metadata reads")
+        .permissions();
+    permissions.set_mode(0o755);
+    tokio::fs::set_permissions(&script, permissions)
+        .await
+        .expect("permissions set");
+
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project(
+            "memory-context".to_string(),
+            root.to_string_lossy().to_string(),
+        )
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            "follow system".to_string(),
+        )
+        .expect("bot creates");
+    let bot = database
+        .update_bot_soul(bot.id, bot.version, "# Soul\nbe calm".to_string())
+        .expect("soul updates");
+    let bot = database
+        .update_bot_memory(bot.id, bot.version, "# Memory\n\nremember this".to_string())
+        .expect("memory updates");
+    let task = database
+        .create_task(
+            project.id,
+            "context task".to_string(),
+            "run context".to_string(),
+            Some(bot.id),
+        )
+        .expect("task creates");
+    let task = database
+        .transition_task(task.id, task.version, TaskStatus::Ready)
+        .expect("task ready");
+    let (_, run) = database
+        .dispatch_task(project.id, task.id, bot.id, None)
+        .expect("run dispatches");
+    let (_, token) = issue_test_client(&database);
+    let response = router(database.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/runs/{}/start-agent", run.id))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"command_override": "./agent.sh"}).to_string(),
+                ))
+                .expect("start request builds"),
+        )
+        .await
+        .expect("start response arrives");
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    for _ in 0..20 {
+        if database
+            .list_run_messages(run.id)
+            .expect("messages list")
+            .iter()
+            .any(|message| message.body.contains("## SOUL.md"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let messages = database.list_run_messages(run.id).expect("messages list");
+    let output = messages
+        .iter()
+        .map(|message| message.body.as_str())
+        .collect::<String>();
+    assert!(output.contains("## SOUL.md"), "output was {output:?}");
+    assert!(output.contains("be calm"), "output was {output:?}");
+    assert!(output.contains("## MEMORY.md"), "output was {output:?}");
+    assert!(output.contains("remember this"), "output was {output:?}");
     let _ = tokio::fs::remove_dir_all(root).await;
 }
 

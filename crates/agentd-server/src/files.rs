@@ -314,13 +314,10 @@ pub(crate) async fn write_file(
             .await
             .map_err(WorktreeError::Io)?;
         file.sync_all().await.map_err(WorktreeError::Io)?;
-        tokio::fs::rename(&temporary, &file_path)
+        replace_file(&temporary, &file_path)
             .await
             .map_err(WorktreeError::Io)?;
-        let directory = tokio::fs::File::open(parent)
-            .await
-            .map_err(WorktreeError::Io)?;
-        directory.sync_all().await.map_err(WorktreeError::Io)?;
+        sync_directory(parent).await?;
         Ok::<(), WorktreeError>(())
     }
     .await;
@@ -371,10 +368,7 @@ pub(crate) async fn delete_file(
         .await
         .map_err(WorktreeError::Io)?;
     if let Some(parent) = file_path.parent() {
-        let directory = tokio::fs::File::open(parent)
-            .await
-            .map_err(WorktreeError::Io)?;
-        directory.sync_all().await.map_err(WorktreeError::Io)?;
+        sync_directory(parent).await?;
     }
     state
         .database
@@ -408,10 +402,7 @@ pub(crate) async fn create_directory(
         .await
         .map_err(WorktreeError::Io)?;
     if let Some(parent) = directory.parent() {
-        let parent_file = tokio::fs::File::open(parent)
-            .await
-            .map_err(WorktreeError::Io)?;
-        parent_file.sync_all().await.map_err(WorktreeError::Io)?;
+        sync_directory(parent).await?;
     }
     state
         .database
@@ -470,10 +461,7 @@ pub(crate) async fn batch_delete_files(
             .await
             .map_err(WorktreeError::Io)?;
         if let Some(parent) = file_path.parent() {
-            let directory = tokio::fs::File::open(parent)
-                .await
-                .map_err(WorktreeError::Io)?;
-            directory.sync_all().await.map_err(WorktreeError::Io)?;
+            sync_directory(parent).await?;
         }
         state
             .database
@@ -572,12 +560,45 @@ async fn prepare_file_transfers(
     Ok(pending)
 }
 
-async fn sync_directory(path: &FsPath) -> Result<(), ApiError> {
+#[cfg(unix)]
+async fn sync_directory(path: &FsPath) -> Result<(), WorktreeError> {
     let directory = tokio::fs::File::open(path)
         .await
         .map_err(WorktreeError::Io)?;
     directory.sync_all().await.map_err(WorktreeError::Io)?;
     Ok(())
+}
+
+#[cfg(not(unix))]
+async fn sync_directory(_path: &FsPath) -> Result<(), WorktreeError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn replace_file(source: &FsPath, destination: &FsPath) -> Result<(), std::io::Error> {
+    tokio::fs::rename(source, destination).await
+}
+
+#[cfg(windows)]
+async fn replace_file(source: &FsPath, destination: &FsPath) -> Result<(), std::io::Error> {
+    match tokio::fs::rename(source, destination).await {
+        Ok(()) => Ok(()),
+        Err(initial)
+            if matches!(
+                initial.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && tokio::fs::try_exists(destination).await? =>
+        {
+            tokio::fs::remove_file(destination).await?;
+            tokio::fs::rename(source, destination).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+async fn replace_file(source: &FsPath, destination: &FsPath) -> Result<(), std::io::Error> {
+    tokio::fs::rename(source, destination).await
 }
 
 async fn batch_transfer_files(
@@ -621,7 +642,7 @@ async fn batch_transfer_files(
                     .map_err(WorktreeError::Io)?;
                 file.write_all(&current).await.map_err(WorktreeError::Io)?;
                 file.sync_all().await.map_err(WorktreeError::Io)?;
-                tokio::fs::rename(&temporary, &entry.destination)
+                replace_file(&temporary, &entry.destination)
                     .await
                     .map_err(WorktreeError::Io)?;
                 Ok::<(), WorktreeError>(())

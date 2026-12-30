@@ -37,6 +37,8 @@ impl IntoResponse for ApiError {
             Self::NotImplemented => StatusCode::NOT_IMPLEMENTED,
             Self::Adapter(_) => StatusCode::BAD_REQUEST,
             Self::Storage(StorageError::InvalidIdentifier(_)) => StatusCode::BAD_REQUEST,
+            Self::Storage(StorageError::InvalidBotMemory { .. })
+            | Self::Storage(StorageError::BotMemoryTooLarge { .. }) => StatusCode::BAD_REQUEST,
             Self::Storage(StorageError::NotFound { .. })
             | Self::Process(ProcessError::NotFound(_)) => StatusCode::NOT_FOUND,
             Self::Process(ProcessError::PtyUnavailable) => StatusCode::BAD_REQUEST,

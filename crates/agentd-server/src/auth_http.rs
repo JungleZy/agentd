@@ -28,6 +28,7 @@ pub(crate) async fn hello(State(state): State<AppState>) -> Result<Json<HelloRes
             "run_chat_messages",
             "merge_policy",
             "project_tools",
+            "bot_memory",
         ],
     }))
 }
@@ -139,6 +140,7 @@ pub(crate) fn protocol_capabilities() -> Vec<String> {
         "run_chat_messages",
         "merge_policy",
         "project_tools",
+        "bot_memory",
         "websocket_events",
         "remote_commands",
         "task_dependencies",

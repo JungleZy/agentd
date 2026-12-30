@@ -136,6 +136,44 @@ pub(crate) fn project_file_url(
     Ok(url)
 }
 
+pub(crate) fn bot_memory_note_url(
+    base_url: &Url,
+    bot_id: Uuid,
+    topic: &str,
+) -> Result<Url, RemoteError> {
+    if topic.is_empty()
+        || topic.len() > 128
+        || topic
+            .chars()
+            .any(|character| character.is_control() || character == '\\')
+    {
+        return Err(RemoteError::UnsafeUrl);
+    }
+    let segments = topic.split('/').collect::<Vec<_>>();
+    if !(1..=2).contains(&segments.len())
+        || segments.iter().any(|segment| {
+            segment.is_empty()
+                || *segment == "."
+                || *segment == ".."
+                || segment
+                    .bytes()
+                    .any(|byte| !(byte.is_ascii_alphanumeric() || b"._-".contains(&byte)))
+        })
+    {
+        return Err(RemoteError::UnsafeUrl);
+    }
+    let mut url = api_url(base_url, &format!("/bots/{bot_id}/memory/notes"))?;
+    {
+        let mut path_segments = url
+            .path_segments_mut()
+            .map_err(|_| RemoteError::UnsafeUrl)?;
+        for segment in segments {
+            path_segments.push(segment);
+        }
+    }
+    Ok(url)
+}
+
 pub(crate) fn validate_after(after: i64) -> Result<(), RemoteError> {
     if after < 0 {
         Err(RemoteError::InvalidEventSequence)

@@ -13,6 +13,7 @@ pub fn router(database: Arc<Database>) -> Router {
     })
 }
 
+#[cfg(not(windows))]
 pub fn default_artifact_root() -> PathBuf {
     if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
         return PathBuf::from(path).join("agentd").join("artifacts");
@@ -23,6 +24,18 @@ pub fn default_artifact_root() -> PathBuf {
         .join(".local")
         .join("state")
         .join("agentd")
+        .join("artifacts")
+}
+
+#[cfg(windows)]
+pub fn default_artifact_root() -> PathBuf {
+    if let Some(path) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(path).join("agentd").join("artifacts");
+    }
+    std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".agentd")
         .join("artifacts")
 }
 
@@ -106,6 +119,28 @@ pub fn router_with_state(state: AppState) -> Router {
         .route(
             "/api/v1/projects/{project_id}/bots",
             get(list_bots).post(create_bot),
+        )
+        .route(
+            "/api/v1/bots/{bot_id}/soul",
+            get(get_bot_soul).put(update_bot_soul),
+        )
+        .route(
+            "/api/v1/bots/{bot_id}/memory",
+            get(get_bot_memory).put(update_bot_memory),
+        )
+        .route(
+            "/api/v1/bots/{bot_id}/memory/facts",
+            post(append_bot_memory_fact),
+        )
+        .route(
+            "/api/v1/bots/{bot_id}/memory/notes",
+            get(list_bot_memory_notes),
+        )
+        .route(
+            "/api/v1/bots/{bot_id}/memory/notes/{*topic}",
+            get(get_bot_memory_note)
+                .put(upsert_bot_memory_note)
+                .delete(delete_bot_memory_note),
         )
         .route(
             "/api/v1/projects/{project_id}/tasks",
