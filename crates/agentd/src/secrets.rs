@@ -7,11 +7,14 @@
 use crate::paths;
 use anyhow::{anyhow, Result};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+#[cfg(unix)]
+use std::fs::File;
 
 #[derive(Clone, Debug)]
 pub(crate) struct SecretStore {
@@ -259,7 +262,7 @@ fn write_private_file(temp_path: &Path, destination: &Path, value: &str) -> Resu
     file.write_all(value.as_bytes())?;
     file.sync_all()?;
     drop(file);
-    fs::rename(temp_path, destination)?;
+    replace_file(temp_path, destination)?;
     sync_directory(
         destination
             .parent()
@@ -267,7 +270,35 @@ fn write_private_file(temp_path: &Path, destination: &Path, value: &str) -> Resu
     )
 }
 
+/// Replace a regular secret file with a fully written temporary file.
+///
+/// Unix `rename` atomically replaces an existing destination. Windows rejects
+/// that form, so remove the destination after the caller has validated that it
+/// is a regular file and then rename the temporary file into place.
+fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::rename(source, destination)
+    }
+    #[cfg(windows)]
+    {
+        match fs::remove_file(destination) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        fs::rename(source, destination)
+    }
+}
+
 fn sync_directory(path: &Path) -> Result<()> {
-    File::open(path)?.sync_all()?;
+    #[cfg(unix)]
+    {
+        File::open(path)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
     Ok(())
 }

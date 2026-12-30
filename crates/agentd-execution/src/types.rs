@@ -158,7 +158,7 @@ pub(crate) enum ProcessStopper {
 
 pub(crate) enum WaitableChild {
     Pipe {
-        child: Child,
+        child: Box<Child>,
         stop: watch::Receiver<bool>,
     },
     Pty {

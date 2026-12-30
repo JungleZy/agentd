@@ -91,7 +91,7 @@ impl GitWorktreeManager {
         project_root: impl AsRef<Path>,
         path: impl AsRef<Path>,
     ) -> Result<PathBuf, WorktreeError> {
-        let project_root = project_root.as_ref();
+        let project_root = strip_windows_verbatim_prefix(project_root.as_ref().to_path_buf());
         let candidate = if path.as_ref().is_absolute() {
             path.as_ref().to_path_buf()
         } else {
@@ -99,6 +99,7 @@ impl GitWorktreeManager {
         };
         let candidate = lexical_normalize(&candidate)
             .ok_or_else(|| WorktreeError::WorktreeParentMissing(candidate.clone()))?;
+        let candidate = strip_windows_verbatim_prefix(candidate);
         if candidate == project_root {
             return Err(WorktreeError::WorktreeEqualsProjectRoot);
         }
@@ -121,20 +122,18 @@ impl GitWorktreeManager {
         &self,
         project_root: impl AsRef<Path>,
     ) -> Result<PathBuf, WorktreeError> {
-        let project_root = project_root.as_ref();
+        let project_root = strip_windows_verbatim_prefix(project_root.as_ref().to_path_buf());
         if !project_root.is_dir() {
-            return Err(WorktreeError::ProjectRootMissing(
-                project_root.to_path_buf(),
-            ));
+            return Err(WorktreeError::ProjectRootMissing(project_root));
         }
-        let output = run_git(project_root, &["rev-parse", "--show-toplevel"]).await?;
+        let output = run_git(&project_root, &["rev-parse", "--show-toplevel"]).await?;
         let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if root.is_empty() {
             return Err(WorktreeError::GitCommand(
                 "repository root is empty".to_string(),
             ));
         }
-        Ok(PathBuf::from(root))
+        Ok(strip_windows_verbatim_prefix(PathBuf::from(root)))
     }
 
     pub async fn create(
@@ -696,6 +695,7 @@ async fn canonical_git_dir(directory: &Path) -> Result<PathBuf, WorktreeError> {
     };
     tokio::fs::canonicalize(path)
         .await
+        .map(strip_windows_verbatim_prefix)
         .map_err(WorktreeError::Io)
 }
 
@@ -713,6 +713,7 @@ async fn normalize_worktree_path(
         .as_path(),
     )
     .ok_or_else(|| WorktreeError::WorktreeParentMissing(path.to_path_buf()))?;
+    let path = strip_windows_verbatim_prefix(path);
     if path == project_root {
         return Err(WorktreeError::WorktreeEqualsProjectRoot);
     }
@@ -724,11 +725,30 @@ async fn normalize_worktree_path(
     } else if !parent.is_dir() {
         return Err(WorktreeError::WorktreeParentMissing(parent.to_path_buf()));
     }
-    let canonical_parent = tokio::fs::canonicalize(parent).await?;
+    let canonical_parent = strip_windows_verbatim_prefix(tokio::fs::canonicalize(parent).await?);
     let file_name = path
         .file_name()
         .ok_or_else(|| WorktreeError::WorktreeParentMissing(path.clone()))?;
-    Ok(canonical_parent.join(file_name))
+    Ok(strip_windows_verbatim_prefix(
+        canonical_parent.join(file_name),
+    ))
+}
+
+#[cfg(windows)]
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let value = path.to_string_lossy();
+    if let Some(rest) = value.strip_prefix("\\\\?\\UNC\\") {
+        PathBuf::from(format!("\\\\{rest}"))
+    } else if let Some(rest) = value.strip_prefix("\\\\?\\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
+}
+
+#[cfg(not(windows))]
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
 }
 
 fn lexical_normalize(path: &Path) -> Option<PathBuf> {
@@ -750,7 +770,9 @@ fn lexical_normalize(path: &Path) -> Option<PathBuf> {
 }
 
 async fn run_git(directory: &Path, args: &[&str]) -> Result<Output, WorktreeError> {
-    let directory = directory.to_string_lossy().to_string();
+    let directory = strip_windows_verbatim_prefix(directory.to_path_buf())
+        .to_string_lossy()
+        .to_string();
     let output = Command::new("git")
         .args(["-C", directory.as_str()])
         .args(args)

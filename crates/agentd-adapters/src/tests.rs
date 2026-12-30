@@ -1,19 +1,26 @@
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
 use std::time::Duration;
 
 use agentd_domain::AgentKind;
 
 use super::*;
 
+#[cfg(unix)]
 static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(unix)]
 struct TempDir {
     path: PathBuf,
 }
 
+#[cfg(unix)]
 impl TempDir {
     fn new(label: &str) -> Self {
         let id = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -31,6 +38,7 @@ impl TempDir {
     }
 }
 
+#[cfg(unix)]
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
@@ -368,6 +376,30 @@ fn probes_missing_custom_and_invalid_commands_without_host_dependencies() {
         .diagnostic
         .as_deref()
         .is_some_and(|message| message.contains("claude")));
+}
+
+#[test]
+fn expands_windows_command_candidates_in_pathext_order() {
+    assert_eq!(
+        expand_program_candidates(
+            "agent",
+            false,
+            Some(OsString::from(".EXE;.CMD").as_os_str())
+        ),
+        vec!["agent", "agent.EXE", "agent.CMD"]
+    );
+    assert_eq!(
+        expand_program_candidates("agent.exe", true, Some(OsString::from(".CMD").as_os_str())),
+        vec!["agent.exe"]
+    );
+    assert_eq!(
+        expand_program_candidates(
+            "agent",
+            true,
+            Some(OsString::from("EXE; .exe;CMD").as_os_str())
+        ),
+        vec!["agent", "agent.EXE", "agent.CMD"]
+    );
 }
 
 #[cfg(unix)]

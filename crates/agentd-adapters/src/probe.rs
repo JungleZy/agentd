@@ -13,6 +13,7 @@ const DEFAULT_VERSION_TIMEOUT: Duration = Duration::from_secs(3);
 const VERSION_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_PROBE_OUTPUT_BYTES: u64 = 4096;
 const MAX_VERSION_LINE_CHARS: usize = 160;
+const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeStatus {
@@ -28,6 +29,13 @@ pub enum ProbeStatus {
 pub struct AgentProbeOptions {
     pub command_override: Option<String>,
     pub path_env: Option<OsString>,
+    /// Optional Windows executable suffix list. A supplied value enables
+    /// PATHEXT expansion even when probing on a non-Windows host, which keeps
+    /// cross-platform tests deterministic.
+    pub pathext: Option<OsString>,
+    /// Select the target executable naming rules independently of the host.
+    /// The default follows the platform running the probe.
+    pub target_windows: bool,
     pub working_dir: Option<PathBuf>,
     pub run_version_check: bool,
     pub version_timeout: Duration,
@@ -39,6 +47,8 @@ impl Default for AgentProbeOptions {
         Self {
             command_override: None,
             path_env: None,
+            pathext: None,
+            target_windows: cfg!(windows),
             working_dir: None,
             run_version_check: true,
             version_timeout: DEFAULT_VERSION_TIMEOUT,
@@ -56,6 +66,20 @@ impl AgentProbeOptions {
     pub fn with_path_env(mut self, path_env: impl Into<OsString>) -> Self {
         self.path_env = Some(path_env.into());
         self
+    }
+
+    pub fn with_pathext(mut self, pathext: impl Into<OsString>) -> Self {
+        self.pathext = Some(pathext.into());
+        self
+    }
+
+    pub fn with_target_windows(mut self, target_windows: bool) -> Self {
+        self.target_windows = target_windows;
+        self
+    }
+
+    pub fn with_windows_target(self, target_windows: bool) -> Self {
+        self.with_target_windows(target_windows)
     }
 
     pub fn with_working_dir(mut self, dir: impl Into<PathBuf>) -> Self {
@@ -157,6 +181,8 @@ pub fn probe_agent_with_options(kind: AgentKind, options: &AgentProbeOptions) ->
         &requested_program,
         effective_path,
         options.working_dir.as_deref(),
+        options.target_windows,
+        options.pathext.as_deref(),
     ) {
         ProgramResolution::Found(path) => path,
         ProgramResolution::NotExecutable { path, reason } => {
@@ -323,17 +349,33 @@ fn resolve_program(
     program: &str,
     path_env: Option<&OsStr>,
     working_dir: Option<&Path>,
+    target_windows: bool,
+    pathext: Option<&OsStr>,
 ) -> ProgramResolution {
     if has_path_component(program) {
-        let candidate = PathBuf::from(program);
-        let candidate = if candidate.is_absolute() {
-            candidate
-        } else if let Some(dir) = working_dir {
-            dir.join(candidate)
-        } else {
-            candidate
-        };
-        return inspect_candidate(candidate);
+        let mut non_executable: Option<(PathBuf, &'static str)> = None;
+        for candidate_name in expand_program_candidates(program, target_windows, pathext) {
+            let candidate = PathBuf::from(candidate_name);
+            let candidate = if candidate.is_absolute() {
+                candidate
+            } else if let Some(dir) = working_dir {
+                dir.join(candidate)
+            } else {
+                candidate
+            };
+            match inspect_candidate(candidate) {
+                ProgramResolution::Found(path) => return ProgramResolution::Found(path),
+                ProgramResolution::NotExecutable { path, reason } => {
+                    if non_executable.is_none() {
+                        non_executable = Some((path, reason));
+                    }
+                }
+                ProgramResolution::NotFound => {}
+            }
+        }
+        return non_executable
+            .map(|(path, reason)| ProgramResolution::NotExecutable { path, reason })
+            .unwrap_or(ProgramResolution::NotFound);
     }
 
     let Some(path_env) = path_env else {
@@ -341,19 +383,22 @@ fn resolve_program(
     };
 
     let mut non_executable: Option<(PathBuf, &'static str)> = None;
+    let candidates = expand_program_candidates(program, target_windows, pathext);
     for dir in std::env::split_paths(path_env) {
         if dir.as_os_str().is_empty() {
             continue;
         }
-        let candidate = dir.join(program);
-        match inspect_candidate(candidate) {
-            ProgramResolution::Found(path) => return ProgramResolution::Found(path),
-            ProgramResolution::NotExecutable { path, reason } => {
-                if non_executable.is_none() {
-                    non_executable = Some((path, reason));
+        for candidate_name in &candidates {
+            let candidate = dir.join(candidate_name);
+            match inspect_candidate(candidate) {
+                ProgramResolution::Found(path) => return ProgramResolution::Found(path),
+                ProgramResolution::NotExecutable { path, reason } => {
+                    if non_executable.is_none() {
+                        non_executable = Some((path, reason));
+                    }
                 }
+                ProgramResolution::NotFound => {}
             }
-            ProgramResolution::NotFound => {}
         }
     }
 
@@ -364,8 +409,63 @@ fn resolve_program(
     }
 }
 
+/// Expand a command name using Windows' executable suffix conventions.
+///
+/// The unsuffixed name is always retained first so extensionless executables
+/// continue to work. When the target is Windows, or when `pathext` is supplied
+/// explicitly, suffixes are then tried in the listed order. An explicit list
+/// is useful for Linux tests that need to exercise Windows resolution without
+/// changing the host environment.
+pub fn expand_program_candidates(
+    program: &str,
+    target_windows: bool,
+    pathext: Option<&OsStr>,
+) -> Vec<String> {
+    let mut candidates = vec![program.to_string()];
+    if command_has_suffix(program) {
+        return candidates;
+    }
+
+    let suffixes = pathext
+        .map(|value| value.to_string_lossy().into_owned())
+        .or_else(|| {
+            target_windows.then(|| {
+                std::env::var_os("PATHEXT")
+                    .map(|value| value.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| DEFAULT_PATHEXT.to_string())
+            })
+        });
+    let Some(suffixes) = suffixes else {
+        return candidates;
+    };
+
+    let mut seen = std::collections::HashSet::new();
+    for suffix in suffixes.split(';') {
+        let suffix = suffix.trim();
+        if suffix.is_empty() || suffix.chars().any(char::is_control) {
+            continue;
+        }
+        let suffix = if suffix.starts_with('.') {
+            suffix.to_string()
+        } else {
+            format!(".{suffix}")
+        };
+        if seen.insert(suffix.to_ascii_lowercase()) {
+            candidates.push(format!("{program}{suffix}"));
+        }
+    }
+    candidates
+}
+
+fn command_has_suffix(program: &str) -> bool {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    name.rsplit_once('.')
+        .is_some_and(|(_, suffix)| !suffix.is_empty())
+}
+
 fn has_path_component(program: &str) -> bool {
     program.contains('/')
+        || program.contains('\\')
         || program.contains(std::path::MAIN_SEPARATOR)
         || program == "."
         || program == ".."
