@@ -7,7 +7,9 @@ name = "agentd"
 version = "0.1.0"
 dependencies = [
  "agentd-adapters",
+ "agentd-domain",
  "agentd-execution",
+ "agentd-orchestration",
  "agentd-server",
  "agentd-storage",
  "agentd-worktrees",
@@ -15,10 +17,12 @@ dependencies = [
  "axum",
  "clap",
  "reqwest",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

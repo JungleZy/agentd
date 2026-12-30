@@ -1,14 +1,45 @@
 use crate::{
-    cli::{ConfigCommand, HostsCommand, SecretsCommand},
+    cli::{ConfigCommand, HostsCommand, McpRole, SecretsCommand},
     host_config::{HostEntry, HostStore},
     paths, project_config,
     secrets::SecretStore,
 };
+use agentd_domain::ProjectId;
+use agentd_orchestration::{ProjectToolExecutor, ToolActorContext, ToolActorRole};
+use agentd_storage::Database;
 use anyhow::{anyhow, Result};
-use std::{io::Read, net::SocketAddr, path::PathBuf, time::Duration};
+use std::{io::Read, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 pub async fn run_serve(bind: SocketAddr, data_dir: Option<PathBuf>) -> Result<()> {
     crate::runtime::serve_command(bind, data_dir).await
+}
+
+pub fn run_mcp(
+    project_id: ProjectId,
+    role: McpRole,
+    bot_id: Option<uuid::Uuid>,
+    scopes: Vec<String>,
+    data_dir: Option<PathBuf>,
+) -> Result<()> {
+    let data_dir = data_dir.unwrap_or_else(paths::default_data_dir);
+    std::fs::create_dir_all(&data_dir)?;
+    let database_path = data_dir.join("agentd.sqlite3");
+    let database = Arc::new(Database::open(&database_path)?);
+    let executor = ProjectToolExecutor::new(database);
+    let actor = ToolActorContext {
+        project_id,
+        bot_id,
+        role: match role {
+            McpRole::Worker => ToolActorRole::Worker,
+            McpRole::Coordinator => ToolActorRole::Coordinator,
+            McpRole::User => ToolActorRole::AuthorizedUser,
+        },
+        scopes,
+    };
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    crate::mcp::serve_stdio(stdin.lock(), stdout.lock(), &executor, &actor)?;
+    Ok(())
 }
 pub fn run_probe(json: bool, skip_version: bool) -> Result<()> {
     let reports = agentd_adapters::probe_all_agents_with_path(None, !skip_version);
@@ -188,6 +219,13 @@ fn host_to_json(entry: &HostEntry) -> serde_json::Value {
 pub async fn dispatch(command: crate::cli::Command) -> Result<()> {
     match command {
         crate::cli::Command::Serve { bind, data_dir } => run_serve(bind, data_dir).await,
+        crate::cli::Command::Mcp {
+            project_id,
+            role,
+            bot_id,
+            scope,
+            data_dir,
+        } => run_mcp(project_id, role, bot_id, scope, data_dir),
         crate::cli::Command::Probe { json, skip_version } => run_probe(json, skip_version),
         crate::cli::Command::Config {
             command: ConfigCommand::Validate { project_root, json },
