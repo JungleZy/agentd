@@ -20,10 +20,7 @@ fn temp() -> PathBuf {
     let p = std::env::temp_dir().join(format!(
         "agentd-test-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        Uuid::new_v4()
     ));
     fs::create_dir_all(&p).unwrap();
     p
@@ -473,6 +470,7 @@ fn config_import_creates_and_updates_bot_documents_with_overwrite_control() {
         .unwrap();
     assert_eq!(replaced.soul_markdown, "replacement soul");
     assert_eq!(replaced.memory_markdown, "replacement memory");
+    drop(replaced);
     fs::remove_dir_all(project_root).unwrap();
     fs::remove_dir_all(data_dir).unwrap();
 }

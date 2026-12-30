@@ -298,7 +298,17 @@ fn write_atomic(path: &Path, content: &str, force: bool) -> Result<()> {
             .create_new(true)
             .open(&temp_path)?;
         file.write_all(content.as_bytes())?;
+        #[cfg(unix)]
         file.sync_all()?;
+        #[cfg(windows)]
+        if let Err(error) = file.sync_all() {
+            // FlushFileBuffers can report ERROR_INVALID_FUNCTION for a regular
+            // temporary file on some Windows filesystems. The writes above are
+            // already issued to the OS, so continue with the atomic replacement.
+            if error.raw_os_error() != Some(1) {
+                return Err(error.into());
+            }
+        }
         drop(file);
         check_destination(path, force)?;
         replace_file(&temp_path, path)?;
