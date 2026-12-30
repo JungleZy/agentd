@@ -1,6 +1,6 @@
 use super::*;
 use agentd_domain::{BotId, Task};
-use agentd_storage::Database;
+use agentd_storage::{Database, EVENT_REPLAY_WINDOW};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use futures_util::{SinkExt, StreamExt};
@@ -646,6 +646,224 @@ async fn start_agent_injects_bot_soul_and_memory_context() {
     let _ = tokio::fs::remove_dir_all(root).await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn start_agent_injects_host_secret_without_exposing_plaintext() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!("agentd-secret-env-{}", Uuid::new_v4()));
+    let state_root = std::env::temp_dir().join(format!("agentd-secret-state-{}", Uuid::new_v4()));
+    let secrets_root = state_root.join("secrets");
+    let artifact_root = state_root.join("artifacts");
+    tokio::fs::create_dir_all(&root)
+        .await
+        .expect("project root creates");
+    tokio::fs::create_dir_all(&secrets_root)
+        .await
+        .expect("secret root creates");
+    tokio::fs::create_dir_all(&artifact_root)
+        .await
+        .expect("artifact root creates");
+    let script = root.join("agent.sh");
+    tokio::fs::write(
+        &script,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 0; fi\nprintf '%s|%s' \"$AGENTD_SECRET\" \"$TERM\" > observed-secret.txt\nprintf secret-observed\n",
+    )
+    .await
+    .expect("script writes");
+    let mut script_permissions = tokio::fs::metadata(&script)
+        .await
+        .expect("script metadata reads")
+        .permissions();
+    script_permissions.set_mode(0o755);
+    tokio::fs::set_permissions(&script, script_permissions)
+        .await
+        .expect("script permissions set");
+    let secret_value = "host-secret-value";
+    let secret_path = secrets_root.join("agentd.test-key");
+    tokio::fs::write(&secret_path, secret_value)
+        .await
+        .expect("secret writes");
+    let mut secret_permissions = tokio::fs::metadata(&secret_path)
+        .await
+        .expect("secret metadata reads")
+        .permissions();
+    secret_permissions.set_mode(0o600);
+    tokio::fs::set_permissions(&secret_path, secret_permissions)
+        .await
+        .expect("secret permissions set");
+    let mut secrets_permissions = tokio::fs::metadata(&secrets_root)
+        .await
+        .expect("secret root metadata reads")
+        .permissions();
+    secrets_permissions.set_mode(0o700);
+    tokio::fs::set_permissions(&secrets_root, secrets_permissions)
+        .await
+        .expect("secret root permissions set");
+
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("secret-env".to_string(), root.to_string_lossy().to_string())
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot creates");
+    let task = database
+        .create_task(
+            project.id,
+            "secret task".to_string(),
+            String::new(),
+            Some(bot.id),
+        )
+        .expect("task creates");
+    let task = database
+        .transition_task(task.id, task.version, TaskStatus::Ready)
+        .expect("task ready");
+    let (_, run) = database
+        .dispatch_task(project.id, task.id, bot.id, None)
+        .expect("run dispatches");
+    let (_, token) = issue_test_client(&database);
+    let auth_value = format!("Bearer {token}");
+    let processes = ProcessManager::default();
+    let app = router_with_state(AppState {
+        database: database.clone(),
+        processes: processes.clone(),
+        worktrees: GitWorktreeManager,
+        artifact_root,
+        artifact_upload_lock: Arc::new(tokio::sync::Mutex::new(())),
+    });
+
+    let invalid_name = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/runs/{}/start-agent", run.id))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "command_override": "./agent.sh",
+                        "env_secret_refs": [{"env_key": "AGENTD_SECRET", "secret_name": "../agentd.test-key"}]
+                    })
+                    .to_string(),
+                ))
+                .expect("invalid secret request builds"),
+        )
+        .await
+        .expect("invalid secret response arrives");
+    assert_eq!(invalid_name.status(), StatusCode::BAD_REQUEST);
+    let invalid_name_body = axum::body::to_bytes(invalid_name.into_body(), usize::MAX)
+        .await
+        .expect("invalid secret body reads");
+    assert!(!String::from_utf8_lossy(&invalid_name_body).contains(secret_value));
+
+    let mut broad_permissions = tokio::fs::metadata(&secret_path)
+        .await
+        .expect("secret metadata rereads")
+        .permissions();
+    broad_permissions.set_mode(0o644);
+    tokio::fs::set_permissions(&secret_path, broad_permissions)
+        .await
+        .expect("broad secret permissions set");
+    let broad_permissions_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/runs/{}/start-agent", run.id))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "command_override": "./agent.sh",
+                        "env_secret_refs": [{"env_key": "AGENTD_SECRET", "secret_name": "agentd.test-key"}]
+                    })
+                    .to_string(),
+                ))
+                .expect("broad secret request builds"),
+        )
+        .await
+        .expect("broad secret response arrives");
+    assert_eq!(broad_permissions_response.status(), StatusCode::BAD_REQUEST);
+    let broad_permissions_body =
+        axum::body::to_bytes(broad_permissions_response.into_body(), usize::MAX)
+            .await
+            .expect("broad secret body reads");
+    assert!(!String::from_utf8_lossy(&broad_permissions_body).contains(secret_value));
+    let mut private_permissions = tokio::fs::metadata(&secret_path)
+        .await
+        .expect("secret metadata rereads")
+        .permissions();
+    private_permissions.set_mode(0o600);
+    tokio::fs::set_permissions(&secret_path, private_permissions)
+        .await
+        .expect("private secret permissions restored");
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/runs/{}/start-agent", run.id))
+                .header("authorization", &auth_value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "command_override": "./agent.sh",
+                        "env_secret_refs": [{"env_key": "AGENTD_SECRET", "secret_name": "agentd.test-key"}]
+                    })
+                    .to_string(),
+                ))
+                .expect("secret start request builds"),
+        )
+        .await
+        .expect("secret start response arrives");
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let response_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("secret start body reads"),
+    )
+    .expect("secret start body parses");
+    assert!(!response_body.to_string().contains(secret_value));
+    let process_id = response_body["process_id"]
+        .as_str()
+        .expect("process id is returned")
+        .parse::<ProcessId>()
+        .expect("process id parses");
+    processes
+        .wait(process_id)
+        .await
+        .expect("secret process exits");
+    let observed = tokio::fs::read_to_string(root.join("observed-secret.txt"))
+        .await
+        .expect("observed secret reads");
+    assert_eq!(observed, format!("{secret_value}|xterm-256color"));
+    let output = processes.output(process_id).await.expect("output reads");
+    assert!(output
+        .iter()
+        .all(|chunk| !String::from_utf8_lossy(&chunk.data).contains(secret_value)));
+    for message in database
+        .list_run_messages(run.id)
+        .expect("messages list reads")
+    {
+        assert!(!message.body.contains(secret_value));
+    }
+    for event in database.list_events_after(0).expect("events list reads") {
+        assert!(!event.payload.to_string().contains(secret_value));
+    }
+
+    let _ = tokio::fs::remove_dir_all(root).await;
+    let _ = tokio::fs::remove_dir_all(state_root).await;
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn restart_endpoint_creates_a_replacement_run() {
     let database = Arc::new(Database::open_in_memory().expect("database opens"));
@@ -2316,30 +2534,36 @@ async fn artifact_upload_download_and_import_are_authenticated_and_safe() {
         .expect("traversal responds");
     assert_eq!(traversal.status(), StatusCode::BAD_REQUEST);
 
-    let outside = root.with_file_name(format!("agentd-artifacts-outside-{}", Uuid::new_v4()));
-    tokio::fs::create_dir_all(&outside)
-        .await
-        .expect("outside directory creates");
-    let symlink = root.join("linked");
-    tokio::fs::symlink(&outside, &symlink)
-        .await
-        .expect("symlink creates");
-    let symlink_import = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/api/v1/artifacts/{artifact_id}/import"))
-                .header("authorization", &auth_value)
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::json!({"relative_path": "linked/output.log"}).to_string(),
-                ))
-                .expect("request builds"),
-        )
-        .await
-        .expect("symlink import responds");
-    assert_eq!(symlink_import.status(), StatusCode::BAD_REQUEST);
+    #[cfg(unix)]
+    {
+        let outside = root.with_file_name(format!("agentd-artifacts-outside-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&outside)
+            .await
+            .expect("outside directory creates");
+        let symlink = root.join("linked");
+        tokio::fs::symlink(&outside, &symlink)
+            .await
+            .expect("symlink creates");
+        let symlink_import = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/artifacts/{artifact_id}/import"))
+                    .header("authorization", &auth_value)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"relative_path": "linked/output.log"}).to_string(),
+                    ))
+                    .expect("request builds"),
+            )
+            .await
+            .expect("symlink import responds");
+        assert_eq!(symlink_import.status(), StatusCode::BAD_REQUEST);
+        tokio::fs::remove_dir_all(outside)
+            .await
+            .expect("outside directory removes");
+    }
 
     let unauthorized_upload = app
         .clone()
@@ -2517,9 +2741,6 @@ async fn artifact_upload_download_and_import_are_authenticated_and_safe() {
     tokio::fs::remove_dir_all(root)
         .await
         .expect("artifact root removes");
-    tokio::fs::remove_dir_all(outside)
-        .await
-        .expect("outside directory removes");
     tokio::fs::remove_dir_all(artifact_root)
         .await
         .expect("artifact state root removes");
@@ -3021,6 +3242,45 @@ async fn event_websocket_reconnect_replays_from_cursor() {
     server.abort();
 }
 
+#[tokio::test]
+async fn events_endpoint_requires_snapshot_for_an_expired_cursor() {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("event-window".to_string(), "/tmp/event-window".to_string())
+        .expect("project creates");
+    for index in 0..(EVENT_REPLAY_WINDOW + 2) {
+        database
+            .create_task(
+                project.id,
+                format!("event task {index}"),
+                String::new(),
+                None,
+            )
+            .expect("task creates");
+    }
+    let (_, token) = issue_test_client(&database);
+    let response = router(database)
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/events?after=0")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("event request builds"),
+        )
+        .await
+        .expect("event response arrives");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("event body reads"),
+    )
+    .expect("event body parses");
+    assert_eq!(body["snapshot_required"], true);
+    assert!(body["oldest_event_seq"].as_i64().unwrap_or_default() > 1);
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn terminal_websocket_streams_pty_output() {
     let database = Arc::new(Database::open_in_memory().expect("database opens"));

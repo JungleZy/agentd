@@ -282,6 +282,14 @@ pub struct PairExchangeResponse {
     pub granted_scopes: Vec<String>,
 }
 
+/// A reference to a Host-local secret that is injected into an Agent process
+/// environment for one launch. The secret value is never serialized.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SecretEnvBinding {
+    pub env_key: String,
+    pub secret_name: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct CommandRequest {
     pub request_id: Uuid,

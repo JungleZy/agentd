@@ -181,6 +181,8 @@ pub struct StartAgentRunRequest {
     #[serde(default)]
     pub args: Vec<String>,
     pub task_prompt: Option<String>,
+    #[serde(default)]
+    pub env_secret_refs: Vec<SecretEnvBinding>,
 }
 
 #[derive(Debug, Deserialize)]

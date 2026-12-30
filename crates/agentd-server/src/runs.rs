@@ -1,5 +1,12 @@
 use super::*;
 
+#[derive(Default)]
+struct LaunchDiagnostics {
+    warnings: Vec<String>,
+    env: Vec<(String, String)>,
+    redacted_values: Vec<String>,
+}
+
 pub(crate) async fn start_run(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -58,6 +65,7 @@ async fn launch_agent_run(
     run_id: RunId,
     request: StartAgentRunRequest,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let secret_env = resolve_secret_env_refs(&state, &request.env_secret_refs).await?;
     let run = state.database.get_run(run_id)?;
     let bot = state.database.get_bot(run.bot_id)?;
     let task = state.database.get_task(run.task_id)?;
@@ -86,6 +94,12 @@ async fn launch_agent_run(
             .with_resolve_program_path(true)
             .with_probe_options(AgentProbeOptions::default().with_working_dir(working_directory)),
     )?;
+    let redacted_values = secret_env
+        .iter()
+        .map(|(_, value)| value.clone())
+        .collect::<Vec<_>>();
+    let mut env = launch_plan.env;
+    env.extend(secret_env);
     let (status, Json(response)) = launch_run_with_diagnostics(
         state,
         run_id,
@@ -93,7 +107,11 @@ async fn launch_agent_run(
         launch_plan.command.args,
         launch_plan.command.requires_pty,
         launch_plan.command.initial_input,
-        launch_plan.warnings,
+        LaunchDiagnostics {
+            warnings: launch_plan.warnings,
+            env,
+            redacted_values,
+        },
     )
     .await?;
     Ok((status, Json(response)))
@@ -114,7 +132,7 @@ pub(crate) async fn launch_run(
         args,
         use_pty,
         initial_input,
-        Vec::new(),
+        LaunchDiagnostics::default(),
     )
     .await
 }
@@ -126,7 +144,7 @@ async fn launch_run_with_diagnostics(
     args: Vec<String>,
     use_pty: bool,
     initial_input: Option<String>,
-    launch_warnings: Vec<String>,
+    launch_diagnostics: LaunchDiagnostics,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let run = state.database.get_run(run_id)?;
     if run.process_id.is_some()
@@ -153,18 +171,27 @@ async fn launch_run_with_diagnostics(
     let process_id = if use_pty {
         state
             .processes
-            .spawn_pty(
+            .spawn_pty_with_env_redacted(
                 Some(run.id),
                 &command,
                 &args,
                 working_directory,
                 TerminalSize::default(),
+                &launch_diagnostics.env,
+                &launch_diagnostics.redacted_values,
             )
             .await
     } else {
         state
             .processes
-            .spawn(Some(run.id), &command, &args, working_directory)
+            .spawn_with_env_redacted(
+                Some(run.id),
+                &command,
+                &args,
+                working_directory,
+                &launch_diagnostics.env,
+                &launch_diagnostics.redacted_values,
+            )
             .await
     };
     let process_id = match process_id {
@@ -231,10 +258,92 @@ async fn launch_run_with_diagnostics(
         }
     }
     let mut response = json!({ "run": running, "process_id": process_id, "pty": use_pty });
-    if !launch_warnings.is_empty() {
-        response["launch_warnings"] = json!(launch_warnings);
+    if !launch_diagnostics.warnings.is_empty() {
+        response["launch_warnings"] = json!(launch_diagnostics.warnings);
     }
     Ok((StatusCode::CREATED, Json(response)))
+}
+
+async fn resolve_secret_env_refs(
+    state: &AppState,
+    bindings: &[SecretEnvBinding],
+) -> Result<Vec<(String, String)>, ApiError> {
+    if bindings.is_empty() {
+        return Ok(Vec::new());
+    }
+    let secrets_root = state
+        .artifact_root
+        .parent()
+        .unwrap_or_else(|| FsPath::new("."))
+        .join("secrets");
+    let directory_metadata = tokio::fs::symlink_metadata(&secrets_root)
+        .await
+        .map_err(|_| ApiError::BadRequest("secret reference unavailable".to_string()))?;
+    if directory_metadata.file_type().is_symlink()
+        || !directory_metadata.is_dir()
+        || !has_private_mode(&directory_metadata, 0o700)
+    {
+        return Err(ApiError::BadRequest(
+            "secret reference unavailable".to_string(),
+        ));
+    }
+
+    let mut resolved = Vec::with_capacity(bindings.len());
+    for binding in bindings {
+        if !valid_secret_env_key(&binding.env_key) {
+            return Err(ApiError::BadRequest(
+                "invalid secret environment binding".to_string(),
+            ));
+        }
+        if !valid_secret_name(&binding.secret_name) {
+            return Err(ApiError::BadRequest("invalid secret reference".to_string()));
+        }
+        let path = secrets_root.join(&binding.secret_name);
+        let metadata = tokio::fs::symlink_metadata(&path)
+            .await
+            .map_err(|_| ApiError::BadRequest("secret reference unavailable".to_string()))?;
+        if metadata.file_type().is_symlink()
+            || !metadata.is_file()
+            || !has_private_mode(&metadata, 0o600)
+        {
+            return Err(ApiError::BadRequest(
+                "secret reference unavailable".to_string(),
+            ));
+        }
+        let value = tokio::fs::read(&path)
+            .await
+            .map_err(|_| ApiError::BadRequest("secret reference unavailable".to_string()))?;
+        let value = String::from_utf8(value)
+            .map_err(|_| ApiError::BadRequest("secret reference unavailable".to_string()))?;
+        resolved.push((binding.env_key.clone(), value));
+    }
+    Ok(resolved)
+}
+
+fn valid_secret_env_key(key: &str) -> bool {
+    !key.is_empty() && !key.contains('=') && !key.chars().any(char::is_control)
+}
+
+fn valid_secret_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains("..")
+        && name.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-')
+        })
+}
+
+#[cfg(unix)]
+fn has_private_mode(metadata: &std::fs::Metadata, expected: u32) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    metadata.permissions().mode() & 0o777 == expected
+}
+
+#[cfg(not(unix))]
+fn has_private_mode(_metadata: &std::fs::Metadata, _expected: u32) -> bool {
+    true
 }
 
 pub(crate) fn spawn_run_message_persister(
