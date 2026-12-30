@@ -48,27 +48,112 @@ Host 上执行已批准 Task 的 Worktree 交付，并返回合并 commit。目�
 `/api/v1/runs/{run_id}/start` 当前接收显式 command 和 args，只适合本机开发验证。正式远程
 接口应由 Agent adapter 根据 Bot 配置和权限生成命令。
 
-## 运行
+## 构建和运行
 
-需要 Rust 1.82 或更新版本。
+需要 Rust 1.82 或更新版本。CI 和 GitHub Release 固定产出 Linux `x86_64-unknown-linux-gnu`
+与 Windows `x86_64-pc-windows-msvc` 两个目标。
 
-```bash
-cargo run -p agentd -- serve
-```
-
-默认监听 `127.0.0.1:8732`，数据库位于 `$XDG_STATE_HOME/agentd/agentd.sqlite3`。
-Linux 默认使用 `$XDG_CONFIG_HOME/agentd` 和 `$XDG_STATE_HOME/agentd`，未设置时分别回退到
-`~/.config/agentd` 和 `~/.local/state/agentd`。Windows 配置优先使用 `%APPDATA%\\agentd`，状态和
-Artifact 优先使用 `%LOCALAPPDATA%\\agentd`，Artifact 在 `%LOCALAPPDATA%\\agentd\\artifacts`，
-并回退到 `%USERPROFILE%\\.agentd\\artifacts`。
-
-也可以指定数据目录和监听地址。
+### Linux x86_64
 
 ```bash
-cargo run -p agentd -- serve \
-  --bind 127.0.0.1:8732 \
-  --data-dir ./var
+rustup target add x86_64-unknown-linux-gnu
+cargo build --locked --release --target x86_64-unknown-linux-gnu -p agentd
+./target/x86_64-unknown-linux-gnu/release/agentd serve
 ```
+
+### Windows x86_64
+
+在 PowerShell 中执行：
+
+```powershell
+rustup target add x86_64-pc-windows-msvc
+cargo build --locked --release --target x86_64-pc-windows-msvc -p agentd
+.\target\x86_64-pc-windows-msvc\release\agentd.exe serve
+```
+
+`agentd serve` 默认监听 `127.0.0.1:8732`。可以通过 `--bind` 或 `--data-dir` 覆盖监听地址和
+状态目录，`AGENTD_DATA_DIR` 也可以作为 `--data-dir` 的环境变量。开发时也可以直接运行
+`cargo run -p agentd -- serve`。
+
+### 默认配置和状态目录
+
+| 平台 | 配置目录 | 状态目录和数据库 | Artifact 目录 |
+| --- | --- | --- | --- |
+| Linux x86_64 | `$XDG_CONFIG_HOME/agentd`，未设置时 `~/.config/agentd` | `$XDG_STATE_HOME/agentd`，未设置时 `~/.local/state/agentd`，数据库为 `agentd.sqlite3` | `<状态目录>/artifacts` |
+| Windows x86_64 | `%APPDATA%\\agentd`，未设置时 `%USERPROFILE%\\.agentd` | `%LOCALAPPDATA%\\agentd`，未设置时 `%USERPROFILE%\\.agentd`，数据库为 `agentd.sqlite3` | `%LOCALAPPDATA%\\agentd\\artifacts`，不可用时 `%USERPROFILE%\\.agentd\\artifacts` |
+
+配置目录保存非敏感的 `hosts.toml`。状态目录保存数据库、日志、会话、worktree、staging、
+Artifact 和 `secrets/`。不要把 token、密码或 session 日志写入项目 checkout。
+
+### GitHub Release 构建
+
+向仓库推送 `v*` 标签，或手动运行 Release workflow，会在 `ubuntu-latest` 和 `windows-latest`
+分别构建 `agentd`。工作流上传带 SHA-256 校验文件的以下资产：
+
+```text
+agentd-x86_64-unknown-linux-gnu
+agentd-x86_64-unknown-linux-gnu.sha256
+agentd-x86_64-pc-windows-msvc.exe
+agentd-x86_64-pc-windows-msvc.exe.sha256
+```
+
+## `agentd` CLI 速查
+
+以下命令都可以在 Release 二进制所在目录运行。路径参数支持绝对路径和相对路径。
+
+| 命令 | 用途和常用参数 |
+| --- | --- |
+| `agentd serve [--bind HOST:PORT] [--data-dir DIR]` | 启动本机 Host、HTTP API、Web UI 和 WebSocket。默认监听 `127.0.0.1:8732`。 |
+| `agentd probe [--json] [--skip-version]` | 探测 Codex、Claude Code、OpenCode、Agy 和 Custom adapter。`--skip-version` 只检查可执行文件和能力。 |
+| `agentd status [--url URL] [--json]` | 读取 Host 的 health 和 hello 信息。默认 URL 为 `http://127.0.0.1:8732`。 |
+| `agentd config validate PROJECT_ROOT [--json]` | 校验 `.agentd/project.toml` 和 `.agentd/bots/` 中的配置、Soul 与主 Memory。 |
+| `agentd hosts list [--json] [--config-dir DIR]` | 列出本机 `hosts.toml` 中的远程 Host 别名。 |
+| `agentd hosts add --name NAME --url URL [--host-id ID] [--label LABEL] [--credential-ref NAME]` | 新增远程 Host。`--label` 可重复，`--credential-ref` 只保存 secret 名称。 |
+| `agentd hosts remove ALIAS [--config-dir DIR]` | 移除远程 Host 别名。 |
+| `agentd secrets list [--json] [--data-dir DIR]` | 只列出 secret 名称，不输出值。 |
+| `agentd secrets set NAME --from-stdin [--data-dir DIR]` | 从标准输入写入或替换用户私有 secret 文件。 |
+| `agentd secrets delete NAME [--data-dir DIR]` | 删除用户私有 secret。 |
+| `agentd mcp --project-id UUID --role worker\|coordinator\|user [--bot-id UUID] [--scope SCOPE ...] [--data-dir DIR]` | 通过 stdio 提供 newline-delimited JSON-RPC MCP 项目工具。每次工具调用都会重新检查项目、角色、Bot 归属和 scope。 |
+
+示例：
+
+```bash
+agentd probe --json
+agentd config validate .
+agentd hosts add --name build-host --url https://build.example.test --credential-ref build_token
+agentd secrets set build_token --from-stdin < ./build-token.txt
+agentd mcp --project-id 00000000-0000-0000-0000-000000000000 \
+  --role coordinator --scope project:read --scope task:write
+```
+
+`hosts.toml` 只允许保存别名、`http`/`https` URL、可选 Host ID、标签和 secret 引用，不能保存
+Bearer token、refresh token 或其他敏感值。secret 值只保存在状态目录的 `secrets/` 文件中，
+Unix 文件权限必须为用户私有。Windows 同样不会把 secret 放进 Host 配置、事件或日志。
+
+## Bot Soul 和 Memory
+
+项目可以把 Bot 的可移植上下文放在 `.agentd/bots/<role>/`，例如：
+
+```text
+.agentd/
+  project.toml
+  bots/
+    coordinator/
+      SOUL.md
+      MEMORY.md
+      memory/
+        release.md
+        incidents/2026-12.md
+```
+
+- `SOUL.md` 描述稳定的角色、行为边界和沟通风格。兼容旧项目仍可使用 `role.md`。
+- `MEMORY.md` 保存主记忆。兼容旧项目仍可使用 `memory.md`。`agentd config validate` 会检查文件存在、可读且位于项目根内。
+- `memory/<topic>.md` 是按主题组织记忆的可移植命名约定。运行时的 Memory Notes 以一到两个安全主题段作为 topic 保存，并通过 API 或 MCP 读取和更新。主题会做规范化，拒绝 `..`、绝对路径和反斜杠。
+- `start-agent` 会把 Bot 的 `system_prompt`、`SOUL.md` 和 `MEMORY.md` 组合为系统上下文后注入 PTY。主 Memory 最多注入 16 KiB，超出部分会标记截断。主题 Notes 需要通过记忆工具按需读取，不会绕过项目权限自动注入。
+- MCP 记忆工具包括 `bot.soul.read`、`bot.soul.update`、`bot.memory.read`、`bot.memory.append_fact`、`bot.memory.search`、`bot.memory.note.list`、`bot.memory.note.read` 和 `bot.memory.note.write`。读取至少需要 `project:read`，写入根据工具需要 `project:write` 或 `task:write`，并且写入使用 `expected_version` 做乐观并发检查。
+
+主 Memory 的事实追加会按 Host 当前日期前置到 `MEMORY.md`。不要把凭据、配对 token 或其他敏感
+信息写入 Soul、Memory、主题 Notes、任务消息、事件或 Artifact。
 
 ## 当前 API
 
