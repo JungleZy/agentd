@@ -2,6 +2,7 @@ use super::{
     cli::Cli,
     host_config::{HostEntry, HostStore},
     mcp::serve_stdio,
+    paths,
     project_config::load_project,
     secrets::SecretStore,
 };
@@ -23,6 +24,12 @@ fn temp() -> PathBuf {
     ));
     fs::create_dir_all(&p).unwrap();
     p
+}
+
+#[test]
+fn explicit_data_paths_keep_secret_state_below_the_selected_root() {
+    let root = PathBuf::from("agentd-test-state");
+    assert_eq!(paths::secrets_dir(&root), root.join("secrets"));
 }
 
 #[test]
@@ -225,6 +232,16 @@ fn secret_store_round_trip_and_safe_listing() {
     assert!(!format!("{store:?}").contains("TOPSECRET"));
     assert!(store.delete("api_key").is_ok());
     assert!(store.list().unwrap().is_empty());
+    fs::remove_dir_all(p).unwrap();
+}
+
+#[test]
+fn secret_store_replaces_existing_value() {
+    let p = temp();
+    let store = SecretStore::new(&p);
+    store.set("api_key", "first").unwrap();
+    store.set("api_key", "second").unwrap();
+    assert_eq!(store.read("api_key").unwrap(), "second");
     fs::remove_dir_all(p).unwrap();
 }
 

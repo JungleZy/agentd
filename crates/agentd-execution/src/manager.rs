@@ -66,7 +66,7 @@ impl ProcessManager {
         let waiter = spawn_waiter(
             managed.clone(),
             WaitableChild::Pipe {
-                child,
+                child: Box::new(child),
                 stop: stop_rx,
             },
         );

@@ -41,6 +41,8 @@ pub(crate) async fn request_stop(process: &ManagedProcess) -> Result<(), Process
                 if pid.is_some() {
                     return force_kill_process(pid);
                 }
+                #[cfg(not(unix))]
+                let _ = pid;
                 killer
                     .lock()
                     .map_err(|_| ProcessError::Pty("PTY killer lock poisoned".to_string()))?
@@ -150,7 +152,7 @@ pub(crate) async fn record_output(process: Arc<ManagedProcess>, chunk: OutputChu
 }
 
 pub(crate) async fn wait_pipe_child(
-    mut child: Child,
+    mut child: Box<Child>,
     mut stop: watch::Receiver<bool>,
 ) -> Result<ProcessStatus, ProcessError> {
     let status = tokio::select! {

@@ -4,11 +4,14 @@ use crate::secrets::validate_secret_name;
 use anyhow::{anyhow, Result};
 use std::{
     collections::HashSet,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+#[cfg(unix)]
+use std::fs::File;
 
 const HOSTS_FILE: &str = "hosts.toml";
 
@@ -113,8 +116,8 @@ impl HostStore {
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&temp_path, &destination)?;
-            File::open(&dir)?.sync_all()?;
+            replace_file(&temp_path, &destination)?;
+            sync_directory(&dir)?;
             Ok::<(), anyhow::Error>(())
         })();
         if result.is_err() {
@@ -147,6 +150,41 @@ impl HostStore {
         }
         fs::canonicalize(&self.config_dir).map_err(Into::into)
     }
+}
+
+/// Replace a regular file with a fully written temporary file.
+///
+/// Unix `rename` replaces the destination atomically. Windows does not permit
+/// that operation when the destination already exists, so remove the checked
+/// regular file before renaming on that platform. Callers validate the
+/// destination before reaching this helper and clean up the temporary file if
+/// the operation fails.
+fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::rename(source, destination)
+    }
+    #[cfg(windows)]
+    {
+        match fs::remove_file(destination) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        fs::rename(source, destination)
+    }
+}
+
+fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(path)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }
 
 fn reject_symlink_components(path: &Path) -> Result<()> {

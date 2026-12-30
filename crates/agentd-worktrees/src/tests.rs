@@ -345,6 +345,7 @@ async fn pushes_clean_project_branch_to_named_remote() {
     let _ = std::fs::remove_dir_all(remote);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn retries_transient_remote_push_failure() {
     let root = std::env::temp_dir().join(format!("agentd-push-retry-{}", Uuid::new_v4()));
