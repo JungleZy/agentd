@@ -272,9 +272,85 @@ fn tool_input_schema(name: &str) -> Value {
     let integer = |description: &str| json!({"type": "integer", "description": description});
     let optional_uuid = |description: &str| json!({"anyOf": [{"type": "string", "format": "uuid"}, {"type": "null"}], "description": description});
     let optional_string = |description: &str| json!({"anyOf": [{"type": "string"}, {"type": "null"}], "description": description});
+    let optional_integer = |description: &str| json!({"anyOf": [{"type": "integer"}, {"type": "null"}], "description": description});
 
     match name {
         "project.read" | "bot.list" | "task.list" => {}
+        "bot.soul.read" => {
+            properties.insert("bot_id".into(), uuid("Bot ID whose soul should be read"));
+            required.push("bot_id");
+        }
+        "bot.soul.update" => {
+            properties.insert(
+                "bot_id".into(),
+                uuid("Bot ID whose soul should be replaced"),
+            );
+            properties.insert(
+                "expected_version".into(),
+                integer("Current Bot version required for optimistic concurrency"),
+            );
+            properties.insert(
+                "soul_markdown".into(),
+                string("Replacement SOUL.md Markdown content"),
+            );
+            required.extend(["bot_id", "expected_version", "soul_markdown"]);
+        }
+        "bot.memory.read" => {
+            properties.insert(
+                "bot_id".into(),
+                uuid("Bot ID whose main memory should be read"),
+            );
+            required.push("bot_id");
+        }
+        "bot.memory.append_fact" => {
+            properties.insert(
+                "bot_id".into(),
+                uuid("Bot ID whose main memory should be updated"),
+            );
+            properties.insert(
+                "expected_version".into(),
+                integer("Current Bot version required for optimistic concurrency"),
+            );
+            properties.insert(
+                "fact".into(),
+                string("One non-empty, single-line fact to prepend to MEMORY.md"),
+            );
+            required.extend(["bot_id", "expected_version", "fact"]);
+        }
+        "bot.memory.search" => {
+            properties.insert(
+                "bot_id".into(),
+                uuid("Bot ID whose memory should be searched"),
+            );
+            properties.insert("query".into(), string("Keyword query"));
+            properties.insert(
+                "limit".into(),
+                integer("Maximum number of matching lines to return"),
+            );
+            required.extend(["bot_id", "query", "limit"]);
+        }
+        "bot.memory.note.list" => {
+            properties.insert(
+                "bot_id".into(),
+                uuid("Bot ID whose memory notes should be listed"),
+            );
+            required.push("bot_id");
+        }
+        "bot.memory.note.read" => {
+            properties.insert("bot_id".into(), uuid("Bot ID that owns the memory note"));
+            properties.insert("topic".into(), string("Memory note topic"));
+            required.extend(["bot_id", "topic"]);
+        }
+        "bot.memory.note.write" => {
+            properties.insert("bot_id".into(), uuid("Bot ID that owns the memory note"));
+            properties.insert("topic".into(), string("Memory note topic"));
+            properties.insert("content".into(), string("Memory note Markdown content"));
+            properties.insert(
+                "expected_version".into(),
+                optional_integer("Expected note version, or null when creating a note"),
+            );
+            required.extend(["bot_id", "topic", "content"]);
+        }
         "task.create" => {
             properties.insert("title".into(), string("Task title"));
             properties.insert("description".into(), string("Task description"));

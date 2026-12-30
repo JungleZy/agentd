@@ -7,6 +7,13 @@ use std::{
 pub struct BotConfig {
     pub role: String,
     pub role_markdown: String,
+    /// Contents of an Orca-style `SOUL.md`, when that file is present.
+    ///
+    /// `role_markdown` remains the compatibility field for the original
+    /// `role.md` format.  A project that only has `SOUL.md` uses that content
+    /// as `role_markdown`, while a project containing both files keeps both
+    /// values here instead of silently discarding one of them.
+    pub soul_markdown: Option<String>,
     pub memory_markdown: Option<String>,
 }
 #[derive(Debug, Clone)]
@@ -46,6 +53,36 @@ fn inside(root: &Path, path: &Path) -> Result<PathBuf, String> {
     }
     Ok(c)
 }
+
+fn read_optional_markdown(
+    root: &Path,
+    path: &Path,
+    role: &str,
+    name: &str,
+) -> Result<Option<String>, String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(format!(
+            "symbolic links are not allowed: {}",
+            path.display()
+        ));
+    }
+    if !metadata.is_file() {
+        return Err(format!("bot {role} {name} is not a regular file"));
+    }
+    let path = inside(root, path)?;
+    let markdown =
+        fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if markdown.trim().is_empty() {
+        return Err(format!("bot {role} {name} is empty"));
+    }
+    Ok(Some(markdown))
+}
+
 fn strip_comment(line: &str) -> &str {
     let mut quoted = false;
     let mut escaped = false;
@@ -140,9 +177,22 @@ pub fn load_project(root: &Path) -> Result<ProjectConfig, String> {
     }
     let project = inside(&root, &ad.join("project.toml"))?;
     let values = parse(&project)?;
-    let bots_raw = ad.join("bots");
     let mut bots = Vec::new();
-    if bots_raw.exists() {
+    let bots_raw = ad.join("bots");
+    let bots_exists = match fs::symlink_metadata(&bots_raw) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(format!(
+                    "symbolic links are not allowed: {}",
+                    bots_raw.display()
+                ));
+            }
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(format!("{}: {error}", bots_raw.display())),
+    };
+    if bots_exists {
         let bots_dir = inside(&root, &bots_raw)?;
         if !bots_dir.is_dir() {
             return Err(".agentd/bots is not a directory".into());
@@ -163,20 +213,25 @@ pub fn load_project(root: &Path) -> Result<ProjectConfig, String> {
                 return Err("invalid bot role directory".into());
             }
             let dir = inside(&root, &path)?;
-            let role_path = inside(&root, &dir.join("role.md"))?;
-            let role_markdown = fs::read_to_string(role_path).map_err(|e| e.to_string())?;
-            if role_markdown.trim().is_empty() {
-                return Err(format!("bot {role} role.md is empty"));
-            }
-            let mem = dir.join("memory.md");
-            let memory_markdown = if mem.exists() {
-                Some(fs::read_to_string(inside(&root, &mem)?).map_err(|e| e.to_string())?)
-            } else {
-                None
-            };
+            let role_markdown =
+                read_optional_markdown(&root, &dir.join("role.md"), &role, "role.md")?;
+            let soul_markdown =
+                read_optional_markdown(&root, &dir.join("SOUL.md"), &role, "SOUL.md")?;
+            let role_markdown = role_markdown
+                .or_else(|| soul_markdown.clone())
+                .ok_or_else(|| format!("bot {role} requires role.md or SOUL.md"))?;
+
+            let legacy_memory =
+                read_optional_markdown(&root, &dir.join("memory.md"), &role, "memory.md")?;
+            let orca_memory =
+                read_optional_markdown(&root, &dir.join("MEMORY.md"), &role, "MEMORY.md")?;
+            // Prefer Orca's spelling when both files exist.  The legacy field
+            // remains populated for projects that only use memory.md.
+            let memory_markdown = orca_memory.or(legacy_memory);
             bots.push(BotConfig {
                 role,
                 role_markdown,
+                soul_markdown,
                 memory_markdown,
             });
         }

@@ -48,6 +48,77 @@ fn loads_config_and_optional_bots() {
     assert!(c.bots[0].memory_markdown.is_some());
     fs::remove_dir_all(p).unwrap();
 }
+
+#[test]
+fn loads_orca_named_soul_and_memory_without_dropping_legacy_files() {
+    let p = temp();
+    fs::create_dir_all(p.join(".agentd/bots/dev")).unwrap();
+    fs::write(p.join(".agentd/project.toml"), "name = \"x\"").unwrap();
+    fs::write(p.join(".agentd/bots/dev/role.md"), "legacy role").unwrap();
+    fs::write(p.join(".agentd/bots/dev/SOUL.md"), "orca soul").unwrap();
+    fs::write(p.join(".agentd/bots/dev/memory.md"), "legacy memory").unwrap();
+    fs::write(p.join(".agentd/bots/dev/MEMORY.md"), "orca memory").unwrap();
+
+    let config = load_project(&p).unwrap();
+    assert_eq!(config.bots.len(), 1);
+    assert_eq!(config.bots[0].role_markdown, "legacy role");
+    assert_eq!(config.bots[0].soul_markdown.as_deref(), Some("orca soul"));
+    assert_eq!(
+        config.bots[0].memory_markdown.as_deref(),
+        Some("orca memory")
+    );
+    fs::remove_dir_all(p).unwrap();
+}
+
+#[test]
+fn loads_soul_and_memory_when_only_orca_names_are_present() {
+    let p = temp();
+    fs::create_dir_all(p.join(".agentd/bots/dev")).unwrap();
+    fs::write(p.join(".agentd/project.toml"), "name = \"x\"").unwrap();
+    fs::write(p.join(".agentd/bots/dev/SOUL.md"), "orca soul").unwrap();
+    fs::write(p.join(".agentd/bots/dev/MEMORY.md"), "orca memory").unwrap();
+
+    let config = load_project(&p).unwrap();
+    assert_eq!(config.bots[0].role_markdown, "orca soul");
+    assert_eq!(config.bots[0].soul_markdown.as_deref(), Some("orca soul"));
+    assert_eq!(
+        config.bots[0].memory_markdown.as_deref(),
+        Some("orca memory")
+    );
+    fs::remove_dir_all(p).unwrap();
+}
+
+#[test]
+fn rejects_empty_orca_named_bot_files() {
+    let p = temp();
+    fs::create_dir_all(p.join(".agentd/bots/dev")).unwrap();
+    fs::write(p.join(".agentd/project.toml"), "name = \"x\"").unwrap();
+    fs::write(p.join(".agentd/bots/dev/role.md"), "legacy role").unwrap();
+    fs::write(p.join(".agentd/bots/dev/SOUL.md"), "\n").unwrap();
+    let error = load_project(&p).unwrap_err();
+    assert!(error.contains("SOUL.md is empty"));
+
+    fs::remove_file(p.join(".agentd/bots/dev/SOUL.md")).unwrap();
+    fs::write(p.join(".agentd/bots/dev/MEMORY.md"), "\n").unwrap();
+    let error = load_project(&p).unwrap_err();
+    assert!(error.contains("MEMORY.md is empty"));
+    fs::remove_dir_all(p).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_dangling_soul_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let p = temp();
+    fs::create_dir_all(p.join(".agentd/bots/dev")).unwrap();
+    fs::write(p.join(".agentd/project.toml"), "name = \"x\"").unwrap();
+    fs::write(p.join(".agentd/bots/dev/role.md"), "legacy role").unwrap();
+    symlink("missing-soul.md", p.join(".agentd/bots/dev/SOUL.md")).unwrap();
+    let error = load_project(&p).unwrap_err();
+    assert!(error.contains("symbolic links are not allowed"));
+    fs::remove_dir_all(p).unwrap();
+}
 #[test]
 fn bots_directory_is_optional() {
     let p = temp();
@@ -382,6 +453,234 @@ fn mcp_initialize_notifications_ping_and_tools_list_are_json_rpc() {
     assert!(tools
         .iter()
         .all(|tool| tool["inputSchema"].is_object() && tool["description"].is_string()));
+}
+
+#[test]
+fn mcp_bot_soul_and_memory_tools_have_complete_schemas() {
+    let (_database, project, coordinator, _worker, executor) = mcp_fixture();
+    let actor = mcp_actor(
+        project.id,
+        Some(coordinator.id),
+        ToolActorRole::Coordinator,
+        &["project:read", "project:write", "task:write"],
+    );
+    let responses = mcp_exchange(
+        &[json!({
+            "jsonrpc":"2.0", "id":1, "method":"tools/list", "params":{}
+        })],
+        &executor,
+        &actor,
+    );
+    let tools = responses[0]["result"]["tools"].as_array().unwrap();
+    let expected = [
+        ("bot.soul.read", &["bot_id"][..]),
+        (
+            "bot.soul.update",
+            &["bot_id", "expected_version", "soul_markdown"][..],
+        ),
+        ("bot.memory.read", &["bot_id"][..]),
+        (
+            "bot.memory.append_fact",
+            &["bot_id", "expected_version", "fact"][..],
+        ),
+        ("bot.memory.search", &["bot_id", "query", "limit"][..]),
+        ("bot.memory.note.list", &["bot_id"][..]),
+        ("bot.memory.note.read", &["bot_id", "topic"][..]),
+        ("bot.memory.note.write", &["bot_id", "topic", "content"][..]),
+    ];
+    for (name, required) in expected {
+        let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["properties"]["project_id"]["type"], "string");
+        for property in required {
+            assert!(
+                schema["properties"][property].is_object(),
+                "{name}.{property}"
+            );
+            assert!(
+                schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|value| value == property),
+                "{name} should require {property}"
+            );
+        }
+    }
+    let note_write = tools
+        .iter()
+        .find(|tool| tool["name"] == "bot.memory.note.write")
+        .unwrap();
+    assert_eq!(
+        note_write["inputSchema"]["properties"]["expected_version"]["anyOf"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn mcp_bot_soul_and_memory_tools_execute_and_enforce_worker_permissions() {
+    let (database, project, coordinator, worker, executor) = mcp_fixture();
+    let coordinator_actor = mcp_actor(
+        project.id,
+        Some(coordinator.id),
+        ToolActorRole::Coordinator,
+        &["project:read", "project:write", "task:write"],
+    );
+    let worker_version = database.get_bot(worker.id).unwrap().version;
+    let coordinator_calls = mcp_exchange(
+        &[
+            json!({
+                "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                "params":{"name":"bot.soul.read","arguments":{"bot_id":worker.id}}
+            }),
+            json!({
+                "jsonrpc":"2.0", "id":2, "method":"tools/call",
+                "params":{"name":"bot.soul.update","arguments":{
+                    "bot_id":worker.id,"expected_version":worker_version,
+                    "soul_markdown":"# Worker Soul\\nBe precise"
+                }}
+            }),
+            json!({
+                "jsonrpc":"2.0", "id":3, "method":"tools/call",
+                "params":{"name":"bot.memory.read","arguments":{"bot_id":worker.id}}
+            }),
+            json!({
+                "jsonrpc":"2.0", "id":4, "method":"tools/call",
+                "params":{"name":"bot.memory.append_fact","arguments":{
+                    "bot_id":worker.id,"expected_version":worker_version + 1,
+                    "fact":"shipped the memory integration"
+                }}
+            }),
+            json!({
+                "jsonrpc":"2.0", "id":5, "method":"tools/call",
+                "params":{"name":"bot.memory.search","arguments":{
+                    "bot_id":worker.id,"query":"memory integration","limit":10
+                }}
+            }),
+            json!({
+                "jsonrpc":"2.0", "id":6, "method":"tools/call",
+                "params":{"name":"bot.memory.note.write","arguments":{
+                    "bot_id":worker.id,"topic":"journal/release","content":"released",
+                    "expected_version":null
+                }}
+            }),
+            json!({
+                "jsonrpc":"2.0", "id":7, "method":"tools/call",
+                "params":{"name":"bot.memory.note.list","arguments":{"bot_id":worker.id}}
+            }),
+            json!({
+                "jsonrpc":"2.0", "id":8, "method":"tools/call",
+                "params":{"name":"bot.memory.note.read","arguments":{
+                    "bot_id":worker.id,"topic":"journal/release"
+                }}
+            }),
+        ],
+        &executor,
+        &coordinator_actor,
+    );
+    assert_eq!(coordinator_calls.len(), 8);
+    assert!(coordinator_calls
+        .iter()
+        .all(|response| response["result"]["isError"] == false));
+    assert_eq!(
+        coordinator_calls[1]["result"]["structuredContent"]["response"],
+        "bot"
+    );
+    assert_eq!(
+        coordinator_calls[4]["result"]["structuredContent"]["response"],
+        "bot_memory_search"
+    );
+    assert_eq!(
+        coordinator_calls[6]["result"]["structuredContent"]["response"],
+        "bot_memory_notes"
+    );
+    assert_eq!(
+        coordinator_calls[7]["result"]["structuredContent"]["response"],
+        "bot_memory_note"
+    );
+
+    let worker_actor = mcp_actor(
+        project.id,
+        Some(worker.id),
+        ToolActorRole::Worker,
+        &["project:read", "project:write", "task:write"],
+    );
+    let worker_tools = mcp_exchange(
+        &[json!({"jsonrpc":"2.0","id":9,"method":"tools/list","params":{}})],
+        &executor,
+        &worker_actor,
+    );
+    let worker_tool_names = worker_tools[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect::<Vec<_>>();
+    assert!(worker_tool_names.contains(&"bot.soul.read"));
+    assert!(!worker_tool_names.contains(&"bot.soul.update"));
+    assert!(worker_tool_names.contains(&"bot.memory.note.write"));
+
+    let current_worker_version = database.get_bot(worker.id).unwrap().version;
+    let current_coordinator_version = database.get_bot(coordinator.id).unwrap().version;
+    let denied = mcp_exchange(
+        &[
+            json!({
+                "jsonrpc":"2.0", "id":10, "method":"tools/call",
+                "params":{"name":"bot.soul.update","arguments":{
+                    "bot_id":worker.id,"expected_version":current_worker_version,
+                    "soul_markdown":"worker must not update Soul"
+                }}
+            }),
+            json!({
+                "jsonrpc":"2.0", "id":11, "method":"tools/call",
+                "params":{"name":"bot.memory.append_fact","arguments":{
+                    "bot_id":coordinator.id,"expected_version":current_coordinator_version,
+                    "fact":"worker must not write another Bot memory"
+                }}
+            }),
+            json!({
+                "jsonrpc":"2.0", "id":12, "method":"tools/call",
+                "params":{"name":"bot.memory.note.write","arguments":{
+                    "bot_id":coordinator.id,"topic":"private","content":"denied",
+                    "expected_version":null
+                }}
+            }),
+        ],
+        &executor,
+        &worker_actor,
+    );
+    assert_eq!(denied.len(), 3);
+    for response in denied {
+        assert_eq!(response["result"]["isError"], true);
+        assert_eq!(
+            response["result"]["structuredContent"]["error"],
+            "actor role is not permitted for this project tool"
+        );
+        let text = response.to_string();
+        assert!(!text.contains("TOPSECRET"));
+        assert!(!text.contains("/sensitive/absolute/project"));
+    }
+
+    let other_project = Uuid::new_v4();
+    let mismatch = mcp_exchange(
+        &[json!({
+            "jsonrpc":"2.0", "id":13, "method":"tools/call",
+            "params":{"name":"bot.memory.read","arguments":{
+                "project_id":other_project,"bot_id":worker.id
+            }}
+        })],
+        &executor,
+        &coordinator_actor,
+    );
+    assert_eq!(mismatch[0]["result"]["isError"], true);
+    assert_eq!(
+        mismatch[0]["result"]["structuredContent"]["error"],
+        "project does not match the actor context"
+    );
 }
 
 #[test]

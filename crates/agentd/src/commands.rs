@@ -62,7 +62,18 @@ pub fn run_probe(json: bool, skip_version: bool) -> Result<()> {
 }
 pub fn run_validate(root: PathBuf, json: bool) -> Result<()> {
     let c = project_config::load_project(&root).map_err(|e| anyhow!(e))?;
-    let bots:Vec<_>=c.bots.iter().map(|b|serde_json::json!({"role":b.role,"has_memory":b.memory_markdown.is_some(),"role_length":b.role_markdown.len()})).collect();
+    let bots: Vec<_> = c
+        .bots
+        .iter()
+        .map(|bot| {
+            serde_json::json!({
+                "role": bot.role,
+                "has_soul": bot.soul_markdown.is_some() || !bot.role_markdown.trim().is_empty(),
+                "has_memory": bot.memory_markdown.is_some(),
+                "role_length": bot.role_markdown.len(),
+            })
+        })
+        .collect();
     if json {
         println!(
             "{}",
@@ -75,7 +86,12 @@ pub fn run_validate(root: PathBuf, json: bool) -> Result<()> {
             c.values.len()
         );
         for b in &c.bots {
-            println!("  {} (memory: {})", b.role, b.memory_markdown.is_some());
+            println!(
+                "  {} (has_soul: {}, has_memory: {})",
+                b.role,
+                b.soul_markdown.is_some() || !b.role_markdown.trim().is_empty(),
+                b.memory_markdown.is_some()
+            );
         }
     }
     Ok(())
