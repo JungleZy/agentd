@@ -34,6 +34,20 @@ pub(crate) enum Command {
         #[arg(long)]
         json: bool,
     },
+    Hosts {
+        /// Configuration directory override for all host subcommands.
+        #[arg(long, global = false)]
+        config_dir: Option<PathBuf>,
+        #[command(subcommand)]
+        command: HostsCommand,
+    },
+    Secrets {
+        /// State directory override for all secret subcommands.
+        #[arg(long, global = false)]
+        data_dir: Option<PathBuf>,
+        #[command(subcommand)]
+        command: SecretsCommand,
+    },
 }
 #[derive(Debug, Subcommand)]
 pub(crate) enum ConfigCommand {
@@ -41,5 +55,56 @@ pub(crate) enum ConfigCommand {
         project_root: PathBuf,
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum HostsCommand {
+    List {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+    },
+    Add {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        host_id: Option<String>,
+        #[arg(long = "label", alias = "default-label", alias = "default-labels")]
+        default_labels: Vec<String>,
+        #[arg(long)]
+        credential_ref: Option<String>,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+    },
+    Remove {
+        alias: String,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum SecretsCommand {
+    List {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    Set {
+        name: String,
+        #[arg(long, required = true)]
+        from_stdin: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    Delete {
+        name: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
     },
 }

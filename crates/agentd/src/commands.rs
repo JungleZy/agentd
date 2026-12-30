@@ -1,6 +1,11 @@
-use crate::{cli::ConfigCommand, project_config};
+use crate::{
+    cli::{ConfigCommand, HostsCommand, SecretsCommand},
+    host_config::{HostEntry, HostStore},
+    paths, project_config,
+    secrets::SecretStore,
+};
 use anyhow::{anyhow, Result};
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{io::Read, net::SocketAddr, path::PathBuf, time::Duration};
 
 pub async fn run_serve(bind: SocketAddr, data_dir: Option<PathBuf>) -> Result<()> {
     crate::runtime::serve_command(bind, data_dir).await
@@ -73,6 +78,113 @@ pub async fn run_status(url: String, json: bool) -> Result<()> {
     }
     Ok(())
 }
+
+pub fn run_hosts_list(config_dir: Option<PathBuf>, json: bool) -> Result<()> {
+    let store = HostStore::new(config_dir.unwrap_or_else(paths::default_config_dir));
+    let entries = store.list()?;
+    if json {
+        let output = entries
+            .iter()
+            .map(host_to_json)
+            .collect::<Vec<serde_json::Value>>();
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        for entry in entries {
+            let labels = if entry.default_labels.is_empty() {
+                String::new()
+            } else {
+                format!(" labels={}", entry.default_labels.join(","))
+            };
+            let credential = entry
+                .credential_ref
+                .map(|value| format!(" credential_ref={value}"))
+                .unwrap_or_default();
+            println!("{} {}{}{}", entry.name, entry.url, labels, credential);
+        }
+    }
+    Ok(())
+}
+
+pub fn run_hosts_add(
+    config_dir: Option<PathBuf>,
+    name: String,
+    url: String,
+    host_id: Option<String>,
+    default_labels: Vec<String>,
+    credential_ref: Option<String>,
+) -> Result<()> {
+    let store = HostStore::new(config_dir.unwrap_or_else(paths::default_config_dir));
+    store.add(HostEntry {
+        name,
+        url,
+        host_id,
+        default_labels,
+        credential_ref,
+    })
+}
+
+pub fn run_hosts_remove(config_dir: Option<PathBuf>, alias: String) -> Result<()> {
+    let store = HostStore::new(config_dir.unwrap_or_else(paths::default_config_dir));
+    store.remove(&alias)
+}
+
+pub fn run_secrets_list(data_dir: Option<PathBuf>, json: bool) -> Result<()> {
+    let store = SecretStore::new(data_dir.unwrap_or_else(paths::default_data_dir));
+    let names = store.list()?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&names)?);
+    } else {
+        for name in names {
+            println!("{name}");
+        }
+    }
+    Ok(())
+}
+
+pub fn run_secrets_set(data_dir: Option<PathBuf>, name: String, from_stdin: bool) -> Result<()> {
+    if !from_stdin {
+        return Err(anyhow!("secrets set requires --from-stdin"));
+    }
+    let mut value = String::new();
+    std::io::stdin().read_to_string(&mut value)?;
+    let store = SecretStore::new(data_dir.unwrap_or_else(paths::default_data_dir));
+    store.set(&name, &value)
+}
+
+pub fn run_secrets_delete(data_dir: Option<PathBuf>, name: String) -> Result<()> {
+    let store = SecretStore::new(data_dir.unwrap_or_else(paths::default_data_dir));
+    store.delete(&name)
+}
+
+fn host_to_json(entry: &HostEntry) -> serde_json::Value {
+    let mut output = serde_json::Map::new();
+    output.insert("name".into(), serde_json::Value::String(entry.name.clone()));
+    output.insert("url".into(), serde_json::Value::String(entry.url.clone()));
+    if let Some(host_id) = &entry.host_id {
+        output.insert("host_id".into(), serde_json::Value::String(host_id.clone()));
+    }
+    if !entry.default_labels.is_empty() {
+        output.insert(
+            "default_labels".into(),
+            serde_json::Value::Array(
+                entry
+                    .default_labels
+                    .iter()
+                    .cloned()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            ),
+        );
+    }
+    if let Some(credential_ref) = &entry.credential_ref {
+        output.insert(
+            "credential_ref".into(),
+            serde_json::Value::String(credential_ref.clone()),
+        );
+    }
+    serde_json::Value::Object(output)
+}
+
 pub async fn dispatch(command: crate::cli::Command) -> Result<()> {
     match command {
         crate::cli::Command::Serve { bind, data_dir } => run_serve(bind, data_dir).await,
@@ -81,5 +193,48 @@ pub async fn dispatch(command: crate::cli::Command) -> Result<()> {
             command: ConfigCommand::Validate { project_root, json },
         } => run_validate(project_root, json),
         crate::cli::Command::Status { url, json } => run_status(url, json).await,
+        crate::cli::Command::Hosts {
+            config_dir,
+            command,
+        } => match command {
+            HostsCommand::List {
+                json,
+                config_dir: nested_config_dir,
+            } => run_hosts_list(nested_config_dir.or(config_dir), json),
+            HostsCommand::Add {
+                name,
+                url,
+                host_id,
+                default_labels,
+                credential_ref,
+                config_dir: nested_config_dir,
+            } => run_hosts_add(
+                nested_config_dir.or(config_dir),
+                name,
+                url,
+                host_id,
+                default_labels,
+                credential_ref,
+            ),
+            HostsCommand::Remove {
+                alias,
+                config_dir: nested_config_dir,
+            } => run_hosts_remove(nested_config_dir.or(config_dir), alias),
+        },
+        crate::cli::Command::Secrets { data_dir, command } => match command {
+            SecretsCommand::List {
+                json,
+                data_dir: nested_data_dir,
+            } => run_secrets_list(nested_data_dir.or(data_dir), json),
+            SecretsCommand::Set {
+                name,
+                from_stdin,
+                data_dir: nested_data_dir,
+            } => run_secrets_set(nested_data_dir.or(data_dir), name, from_stdin),
+            SecretsCommand::Delete {
+                name,
+                data_dir: nested_data_dir,
+            } => run_secrets_delete(nested_data_dir.or(data_dir), name),
+        },
     }
 }
