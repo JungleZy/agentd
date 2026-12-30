@@ -136,6 +136,30 @@ impl RemoteClient {
             .map_err(|_| RemoteError::InvalidResponse)
     }
 
+    pub async fn worktree_diff(
+        &self,
+        worktree_id: Uuid,
+        max_bytes: Option<usize>,
+    ) -> Result<Value, RemoteError> {
+        const MAX_WORKTREE_DIFF_BYTES: usize = 256 * 1024;
+        let mut url = api_url(&self.base_url, &format!("/worktrees/{worktree_id}/diff"))?;
+        if let Some(max_bytes) = max_bytes {
+            url.query_pairs_mut().append_pair(
+                "max_bytes",
+                &max_bytes.min(MAX_WORKTREE_DIFF_BYTES).to_string(),
+            );
+        }
+        let response = self
+            .authorized(self.client.get(url))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
     pub async fn events_page(&self, after: i64) -> Result<Value, RemoteError> {
         validate_after(after)?;
         let mut url = api_url(&self.base_url, "/events")?;

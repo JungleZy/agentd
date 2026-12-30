@@ -126,6 +126,7 @@ pub(crate) fn protocol_capabilities() -> Vec<String> {
         "tasks",
         "runs",
         "worktrees",
+        "worktree_diff",
         "processes",
         "pty",
         "agent_adapters",

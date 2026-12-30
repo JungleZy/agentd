@@ -106,6 +106,11 @@ pub struct CreateWorktreeRequest {
     pub base_ref: Option<String>,
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct WorktreeDiffQuery {
+    pub max_bytes: Option<usize>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct RemoveWorktreeRequest {
     pub expected_version: i64,

@@ -129,6 +129,7 @@ pub fn router_with_state(state: AppState) -> Router {
             "/api/v1/worktrees/{worktree_id}/status",
             get(worktree_status),
         )
+        .route("/api/v1/worktrees/{worktree_id}/diff", get(worktree_diff))
         .route("/api/v1/runs/{run_id}/start", post(start_run))
         .route("/api/v1/runs/{run_id}/start-agent", post(start_agent_run))
         .route("/api/v1/runs/{run_id}/restart", post(restart_run))

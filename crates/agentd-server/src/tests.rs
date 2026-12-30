@@ -196,6 +196,72 @@ async fn websocket_ticket_is_scoped_and_single_use() {
     server.abort();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn start_agent_accepts_relative_command_from_project_root() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("agentd-relative-{}", Uuid::new_v4()));
+    tokio::fs::create_dir_all(&root)
+        .await
+        .expect("root creates");
+    let script = root.join("agent.sh");
+    tokio::fs::write(&script, "#!/bin/sh\nprintf relative-preflight\n")
+        .await
+        .expect("script writes");
+    let mut permissions = tokio::fs::metadata(&script)
+        .await
+        .expect("metadata reads")
+        .permissions();
+    permissions.set_mode(0o755);
+    tokio::fs::set_permissions(&script, permissions)
+        .await
+        .expect("permissions set");
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("relative".to_string(), root.to_string_lossy().to_string())
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot creates");
+    let task = database
+        .create_task(
+            project.id,
+            "relative task".to_string(),
+            String::new(),
+            Some(bot.id),
+        )
+        .expect("task creates");
+    let task = database
+        .transition_task(task.id, task.version, TaskStatus::Ready)
+        .expect("task ready");
+    let (_, run) = database
+        .dispatch_task(project.id, task.id, bot.id, None)
+        .expect("run dispatches");
+    let (_, token) = issue_test_client(&database);
+    let response = router(database.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/runs/{}/start-agent", run.id))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"command_override": "./agent.sh"}).to_string(),
+                ))
+                .expect("request builds"),
+        )
+        .await
+        .expect("response arrives");
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let _ = tokio::fs::remove_dir_all(root).await;
+}
+
 #[tokio::test]
 async fn restart_endpoint_creates_a_replacement_run() {
     let database = Arc::new(Database::open_in_memory().expect("database opens"));
@@ -3011,4 +3077,82 @@ fn merge_failure_recovery_retries_with_latest_task_version() {
             .delivery_status,
         DeliveryStatus::MergeFailed
     );
+}
+
+#[tokio::test]
+async fn worktree_diff_requires_auth_and_returns_safe_summary() {
+    let root = std::env::current_dir().expect("current directory reads");
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("diff".to_string(), root.to_string_lossy().to_string())
+        .expect("project creates");
+    let worktree = database
+        .create_worktree_record(
+            project.id,
+            None,
+            root.to_string_lossy().to_string(),
+            "main".to_string(),
+            WorktreeStatus::Ready,
+        )
+        .expect("worktree creates");
+    let app = router(database.clone());
+    let unauthorized = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/worktrees/{}/diff", worktree.id))
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("response arrives");
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    let (_, bootstrap) = database
+        .create_pairing_grant(
+            "host-only".to_string(),
+            &["host:read".to_string()],
+            Utc::now() + ChronoDuration::minutes(5),
+        )
+        .expect("grant creates");
+    let (_, host_token) = database
+        .exchange_pairing_grant(&bootstrap, "host-only", &["host:read".to_string()])
+        .expect("grant exchanges");
+    let forbidden = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/worktrees/{}/diff", worktree.id))
+                .header("authorization", format!("Bearer {host_token}"))
+                .body(Body::empty())
+                .expect("forbidden request builds"),
+        )
+        .await
+        .expect("forbidden response arrives");
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+    let (_, token) = issue_test_client(&database);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/worktrees/{}/diff?max_bytes=1",
+                    worktree.id
+                ))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("authorized request builds"),
+        )
+        .await
+        .expect("authorized response arrives");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body reads"),
+    )
+    .expect("body parses");
+    assert_eq!(body["protocol"], PROTOCOL_VERSION);
+    assert_eq!(body["worktree_id"], worktree.id.to_string());
+    assert!(body["branch"].is_string());
+    assert!(body["files"].is_array());
+    assert!(!body.to_string().contains(root.to_string_lossy().as_ref()));
 }

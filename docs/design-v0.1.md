@@ -404,6 +404,7 @@ GET  /api/v1/snapshot?after=0
 POST /api/v1/commands
 GET  /api/v1/events?after=0
 GET  /api/v1/agents/probe?check_version=true
+GET  /api/v1/worktrees/{worktree_id}/diff?max_bytes=262144
 GET  /api/v1/projects/{project_id}/files?path=relative-dir
 GET  /api/v1/projects/{project_id}/files/{relative_path}
 PUT  /api/v1/projects/{project_id}/files/{relative_path}
@@ -424,6 +425,8 @@ WS   /api/v1/runs/{run_id}/terminal
 项目和 Bot 资源读取要求 `project:read`，项目和 Bot 写入要求 `project:write`，Task 写入要求
 `task:write`，Run 创建和控制要求 `run:control`，Worktree 写入要求 `project:write`。这些接口
 也可以由经过配对的远程客户端调用。
+适配器探测接口 `GET /api/v1/agents/probe` 需要 `host:read`，并支持 `check_version=false` 跳过版本命令。
+Worktree diff 接口需要 `project:read`，返回分支、dirty 状态、相对文件列表和有界统一 diff，`max_bytes` 最大为 256 KiB。
 
 `pair/create` 只接受 loopback 连接，生成默认 5 分钟有效、单次使用的邀请链接。链接中的
 bootstrap token 只在 fragment 中返回。Host 只保存 token 的 SHA-256 哈希。可用
