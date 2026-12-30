@@ -45,6 +45,87 @@ fn reject_symlink(path: &Path) -> Result<(), String> {
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
+
+fn reject_symlink_components(path: &Path) -> Result<(), String> {
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(format!(
+                    "symbolic links are not allowed: {}",
+                    current.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => return Err(format!("{}: {error}", current.display())),
+        }
+    }
+    Ok(())
+}
+
+/// Validate and canonicalize a project root without following a symbolic link.
+///
+/// Import and export both use this helper so a path that happens to resolve to a
+/// project through a symlink cannot accidentally move configuration across the
+/// selected project boundary.
+pub(crate) fn validate_project_root(root: &Path) -> Result<PathBuf, String> {
+    reject_symlink_components(root)?;
+    let metadata = fs::symlink_metadata(root)
+        .map_err(|error| format!("invalid project root {}: {error}", root.display()))?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!(
+            "symbolic links are not allowed: {}",
+            root.display()
+        ));
+    }
+    if !metadata.is_dir() {
+        return Err(format!(
+            "project root is not a directory: {}",
+            root.display()
+        ));
+    }
+    fs::canonicalize(root).map_err(|error| format!("invalid project root: {error}"))
+}
+
+pub(crate) fn validate_role_name(role: &str) -> Result<(), String> {
+    if role.is_empty()
+        || role == "."
+        || role == ".."
+        || role.contains("..")
+        || role.contains('/')
+        || role.contains('\\')
+        || role.chars().any(char::is_control)
+        // Keep role directory names portable to Windows as well as Unix.
+        || role
+            .chars()
+            .any(|character| matches!(character, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        || role
+            .chars()
+            .last()
+            .is_some_and(|character| character == '.' || character == ' ')
+    {
+        return Err("invalid bot role directory".into());
+    }
+    #[cfg(windows)]
+    {
+        let stem = role
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (stem.len() == 4
+                && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.as_bytes()[3].is_ascii_digit()
+                && stem.as_bytes()[3] != b'0')
+        {
+            return Err("invalid bot role directory".into());
+        }
+    }
+    Ok(())
+}
 fn inside(root: &Path, path: &Path) -> Result<PathBuf, String> {
     reject_symlink(path)?;
     let c = fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -169,7 +250,7 @@ fn parse(path: &Path) -> Result<Vec<(String, String)>, String> {
     Ok(out)
 }
 pub fn load_project(root: &Path) -> Result<ProjectConfig, String> {
-    let root = fs::canonicalize(root).map_err(|e| format!("invalid project root: {e}"))?;
+    let root = validate_project_root(root)?;
     let ad_raw = root.join(".agentd");
     let ad = inside(&root, &ad_raw)?;
     if !ad.is_dir() {
@@ -204,14 +285,7 @@ pub fn load_project(root: &Path) -> Result<ProjectConfig, String> {
                 return Err("bot entry is not a directory".into());
             }
             let role = path.file_name().unwrap().to_string_lossy().to_string();
-            if role.is_empty()
-                || role == ".."
-                || role.contains('/')
-                || role.contains('\\')
-                || role.chars().any(|c| c.is_control())
-            {
-                return Err("invalid bot role directory".into());
-            }
+            validate_role_name(&role)?;
             let dir = inside(&root, &path)?;
             let role_markdown =
                 read_optional_markdown(&root, &dir.join("role.md"), &role, "role.md")?;

@@ -1,5 +1,6 @@
 use crate::{
     cli::{ConfigCommand, HostsCommand, McpRole, SecretsCommand},
+    config_sync::{self, SyncSummary},
     host_config::{HostEntry, HostStore},
     paths, project_config,
     secrets::SecretStore,
@@ -95,6 +96,47 @@ pub fn run_validate(root: PathBuf, json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub fn run_config_import(
+    project_root: PathBuf,
+    project_id: uuid::Uuid,
+    data_dir: Option<PathBuf>,
+    overwrite: bool,
+    json: bool,
+) -> Result<()> {
+    let summary = config_sync::import_project(project_root, project_id, data_dir, overwrite)?;
+    print_sync_summary(&summary, json)
+}
+
+pub fn run_config_export(
+    project_root: PathBuf,
+    project_id: uuid::Uuid,
+    data_dir: Option<PathBuf>,
+    force: bool,
+    json: bool,
+) -> Result<()> {
+    let summary = config_sync::export_project(project_root, project_id, data_dir, force)?;
+    print_sync_summary(&summary, json)
+}
+
+fn print_sync_summary(summary: &SyncSummary, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(summary)?);
+    } else {
+        println!("created: {}", format_roles(&summary.created));
+        println!("updated: {}", format_roles(&summary.updated));
+        println!("skipped: {}", format_roles(&summary.skipped));
+    }
+    Ok(())
+}
+
+fn format_roles(roles: &[String]) -> String {
+    if roles.is_empty() {
+        "-".into()
+    } else {
+        roles.join(", ")
+    }
 }
 pub async fn run_status(url: String, json: bool) -> Result<()> {
     let base = url.trim_end_matches('/');
@@ -246,6 +288,26 @@ pub async fn dispatch(command: crate::cli::Command) -> Result<()> {
         crate::cli::Command::Config {
             command: ConfigCommand::Validate { project_root, json },
         } => run_validate(project_root, json),
+        crate::cli::Command::Config {
+            command:
+                ConfigCommand::Import {
+                    project_root,
+                    project_id,
+                    data_dir,
+                    overwrite,
+                    json,
+                },
+        } => run_config_import(project_root, project_id, data_dir, overwrite, json),
+        crate::cli::Command::Config {
+            command:
+                ConfigCommand::Export {
+                    project_root,
+                    project_id,
+                    data_dir,
+                    force,
+                    json,
+                },
+        } => run_config_export(project_root, project_id, data_dir, force, json),
         crate::cli::Command::Status { url, json } => run_status(url, json).await,
         crate::cli::Command::Hosts {
             config_dir,
