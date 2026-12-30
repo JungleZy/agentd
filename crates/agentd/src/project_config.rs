@@ -47,10 +47,9 @@ fn reject_symlink(path: &Path) -> Result<(), String> {
 }
 
 fn reject_symlink_components(path: &Path) -> Result<(), String> {
-    let mut current = PathBuf::new();
-    for component in path.components() {
-        current.push(component);
-        match fs::symlink_metadata(&current) {
+    let mut current = path;
+    loop {
+        match fs::symlink_metadata(current) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(format!(
                     "symbolic links are not allowed: {}",
@@ -58,9 +57,16 @@ fn reject_symlink_components(path: &Path) -> Result<(), String> {
                 ));
             }
             Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(format!("{}: {error}", current.display())),
         }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if parent == current {
+            break;
+        }
+        current = parent;
     }
     Ok(())
 }
