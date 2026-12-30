@@ -5,6 +5,7 @@
   const ACTIVE_HOST_KEY = 'agentd.web.active_host.v1';
   const ACTIVE_PROJECT_KEY = 'agentd.web.active_project.v1';
   const SCOPES = ['host:read', 'project:read', 'project:write', 'task:write', 'run:control', 'terminal:operate', 'file:read', 'file:write'];
+  const MAX_WORKTREE_DIFF_BYTES = 256 * 1024;
 
   const $ = (id) => document.getElementById(id);
   const state = {
@@ -50,6 +51,13 @@
     selectedFilePaths: new Set(),
     launchWarnings: [],
     launchWarningRunId: null,
+    diffHostId: null,
+    diffProjectId: null,
+    diffWorktreeId: null,
+    diffData: null,
+    diffLoading: false,
+    diffError: '',
+    diffRequest: 0,
   };
 
   function defaultHost() {
@@ -308,12 +316,14 @@
   }
 
   function selectProject(projectId) {
+    if (state.activeProjectId !== projectId) clearWorktreeDiff();
     state.activeProjectId = projectId;
     saveState();
     renderProjects();
   }
 
   function renderWorkspace(project) {
+    if (state.diffProjectId && state.diffProjectId !== project.id) clearWorktreeDiff();
     const bots = (state.data.bots || []).filter((bot) => bot.project_id === project.id);
     const tasks = (state.data.tasks || []).filter((task) => task.project_id === project.id);
     $('project-name').textContent = project.name;
@@ -550,11 +560,216 @@
     }).join('') : `<p class="no-data">${filter ? '没有匹配的事件。' : '暂无事件。'}</p>`;
   }
 
+  function clearElement(element) {
+    while (element?.firstChild) element.removeChild(element.firstChild);
+  }
+
+  function appendDiffPatch(pre, patch) {
+    clearElement(pre);
+    const lines = String(patch || '').split('\n');
+    lines.forEach((rawLine, index) => {
+      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+      const row = document.createElement('span');
+      if (line.startsWith('@@')) row.className = 'diff-line-hunk';
+      else if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff ') || line.startsWith('index ')) row.className = 'diff-line-meta';
+      else if (line.startsWith('+')) row.className = 'diff-line-add';
+      else if (line.startsWith('-')) row.className = 'diff-line-delete';
+      else row.className = 'diff-line-context';
+      row.textContent = line;
+      pre.appendChild(row);
+      if (index < lines.length - 1) pre.appendChild(document.createTextNode('\n'));
+    });
+  }
+
+  function renderDiffFileList(container, files) {
+    clearElement(container);
+    if (!files.length) return;
+    const heading = document.createElement('div');
+    heading.className = 'worktree-diff-files-heading';
+    heading.textContent = `变更文件（${files.length}）`;
+    container.appendChild(heading);
+    files.forEach((file) => {
+      const row = document.createElement('div');
+      row.className = 'worktree-diff-file-row';
+      const path = document.createElement('code');
+      path.className = 'worktree-diff-file-path';
+      path.textContent = String(file?.path || '未知路径');
+      const status = document.createElement('span');
+      status.className = 'worktree-diff-file-status';
+      status.textContent = String(file?.status || '未知');
+      const stats = document.createElement('span');
+      stats.className = 'worktree-diff-file-stats';
+      const formatter = chatStateApi().formatWorktreeDiffFileStats || chatStateApi().formatDiffFileStats;
+      stats.textContent = formatter ? formatter(file) : `+${Number(file?.insertions || 0)} / -${Number(file?.deletions || 0)}`;
+      row.append(path, status, stats);
+      container.appendChild(row);
+    });
+  }
+
+  function renderWorktreeDiff() {
+    const panel = $('worktree-diff-panel');
+    if (!panel) return;
+    const summary = $('worktree-diff-summary');
+    const stateBadge = $('worktree-diff-state');
+    const truncated = $('worktree-diff-truncated');
+    const files = $('worktree-diff-files');
+    const empty = $('worktree-diff-empty');
+    const patch = $('worktree-diff-patch');
+    const host = activeHost();
+    const visible = Boolean(state.diffWorktreeId)
+      && (!state.diffHostId || state.diffHostId === host?.id)
+      && (!state.diffProjectId || state.diffProjectId === selectedProject()?.id);
+    panel.hidden = !visible;
+    if (!visible) {
+      summary.textContent = '';
+      stateBadge.hidden = true;
+      truncated.hidden = true;
+      truncated.textContent = '';
+      clearElement(files);
+      empty.hidden = true;
+      empty.textContent = '';
+      patch.hidden = true;
+      clearElement(patch);
+      return;
+    }
+
+    clearElement(files);
+    clearElement(patch);
+    truncated.hidden = true;
+    truncated.textContent = '';
+    empty.hidden = true;
+    empty.textContent = '';
+    patch.hidden = true;
+    stateBadge.hidden = true;
+    if (state.diffLoading && !state.diffData) {
+      summary.textContent = '正在加载 Worktree Diff…';
+      return;
+    }
+    if (state.diffError) {
+      summary.textContent = `Diff 加载失败：${state.diffError}`;
+      empty.hidden = false;
+      empty.textContent = '请刷新 Diff 重试。';
+      return;
+    }
+    const diff = state.diffData;
+    if (!diff) {
+      summary.textContent = state.diffLoading ? '正在刷新 Worktree Diff…' : '暂无 Diff 数据。';
+      return;
+    }
+    const formatter = chatStateApi().formatWorktreeDiffSummary || chatStateApi().formatDiffSummary;
+    const totals = chatStateApi().worktreeDiffTotals
+      ? chatStateApi().worktreeDiffTotals(diff)
+      : { fileCount: (diff.files || []).length, insertions: 0, deletions: 0 };
+    const branch = document.createElement('strong');
+    branch.textContent = String(diff.branch || '未知分支');
+    summary.appendChild(branch);
+    const dirtyBadge = document.createElement('span');
+    dirtyBadge.className = `status-pill ${diff.dirty ? 'error' : 'ok'}`;
+    dirtyBadge.textContent = diff.dirty ? '有未提交修改' : '干净';
+    summary.appendChild(dirtyBadge);
+    const details = document.createElement('span');
+    details.className = 'worktree-diff-summary-details';
+    details.textContent = formatter
+      ? formatter(diff).replace(`${diff.branch || '未知分支'} · `, '').replace(`${diff.dirty ? '有未提交修改' : '干净'} · `, '')
+      : `${totals.fileCount} 个文件 · +${totals.insertions} / -${totals.deletions}`;
+    summary.appendChild(details);
+    stateBadge.hidden = false;
+    stateBadge.className = `status-pill ${diff.dirty ? 'error' : 'ok'}`;
+    stateBadge.textContent = diff.dirty ? 'Dirty' : 'Clean';
+    const truncationFormatter = chatStateApi().formatWorktreeDiffTruncation || chatStateApi().formatDiffTruncation;
+    const truncationMessage = truncationFormatter ? truncationFormatter(diff) : '';
+    if (truncationMessage) {
+      truncated.hidden = false;
+      truncated.textContent = truncationMessage;
+    }
+    const diffFiles = Array.isArray(diff.files) ? diff.files : [];
+    renderDiffFileList(files, diffFiles);
+    if (!diff.dirty && !diffFiles.length && !diff.patch) {
+      empty.hidden = false;
+      empty.textContent = 'Worktree 干净，没有未提交修改。';
+      return;
+    }
+    if (!diffFiles.length && !diff.patch) {
+      empty.hidden = false;
+      empty.textContent = '没有可显示的文件变更。';
+      return;
+    }
+    if (diff.patch) {
+      patch.hidden = false;
+      appendDiffPatch(patch, diff.patch);
+    }
+  }
+
+  function clearWorktreeDiff() {
+    const clearer = chatStateApi().clearWorktreeDiffState;
+    if (clearer) Object.assign(state, clearer(state));
+    else {
+      state.diffHostId = null;
+      state.diffProjectId = null;
+      state.diffWorktreeId = null;
+      state.diffData = null;
+      state.diffLoading = false;
+      state.diffError = '';
+      state.diffRequest = Number(state.diffRequest || 0) + 1;
+    }
+    renderWorktreeDiff();
+  }
+
+  async function loadWorktreeDiff(id) {
+    const host = activeHost();
+    const project = selectedProject();
+    const worktree = state.data?.worktrees?.find((item) => item.id === id);
+    if (!host || !project || !worktree || worktree.project_id !== project.id || worktree.status === 'removed') {
+      clearWorktreeDiff();
+      return;
+    }
+    const requestId = Number(state.diffRequest || 0) + 1;
+    const sameWorktree = state.diffWorktreeId === id && state.diffHostId === host.id && state.diffProjectId === project.id;
+    state.diffRequest = requestId;
+    state.diffHostId = host.id;
+    state.diffProjectId = project.id;
+    state.diffWorktreeId = id;
+    state.diffData = sameWorktree ? state.diffData : null;
+    state.diffLoading = true;
+    state.diffError = '';
+    renderWorktreeDiff();
+    const isCurrent = () => state.diffRequest === requestId
+      && state.diffWorktreeId === id
+      && state.diffHostId === host.id
+      && state.diffProjectId === project.id
+      && activeHost()?.id === host.id
+      && selectedProject()?.id === project.id;
+    try {
+      const query = new URLSearchParams({ max_bytes: String(MAX_WORKTREE_DIFF_BYTES) });
+      const response = await request(host, `/worktrees/${encodeURIComponent(id)}/diff?${query}`);
+      if (!isCurrent()) return;
+      state.diffData = response;
+      state.diffError = '';
+    } catch (error) {
+      if (!isCurrent()) return;
+      state.diffError = error?.message || '未知错误';
+    } finally {
+      if (isCurrent()) {
+        state.diffLoading = false;
+        renderWorktreeDiff();
+      }
+    }
+  }
+
+  function refreshWorktreeDiff() {
+    if (state.diffWorktreeId) loadWorktreeDiff(state.diffWorktreeId);
+  }
+
   function renderWorktrees(project, tasks) {
     const worktrees = (state.data.worktrees || []).filter((worktree) => worktree.project_id === project.id);
+    if (state.diffWorktreeId && (!worktrees.some((worktree) => worktree.id === state.diffWorktreeId)
+      || worktrees.find((worktree) => worktree.id === state.diffWorktreeId)?.status === 'removed')) {
+      clearWorktreeDiff();
+    }
     $('worktree-task').innerHTML = `<option value="">不关联任务</option>${tasks.map((task) => `<option value="${escapeHtml(task.id)}">${escapeHtml(task.title)}</option>`).join('')}`;
     $('run-worktree').innerHTML = `<option value="">使用项目目录</option>${worktrees.filter((worktree) => !['removed', 'removing', 'provisioning'].includes(worktree.status)).map((worktree) => `<option value="${escapeHtml(worktree.id)}">${escapeHtml(worktree.branch)} · ${escapeHtml(worktree.status)}</option>`).join('')}`;
-    $('worktrees-list').innerHTML = worktrees.length ? worktrees.map((worktree) => `<article class="resource-card"><strong>${escapeHtml(worktree.branch)}</strong><small>${escapeHtml(worktree.status)} · version ${escapeHtml(worktree.version)}</small><div class="artifact-meta">${escapeHtml(worktree.path)}</div><div class="resource-card-actions"><button class="button ghost" data-action="worktree-status" data-id="${escapeHtml(worktree.id)}">检查状态</button>${!['removed', 'removing'].includes(worktree.status) ? `<button class="button ghost" data-action="cleanup-worktree" data-id="${escapeHtml(worktree.id)}" data-force="false">清理</button><button class="button ghost" data-action="cleanup-worktree" data-id="${escapeHtml(worktree.id)}" data-force="true">强制清理</button>` : ''}</div></article>`).join('') : '<p class="no-data">还没有 Worktree。</p>';
+    $('worktrees-list').innerHTML = worktrees.length ? worktrees.map((worktree) => `<article class="resource-card"><strong>${escapeHtml(worktree.branch)}</strong><small>${escapeHtml(worktree.status)} · version ${escapeHtml(worktree.version)}</small><div class="artifact-meta">${escapeHtml(worktree.path)}</div><div class="resource-card-actions"><button class="button ghost" data-action="worktree-status" data-id="${escapeHtml(worktree.id)}">检查状态</button>${worktree.status !== 'removed' ? `<button class="button ghost" data-action="worktree-diff" data-id="${escapeHtml(worktree.id)}">查看 Diff</button>` : ''}${!['removed', 'removing'].includes(worktree.status) ? `<button class="button ghost" data-action="cleanup-worktree" data-id="${escapeHtml(worktree.id)}" data-force="false">清理</button><button class="button ghost" data-action="cleanup-worktree" data-id="${escapeHtml(worktree.id)}" data-force="true">强制清理</button>` : ''}</div></article>`).join('') : '<p class="no-data">还没有 Worktree。</p>';
+    renderWorktreeDiff();
   }
 
   function runRecoveryReason(runId) {
@@ -697,6 +912,7 @@
     saveState();
     renderHostSummary();
     renderProjects();
+    renderWorktreeDiff();
     await loadHost();
   }
 
@@ -729,6 +945,7 @@
       clearChat('选择一个 Run，开始和 Agent 对话。');
       clearAdapterProbe('正在切换 Host，等待新的适配器探测结果。');
       renderHostSummary();
+      renderWorktreeDiff();
     }
     saveState();
     renderHosts();
@@ -1417,7 +1634,9 @@
     $('host-form').addEventListener('submit', addHost);
     $('invite-button').addEventListener('click', createInvitation);
     $('tasks-list').addEventListener('click', (event) => { const button = event.target.closest('[data-action]'); if (button) transitionTask(button.dataset.id, button.dataset.next, button.dataset.action === 'delivery-status'); });
-    $('worktrees-list').addEventListener('click', (event) => { const button = event.target.closest('[data-action]'); if (!button) return; if (button.dataset.action === 'worktree-status') inspectWorktree(button.dataset.id); if (button.dataset.action === 'cleanup-worktree') cleanupWorktree(button.dataset.id, button.dataset.force === 'true'); });
+    $('worktrees-list').addEventListener('click', (event) => { const button = event.target.closest('[data-action]'); if (!button) return; if (button.dataset.action === 'worktree-status') inspectWorktree(button.dataset.id); if (button.dataset.action === 'worktree-diff') loadWorktreeDiff(button.dataset.id); if (button.dataset.action === 'cleanup-worktree') cleanupWorktree(button.dataset.id, button.dataset.force === 'true'); });
+    $('worktree-diff-refresh-button').addEventListener('click', refreshWorktreeDiff);
+    $('worktree-diff-close-button').addEventListener('click', clearWorktreeDiff);
     $('runs-list').addEventListener('click', (event) => { const button = event.target.closest('[data-action]'); if (!button) return; if (button.dataset.action === 'start-run') startRun(button.dataset.id); if (button.dataset.action === 'stop-run') stopRun(button.dataset.id); if (button.dataset.action === 'restart-run') restartRun(button.dataset.id); if (button.dataset.action === 'run-log') loadRunLog(button.dataset.id); });
     $('artifacts-list').addEventListener('click', (event) => { const button = event.target.closest('[data-action]'); if (!button) return; if (button.dataset.action === 'download-artifact') downloadArtifact(button.dataset.id); if (button.dataset.action === 'import-artifact') importArtifact(button.dataset.id); if (button.dataset.action === 'delete-artifact') deleteArtifact(button.dataset.id); });
     $('terminal-connect-button').addEventListener('click', () => connectTerminal());
