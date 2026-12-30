@@ -7,7 +7,7 @@ use std::{
     collections::HashSet,
     fs::{self, OpenOptions},
     io::Write,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -367,13 +367,17 @@ fn reject_symlink_if_present(path: &Path, kind: &str) -> Result<()> {
 }
 
 fn reject_symlink_components(path: &Path) -> Result<()> {
-    let mut current = path;
-    let mut seen = HashSet::new();
-    loop {
-        if !seen.insert(current.to_path_buf()) {
-            break;
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component);
+        // Windows verbatim paths expose the drive prefix as a standalone
+        // component such as `\\?\C:`. Querying that prefix fails with
+        // ERROR_INVALID_FUNCTION. The prefix becomes valid once the root
+        // separator is appended, so start metadata checks there.
+        if matches!(component, Component::Prefix(_)) {
+            continue;
         }
-        match fs::symlink_metadata(current) {
+        match fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(anyhow!(
                     "symbolic links are not allowed: {}",
@@ -384,13 +388,6 @@ fn reject_symlink_components(path: &Path) -> Result<()> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        let Some(parent) = current.parent() else {
-            break;
-        };
-        if parent == current {
-            break;
-        }
-        current = parent;
     }
     Ok(())
 }
