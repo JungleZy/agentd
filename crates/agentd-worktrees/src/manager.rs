@@ -29,6 +29,35 @@ pub struct GitMergeResult {
     pub commit: String,
 }
 
+/// Maximum number of bytes returned in a worktree patch. The file summary is
+/// still returned in full when a patch exceeds this limit.
+pub const MAX_DIFF_PATCH_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitDiffFile {
+    /// A repository-relative path. Absolute paths and parent traversal are
+    /// rejected before a result is returned.
+    pub path: String,
+    /// The two-column porcelain status (for example `M`, `A`, `D`, or `??`).
+    pub status: String,
+    pub insertions: u64,
+    pub deletions: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitDiffResult {
+    pub branch: String,
+    pub dirty: bool,
+    pub files: Vec<GitDiffFile>,
+    pub patch: String,
+    pub truncated: bool,
+}
+
+pub type GitWorktreeDiff = GitDiffResult;
+pub type GitWorktreeDiffFile = GitDiffFile;
+pub type WorktreeDiff = GitDiffResult;
+pub type WorktreeDiffFile = GitDiffFile;
+
 #[derive(Debug, Error)]
 pub enum WorktreeError {
     #[error("project root does not exist: {0}")]
@@ -156,6 +185,96 @@ impl GitWorktreeManager {
             path: path.to_path_buf(),
             branch,
             dirty,
+        })
+    }
+
+    /// Return a bounded patch and a per-file summary for the worktree.
+    ///
+    /// Git does not include untracked files in `git diff`, so those files are
+    /// represented by a small synthetic unified diff. This keeps the method
+    /// useful for a newly created worktree while leaving the index untouched.
+    pub async fn diff(
+        &self,
+        worktree_path: impl AsRef<Path>,
+    ) -> Result<GitDiffResult, WorktreeError> {
+        let repository = self.validate_repository(worktree_path).await?;
+        let branch = git_stdout(&repository, &["branch", "--show-current"]).await?;
+        let statuses = git_status_entries(&repository).await?;
+        if statuses.is_empty() {
+            return Ok(GitDiffResult {
+                branch,
+                dirty: false,
+                files: Vec::new(),
+                patch: String::new(),
+                truncated: false,
+            });
+        }
+
+        let stats = git_numstat(&repository).await?;
+        let mut files = Vec::with_capacity(statuses.len());
+        let mut untracked = Vec::new();
+        for (path, status) in statuses {
+            let (insertions, deletions) = stats.get(&path).copied().unwrap_or_default();
+            let is_untracked = status == "??" || status.ends_with('?');
+            let (insertions, deletions) = if is_untracked {
+                let absolute = repository.join(&path);
+                let metadata = tokio::fs::symlink_metadata(&absolute)
+                    .await
+                    .map_err(|error| {
+                        WorktreeError::GitCommand(format!(
+                            "unable to inspect untracked file {path}: {error}"
+                        ))
+                    })?;
+                // Never follow an untracked symlink while building a patch. Its
+                // target may be outside the managed worktree and could contain
+                // host secrets.
+                let content = if metadata.file_type().is_symlink() {
+                    Vec::new()
+                } else {
+                    tokio::fs::read(&absolute).await.map_err(|error| {
+                        WorktreeError::GitCommand(format!(
+                            "unable to read untracked file {path}: {error}"
+                        ))
+                    })?
+                };
+                let insertions = count_text_lines(&content);
+                untracked.push((path.clone(), content));
+                (insertions, 0)
+            } else {
+                (insertions, deletions)
+            };
+            files.push(GitDiffFile {
+                path,
+                status,
+                insertions,
+                deletions,
+            });
+        }
+        files.sort_by(|left, right| left.path.cmp(&right.path));
+
+        let tracked_patch = run_git(
+            &repository,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--binary",
+                "--unified=3",
+                "HEAD",
+                "--",
+            ],
+        )
+        .await?;
+        let mut patch = String::from_utf8_lossy(&tracked_patch.stdout).into_owned();
+        for (path, content) in untracked {
+            append_untracked_patch(&mut patch, &path, &content);
+        }
+        let (patch, truncated) = bound_patch(patch);
+        Ok(GitDiffResult {
+            branch,
+            dirty: true,
+            files,
+            patch,
+            truncated,
         })
     }
 
@@ -384,6 +503,157 @@ pub fn is_protected_branch(branch: &str) -> bool {
         branch.trim().to_ascii_lowercase().as_str(),
         "main" | "master" | "trunk"
     )
+}
+
+async fn git_status_entries(directory: &Path) -> Result<Vec<(String, String)>, WorktreeError> {
+    let output = run_git(
+        directory,
+        &["status", "--porcelain=v1", "--untracked-files=all", "-z"],
+    )
+    .await?;
+    let entries = output.stdout.split(|byte| *byte == 0).collect::<Vec<_>>();
+    let mut result = Vec::new();
+    let mut index = 0;
+    while index < entries.len() {
+        let entry = entries[index];
+        index += 1;
+        if entry.is_empty() {
+            continue;
+        }
+        if entry.len() < 4 || entry[2] != b' ' {
+            return Err(WorktreeError::GitCommand(
+                "git returned malformed status output".to_string(),
+            ));
+        }
+        let status = String::from_utf8_lossy(&entry[..2]).trim().to_string();
+        let path = safe_relative_git_path(&entry[3..])?;
+        if matches!(entry[0], b'R' | b'C') && index < entries.len() {
+            // With `-z`, Git emits the destination path followed by the old
+            // path as adjacent NUL-delimited fields. Validate both paths while
+            // keeping the destination path in the summary.
+            let _old_path = safe_relative_git_path(entries[index])?;
+            index += 1;
+        }
+        result.push((path, status));
+    }
+    Ok(result)
+}
+
+async fn git_numstat(
+    directory: &Path,
+) -> Result<std::collections::HashMap<String, (u64, u64)>, WorktreeError> {
+    let output = run_git(
+        directory,
+        &[
+            "diff",
+            "--numstat",
+            "--find-renames",
+            "--find-copies",
+            "HEAD",
+            "--",
+        ],
+    )
+    .await?;
+    let mut stats = std::collections::HashMap::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut fields = line.splitn(3, '\t');
+        let insertions = parse_numstat_value(fields.next().unwrap_or_default());
+        let deletions = parse_numstat_value(fields.next().unwrap_or_default());
+        let path = fields.next().unwrap_or_default();
+        if path.is_empty() {
+            continue;
+        }
+        // Rename entries can be rendered as `{old => new}` by Git. The status
+        // parser still validates the actual paths, while this summary keeps
+        // the unambiguous destination when braces are present.
+        let path = if path.starts_with('{') && path.ends_with('}') {
+            let inner = &path[1..path.len() - 1];
+            inner.rsplit(" => ").next().unwrap_or(path)
+        } else {
+            path
+        };
+        let path = safe_relative_git_path(path.as_bytes())?;
+        stats.insert(path, (insertions, deletions));
+    }
+    Ok(stats)
+}
+
+fn parse_numstat_value(value: &str) -> u64 {
+    value.parse::<u64>().unwrap_or(0)
+}
+
+fn safe_relative_git_path(raw: &[u8]) -> Result<String, WorktreeError> {
+    let path = std::str::from_utf8(raw)
+        .map_err(|_| WorktreeError::GitCommand("git returned a non-UTF-8 path".to_string()))?;
+    let path_ref = Path::new(path);
+    if path.is_empty()
+        || path_ref.is_absolute()
+        || path.chars().any(char::is_control)
+        || path_ref.components().any(|component| {
+            matches!(
+                component,
+                Component::Prefix(_) | Component::RootDir | Component::ParentDir
+            )
+        })
+    {
+        return Err(WorktreeError::GitCommand(
+            "git returned an unsafe relative path".to_string(),
+        ));
+    }
+    Ok(path.to_string())
+}
+
+fn count_text_lines(content: &[u8]) -> u64 {
+    if content.is_empty() || std::str::from_utf8(content).is_err() {
+        0
+    } else {
+        std::str::from_utf8(content)
+            .expect("UTF-8 checked above")
+            .lines()
+            .count() as u64
+    }
+}
+
+fn append_untracked_patch(patch: &mut String, path: &str, content: &[u8]) {
+    if !patch.is_empty() && !patch.ends_with('\n') {
+        patch.push('\n');
+    }
+    patch.push_str("diff --git a/");
+    patch.push_str(path);
+    patch.push_str(" b/");
+    patch.push_str(path);
+    patch.push('\n');
+    patch.push_str("new file mode 100644\n");
+    if std::str::from_utf8(content).is_err() {
+        patch.push_str("Binary files /dev/null and b/");
+        patch.push_str(path);
+        patch.push_str(" differ\n");
+        return;
+    }
+    patch.push_str("--- /dev/null\n+++ b/");
+    patch.push_str(path);
+    patch.push_str("\n@@ -0,0 +1,");
+    patch.push_str(&count_text_lines(content).to_string());
+    patch.push_str(" @@\n");
+    let text = std::str::from_utf8(content).expect("UTF-8 checked above");
+    for line in text.split_inclusive('\n') {
+        patch.push('+');
+        patch.push_str(line);
+    }
+    if !text.is_empty() && !text.ends_with('\n') {
+        patch.push('\n');
+    }
+}
+
+fn bound_patch(patch: String) -> (String, bool) {
+    if patch.len() <= MAX_DIFF_PATCH_BYTES {
+        return (patch, false);
+    }
+    let mut end = MAX_DIFF_PATCH_BYTES;
+    while end > 0 && !patch.is_char_boundary(end) {
+        end -= 1;
+    }
+    (patch[..end].to_string(), true)
 }
 
 async fn git_stdout(directory: &Path, args: &[&str]) -> Result<String, WorktreeError> {

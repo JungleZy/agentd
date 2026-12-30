@@ -98,11 +98,79 @@ fn metadata_requires_an_origin_without_fragment() {
 }
 
 #[tokio::test]
+async fn worktree_diff_calls_authenticated_endpoint() {
+    let database =
+        std::sync::Arc::new(agentd_storage::Database::open_in_memory().expect("database opens"));
+    let root = std::env::current_dir().expect("current directory reads");
+    let project = database
+        .create_project(
+            "remote-diff".to_string(),
+            root.to_string_lossy().to_string(),
+        )
+        .expect("project creates");
+    let worktree = database
+        .create_worktree_record(
+            project.id,
+            None,
+            root.to_string_lossy().to_string(),
+            "main".to_string(),
+            serde_json::from_value(serde_json::json!("ready")).expect("worktree status parses"),
+        )
+        .expect("worktree creates");
+    let scopes = vec!["project:read".to_string()];
+    let (_, bootstrap_token) = database
+        .create_pairing_grant(
+            "remote-diff".to_string(),
+            &scopes,
+            chrono::Utc::now() + chrono::Duration::minutes(5),
+        )
+        .expect("grant creates");
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("listener binds");
+    let address = listener.local_addr().expect("address reads");
+    let app = agentd_server::router(database.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let invitation = format!("http://127.0.0.1:{}#{bootstrap_token}", address.port());
+    let client = RemoteClient::pair_with_scopes(&invitation, "remote-diff", &scopes)
+        .await
+        .expect("pairing succeeds");
+    let body = client
+        .worktree_diff(worktree.id, Some(64))
+        .await
+        .expect("diff request succeeds");
+    assert_eq!(body["protocol"], 1);
+    assert_eq!(body["worktree_id"], worktree.id.to_string());
+    assert!(body["branch"].is_string());
+    assert!(body["files"].is_array());
+    server.abort();
+}
+
+#[tokio::test]
 async fn artifact_methods_complete_a_paired_http_flow() {
     let root = std::env::temp_dir().join(format!("agentd-remote-artifacts-{}", Uuid::new_v4()));
     tokio::fs::create_dir_all(&root)
         .await
         .expect("project root creates");
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(["-C", root.to_str().expect("root is utf8")])
+            .args(args)
+            .output()
+            .expect("git runs")
+    };
+    assert!(git(&["init", "-b", "main"]).status.success());
+    assert!(git(&["config", "user.name", "agentd-test"])
+        .status
+        .success());
+    assert!(git(&["config", "user.email", "agentd@example.test"])
+        .status
+        .success());
+    tokio::fs::write(root.join("README.md"), "remote diff\n")
+        .await
+        .expect("file writes");
+    assert!(git(&["add", "."]).status.success());
+    assert!(git(&["commit", "-m", "initial"]).status.success());
     let database =
         std::sync::Arc::new(agentd_storage::Database::open_in_memory().expect("database opens"));
     let project = database
@@ -111,8 +179,18 @@ async fn artifact_methods_complete_a_paired_http_flow() {
             root.to_string_lossy().to_string(),
         )
         .expect("project creates");
+    let worktree = database
+        .create_worktree_record(
+            project.id,
+            None,
+            root.to_string_lossy().to_string(),
+            "main".to_string(),
+            serde_json::from_value(serde_json::json!("ready")).expect("worktree status parses"),
+        )
+        .expect("worktree record creates");
     let scopes = vec![
         "host:read".to_string(),
+        "project:read".to_string(),
         "file:read".to_string(),
         "file:write".to_string(),
     ];
@@ -147,6 +225,15 @@ async fn artifact_methods_complete_a_paired_http_flow() {
         .expect("remote adapter probe succeeds");
     assert_eq!(probe["protocol"], 1);
     assert_eq!(probe["agents"].as_array().map(Vec::len), Some(5));
+    let diff = client
+        .worktree_diff(worktree.id, Some(64))
+        .await
+        .expect("remote worktree diff succeeds");
+    assert_eq!(diff["protocol"], 1);
+    assert_eq!(diff["worktree_id"], worktree.id.to_string());
+    assert_eq!(diff["branch"], "main");
+    assert_eq!(diff["dirty"], false);
+    assert!(diff.get("path").is_none());
     client
         .create_directory(project.id, "files")
         .await

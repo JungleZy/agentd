@@ -468,3 +468,85 @@ async fn cleanup_rejects_dirty_worktree_without_force() {
     assert!(!info.path.exists());
     let _ = std::fs::remove_dir_all(root);
 }
+
+fn initialize_diff_repository(prefix: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!("agentd-{prefix}-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&root).expect("root creates");
+    let run = |args: &[&str]| {
+        StdCommand::new("git")
+            .args(["-C", root.to_str().expect("utf8 path")])
+            .args(args)
+            .output()
+            .expect("git runs")
+    };
+    assert!(run(&["init", "-b", "main"]).status.success());
+    assert!(run(&["config", "user.name", "Test"]).status.success());
+    assert!(run(&["config", "user.email", "test@example.com"])
+        .status
+        .success());
+    std::fs::write(root.join("README.md"), "hello\n").expect("file writes");
+    assert!(run(&["add", "."]).status.success());
+    assert!(run(&["commit", "-m", "initial"]).status.success());
+    root
+}
+
+#[tokio::test]
+async fn diff_reports_clean_worktree_with_branch_and_empty_patch() {
+    let root = initialize_diff_repository("diff-clean");
+    let result = GitWorktreeManager.diff(&root).await.expect("diff reads");
+    assert_eq!(result.branch, "main");
+    assert!(!result.dirty);
+    assert!(result.files.is_empty());
+    assert!(result.patch.is_empty());
+    assert!(!result.truncated);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn diff_reports_modified_and_new_files_with_safe_relative_paths() {
+    let root = initialize_diff_repository("diff-files");
+    std::fs::write(root.join("README.md"), "changed\n").expect("tracked writes");
+    std::fs::write(root.join("new.txt"), "new line\n").expect("new writes");
+
+    let result = GitWorktreeManager.diff(&root).await.expect("diff reads");
+    assert!(result.dirty);
+    assert_eq!(result.files.len(), 2);
+    let modified = result
+        .files
+        .iter()
+        .find(|file| file.path == "README.md")
+        .expect("modified summary");
+    assert_eq!(modified.status, "M");
+    assert_eq!(modified.insertions, 1);
+    assert_eq!(modified.deletions, 1);
+    let added = result
+        .files
+        .iter()
+        .find(|file| file.path == "new.txt")
+        .expect("new summary");
+    assert_eq!(added.status, "??");
+    assert_eq!(added.insertions, 1);
+    for file in &result.files {
+        assert!(!std::path::Path::new(&file.path).is_absolute());
+        assert!(!file.path.split('/').any(|part| part == ".."));
+    }
+    assert!(result.patch.contains("README.md"));
+    assert!(result.patch.contains("new.txt"));
+    assert!(!result.truncated);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn diff_bounds_large_patch_and_sets_truncated() {
+    let root = initialize_diff_repository("diff-large");
+    let large = "x\n".repeat(MAX_DIFF_PATCH_BYTES / 2);
+    std::fs::write(root.join("large.txt"), large).expect("large file writes");
+
+    let result = GitWorktreeManager.diff(&root).await.expect("diff reads");
+    assert!(result.dirty);
+    assert!(result.truncated);
+    assert!(result.patch.len() <= MAX_DIFF_PATCH_BYTES);
+    assert_eq!(result.files.len(), 1);
+    assert_eq!(result.files[0].path, "large.txt");
+    let _ = std::fs::remove_dir_all(root);
+}

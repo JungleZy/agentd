@@ -61,6 +61,8 @@ async fn launch_agent_run(
     let run = state.database.get_run(run_id)?;
     let bot = state.database.get_bot(run.bot_id)?;
     let task = state.database.get_task(run.task_id)?;
+    let project = state.database.get_project(run.project_id)?;
+    let working_directory = run.worktree_path.clone().unwrap_or(project.root_path);
     let launch_request = AgentLaunchRequest {
         kind: run.agent_kind,
         command_override: request.command_override,
@@ -81,7 +83,8 @@ async fn launch_agent_run(
             .with_launch_mode(LaunchMode::InteractivePty)
             .with_prompt_delivery(PromptDelivery::PtyStdin)
             .with_preflight_probe(true)
-            .with_resolve_program_path(true),
+            .with_resolve_program_path(true)
+            .with_probe_options(AgentProbeOptions::default().with_working_dir(working_directory)),
     )?;
     let (status, Json(response)) = launch_run_with_diagnostics(
         state,

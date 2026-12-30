@@ -1,5 +1,7 @@
 use super::*;
 
+const MAX_WORKTREE_DIFF_BYTES: usize = 256 * 1024;
+
 pub(crate) async fn list_worktrees(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -343,4 +345,61 @@ pub(crate) async fn worktree_status(
             "dirty": status.dirty
         }
     })))
+}
+
+pub(crate) async fn worktree_diff(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(worktree_id): Path<WorktreeId>,
+    Query(query): Query<WorktreeDiffQuery>,
+) -> Result<Json<WorktreeDiffResponse>, ApiError> {
+    authenticate(&headers, &state, "project:read")?;
+    let worktree = state.database.get_worktree(worktree_id)?;
+    if worktree.status == WorktreeStatus::Removed {
+        return Err(ApiError::BadRequest(
+            "worktree has been removed".to_string(),
+        ));
+    }
+    let max_bytes = query
+        .max_bytes
+        .unwrap_or(MAX_WORKTREE_DIFF_BYTES)
+        .min(MAX_WORKTREE_DIFF_BYTES);
+    let diff = state
+        .worktrees
+        .diff(&worktree.path)
+        .await
+        .map_err(|_| ApiError::BadRequest("unable to read worktree diff".to_string()))?;
+    let mut patch = diff.patch;
+    let truncated = diff.truncated || patch.len() > max_bytes;
+    if patch.len() > max_bytes {
+        let mut boundary = max_bytes;
+        while boundary > 0 && !patch.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        patch.truncate(boundary);
+    }
+    let bytes = patch.len();
+    let files = diff
+        .files
+        .into_iter()
+        .map(|file| agentd_protocol::WorktreeDiffFileDto {
+            path: file.path,
+            status: file.status,
+            insertions: file.insertions,
+            deletions: file.deletions,
+        })
+        .collect();
+    Ok(Json(WorktreeDiffResponse {
+        protocol: PROTOCOL_VERSION,
+        worktree_id: worktree.id,
+        project_id: worktree.project_id,
+        task_id: worktree.task_id,
+        branch: diff.branch,
+        dirty: diff.dirty,
+        files,
+        patch,
+        bytes,
+        max_bytes,
+        truncated,
+    }))
 }

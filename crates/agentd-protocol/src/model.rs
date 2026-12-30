@@ -1,6 +1,6 @@
 use agentd_domain::{
     AgentKind, Artifact, BotId, BotRun, DomainEvent, Host, Message, Project, ProjectId, Task,
-    Worktree,
+    Worktree, WorktreeId,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -65,6 +65,29 @@ pub struct AgentProbeReportDto {
 pub struct AgentProbeListResponse {
     pub protocol: u32,
     pub agents: Vec<AgentProbeReportDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorktreeDiffResponse {
+    pub protocol: u32,
+    pub worktree_id: WorktreeId,
+    pub project_id: ProjectId,
+    pub task_id: Option<Uuid>,
+    pub branch: String,
+    pub dirty: bool,
+    pub files: Vec<WorktreeDiffFileDto>,
+    pub patch: String,
+    pub bytes: usize,
+    pub max_bytes: usize,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorktreeDiffFileDto {
+    pub path: String,
+    pub status: String,
+    pub insertions: u64,
+    pub deletions: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]

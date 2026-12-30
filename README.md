@@ -106,6 +106,7 @@ POST /api/v1/projects/{project_id}/push
 POST /api/v1/worktrees/{worktree_id}/remove
 POST /api/v1/worktrees/{worktree_id}/cleanup
 GET  /api/v1/worktrees/{worktree_id}/status
+GET  /api/v1/worktrees/{worktree_id}/diff?max_bytes=262144
 POST /api/v1/tasks/{task_id}/transition
 POST /api/v1/tasks/{task_id}/delivery
 POST /api/v1/tasks/{task_id}/merge
