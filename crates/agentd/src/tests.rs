@@ -101,7 +101,7 @@ fn rejects_empty_orca_named_bot_files() {
     fs::remove_file(p.join(".agentd/bots/dev/SOUL.md")).unwrap();
     fs::write(p.join(".agentd/bots/dev/MEMORY.md"), "\n").unwrap();
     let error = load_project(&p).unwrap_err();
-    assert!(error.contains("MEMORY.md is empty"));
+    assert!(error.contains("MEMORY.md is empty"), "{error}");
     fs::remove_dir_all(p).unwrap();
 }
 
@@ -445,12 +445,9 @@ fn config_import_creates_and_updates_bot_documents_with_overwrite_control() {
     )
     .unwrap();
     assert_eq!(skipped.skipped, vec!["developer"]);
-    let unchanged = Database::open(data_dir.join("agentd.sqlite3"))
-        .unwrap()
-        .list_bots(project_id)
-        .unwrap()
-        .pop()
-        .unwrap();
+    let database = Database::open(data_dir.join("agentd.sqlite3")).unwrap();
+    let unchanged = database.list_bots(project_id).unwrap().pop().unwrap();
+    drop(database);
     assert_eq!(unchanged.soul_markdown, "project soul");
     assert_eq!(unchanged.memory_markdown, "project memory");
 
@@ -462,14 +459,11 @@ fn config_import_creates_and_updates_bot_documents_with_overwrite_control() {
     )
     .unwrap();
     assert_eq!(updated.updated, vec!["developer"]);
-    let replaced = Database::open(data_dir.join("agentd.sqlite3"))
-        .unwrap()
-        .list_bots(project_id)
-        .unwrap()
-        .pop()
-        .unwrap();
+    let database = Database::open(data_dir.join("agentd.sqlite3")).unwrap();
+    let replaced = database.list_bots(project_id).unwrap().pop().unwrap();
     assert_eq!(replaced.soul_markdown, "replacement soul");
     assert_eq!(replaced.memory_markdown, "replacement memory");
+    drop(database);
     drop(replaced);
     fs::remove_dir_all(project_root).unwrap();
     fs::remove_dir_all(data_dir).unwrap();
