@@ -111,6 +111,50 @@
                 <div id="tasks-list" class="task-list"></div>
               </section>
             </div>
+            <section id="bot-memory-panel" class="panel bot-memory-panel" hidden aria-live="polite">
+              <div class="section-heading">
+                <div><span class="eyebrow">Bot context</span><h2>灵魂与记忆 <span id="bot-memory-bot-label" class="muted"></span></h2></div>
+                <div class="bot-memory-toolbar"><span id="bot-memory-state" class="status-pill">未选择 Bot</span><button id="bot-memory-refresh-button" class="button ghost small" type="button">刷新最新内容</button><button id="bot-memory-close-button" class="button ghost small" type="button">关闭</button></div>
+              </div>
+              <p id="bot-memory-readonly" class="bot-memory-readonly" hidden></p>
+              <p id="bot-memory-error" class="bot-memory-error" hidden></p>
+              <div class="bot-memory-documents">
+                <section class="bot-memory-document">
+                  <div class="bot-memory-document-heading"><div><span class="eyebrow">SOUL.md</span><h3>灵魂</h3></div><span id="bot-soul-version" class="muted"></span></div>
+                  <textarea id="bot-soul-editor" rows="10" aria-label="Bot SOUL.md"></textarea>
+                  <div class="bot-memory-actions"><button id="bot-soul-save-button" class="button primary small" type="button">保存灵魂</button></div>
+                </section>
+                <section class="bot-memory-document">
+                  <div class="bot-memory-document-heading"><div><span class="eyebrow">MEMORY.md</span><h3>主记忆</h3></div><span id="bot-memory-version" class="muted"></span></div>
+                  <textarea id="bot-memory-editor" rows="10" aria-label="Bot MEMORY.md"></textarea>
+                  <div class="bot-memory-actions"><button id="bot-memory-save-button" class="button primary small" type="button">保存主记忆</button></div>
+                  <form id="bot-memory-fact-form" class="bot-memory-fact-form">
+                    <label>追加一条事实<input id="bot-memory-fact-input" name="fact" placeholder="单行事实" autocomplete="off" /></label>
+                    <button class="button ghost small" type="submit">追加事实</button>
+                  </form>
+                </section>
+              </div>
+              <section class="bot-memory-notes">
+                <div class="bot-memory-document-heading"><div><span class="eyebrow">memory/&lt;topic&gt;.md</span><h3>专题 / 日志笔记</h3></div><button id="bot-memory-note-new-button" class="button ghost small" type="button">新建笔记</button></div>
+                <div class="bot-memory-notes-layout">
+                  <div class="bot-memory-note-list-pane">
+                    <form id="bot-memory-search-form" class="bot-memory-search-form">
+                      <input id="bot-memory-search-input" name="query" placeholder="搜索主记忆和笔记" aria-label="搜索 Bot 记忆" autocomplete="off" />
+                      <button class="button ghost small" type="submit">搜索</button>
+                    </form>
+                    <div id="bot-memory-search-state" class="bot-memory-substate" aria-live="polite"></div>
+                    <div id="bot-memory-search-results" class="bot-memory-search-results"></div>
+                    <div id="bot-memory-notes-list" class="bot-memory-note-list"></div>
+                  </div>
+                  <div class="bot-memory-note-editor">
+                    <div class="bot-memory-topic-row"><label>Topic<input id="bot-memory-note-topic" placeholder="例如 architecture 或 journal/2026-12-30" autocomplete="off" /></label><span id="bot-memory-note-version" class="muted"></span></div>
+                    <textarea id="bot-memory-note-editor" rows="12" aria-label="Bot 专题笔记"></textarea>
+                    <div id="bot-memory-note-state" class="bot-memory-substate" aria-live="polite"></div>
+                    <div class="bot-memory-actions"><button id="bot-memory-note-load-button" class="button ghost small" type="button">加载 Topic</button><button id="bot-memory-note-save-button" class="button primary small" type="button">保存笔记</button><button id="bot-memory-note-delete-button" class="button ghost small" type="button">删除笔记</button></div>
+                  </div>
+                </div>
+              </section>
+            </section>
             <div class="ops-grid">
               <section class="panel resource-panel">
                 <div class="section-heading"><div><span class="eyebrow">隔离环境</span><h2>Worktree</h2></div><button id="new-worktree-button" class="button small" type="button">创建 Worktree</button></div>

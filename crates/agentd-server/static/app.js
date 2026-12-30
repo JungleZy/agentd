@@ -68,6 +68,33 @@
     diffLoading: false,
     diffError: '',
     diffRequest: 0,
+    botMemoryHostId: null,
+    botMemoryProjectId: null,
+    selectedBotId: null,
+    botMemoryPanelOpen: false,
+    botMemoryLoading: false,
+    botMemoryError: '',
+    botMemoryConflict: false,
+    botMemoryRequest: 0,
+    botSoulMarkdown: '',
+    botSoulVersion: null,
+    botMemoryMarkdown: '',
+    botMemoryVersion: null,
+    botMemoryNotes: [],
+    botMemoryNotesLoading: false,
+    botMemoryNotesError: '',
+    botMemorySearch: '',
+    botMemorySearchHits: [],
+    botMemorySearchLoading: false,
+    botMemorySearchError: '',
+    botMemorySearchRequest: 0,
+    botMemoryNoteTopic: '',
+    botMemoryNoteContent: '',
+    botMemoryNoteVersion: null,
+    botMemoryNoteExists: false,
+    botMemoryNoteLoading: false,
+    botMemoryNoteError: '',
+    botMemoryNoteRequest: 0,
   };
 
   function defaultHost() {
@@ -321,7 +348,511 @@
     state.mergeEvaluationLoading = {};
     state.mergePolicySelections = {};
     state.mergeEvaluationRequest = Number(state.mergeEvaluationRequest || 0) + 1;
+    clearBotMemoryState();
     renderProjectTools();
+  }
+
+  function clearBotMemoryState() {
+    const clearer = chatStateApi().clearBotMemoryState;
+    if (clearer) Object.assign(state, clearer(state));
+    else {
+      state.botMemoryHostId = null;
+      state.botMemoryProjectId = null;
+      state.selectedBotId = null;
+      state.botMemoryPanelOpen = false;
+      state.botMemoryLoading = false;
+      state.botMemoryError = '';
+      state.botMemoryConflict = false;
+      state.botMemoryRequest = Number(state.botMemoryRequest || 0) + 1;
+      state.botSoulMarkdown = '';
+      state.botSoulVersion = null;
+      state.botMemoryMarkdown = '';
+      state.botMemoryVersion = null;
+      state.botMemoryNotes = [];
+      state.botMemoryNotesLoading = false;
+      state.botMemoryNotesError = '';
+      state.botMemorySearch = '';
+      state.botMemorySearchHits = [];
+      state.botMemorySearchLoading = false;
+      state.botMemorySearchError = '';
+      state.botMemorySearchRequest = Number(state.botMemorySearchRequest || 0) + 1;
+      state.botMemoryNoteTopic = '';
+      state.botMemoryNoteContent = '';
+      state.botMemoryNoteVersion = null;
+      state.botMemoryNoteExists = false;
+      state.botMemoryNoteLoading = false;
+      state.botMemoryNoteError = '';
+      state.botMemoryNoteRequest = Number(state.botMemoryNoteRequest || 0) + 1;
+    }
+    renderBotMemoryPanel();
+  }
+
+  function selectedBotForMemory() {
+    const project = selectedProject();
+    return state.data?.bots?.find((bot) => bot.id === state.selectedBotId && bot.project_id === project?.id) || null;
+  }
+
+  function botMemoryWriteAllowed() {
+    return hasGrantedScope('project:write');
+  }
+
+  function botMemoryPath(botId, suffix = '') {
+    return `/bots/${encodeURIComponent(botId)}/memory${suffix}`;
+  }
+
+  function botMemoryNotePath(botId, topic) {
+    const encodedTopic = String(topic || '').trim().split('/').map((segment) => encodeURIComponent(segment)).join('/');
+    return botMemoryPath(botId, `/notes/${encodedTopic}`);
+  }
+
+  function updateBotSnapshot(response, field, value) {
+    const botId = response?.bot_id || state.selectedBotId;
+    const bot = state.data?.bots?.find((item) => item.id === botId);
+    if (!bot) return;
+    if (Number.isFinite(Number(response?.version))) bot.version = Number(response.version);
+    if (field) bot[field] = value;
+  }
+
+  function botMemoryIsCurrent(host, project, bot, requestId = state.botMemoryRequest) {
+    return state.botMemoryRequest === requestId
+      && state.botMemoryHostId === host?.id
+      && state.botMemoryProjectId === project?.id
+      && state.selectedBotId === bot?.id
+      && activeHost()?.id === host?.id
+      && selectedProject()?.id === project?.id;
+  }
+
+  function renderBotMemorySearchResults() {
+    const list = $('bot-memory-search-results');
+    if (!list) return;
+    clearElement(list);
+    const stateElement = $('bot-memory-search-state');
+    if (stateElement) {
+      stateElement.textContent = state.botMemorySearchLoading
+        ? '正在搜索…'
+        : state.botMemorySearchError
+          ? `搜索失败：${state.botMemorySearchError}`
+          : state.botMemorySearch
+            ? `${state.botMemorySearchHits.length} 条命中`
+            : '';
+    }
+    if (!state.botMemorySearch) return;
+    if (!state.botMemorySearchLoading && !state.botMemorySearchError && !state.botMemorySearchHits.length) {
+      const empty = document.createElement('p');
+      empty.className = 'no-data';
+      empty.textContent = '没有命中内容。';
+      list.appendChild(empty);
+      return;
+    }
+    state.botMemorySearchHits.forEach((hit) => {
+      const result = document.createElement('button');
+      result.type = 'button';
+      result.className = 'bot-memory-search-result';
+      result.dataset.botMemorySearchTopic = hit.topic || '';
+      const heading = document.createElement('strong');
+      heading.textContent = hit.label || `${hit.sourceLabel || '主记忆'} · 第 ${hit.lineNumber || 0} 行`;
+      const snippet = document.createElement('span');
+      snippet.textContent = hit.snippet || '';
+      result.append(heading, snippet);
+      result.addEventListener('click', () => {
+        if (hit.topic) loadBotMemoryNote(hit.topic);
+      });
+      list.appendChild(result);
+    });
+  }
+
+  function renderBotMemoryNotes() {
+    const list = $('bot-memory-notes-list');
+    if (!list) return;
+    clearElement(list);
+    if (state.botMemoryNotesLoading) {
+      const loading = document.createElement('p');
+      loading.className = 'no-data';
+      loading.textContent = '正在加载笔记…';
+      list.appendChild(loading);
+      return;
+    }
+    if (state.botMemoryNotesError) {
+      const error = document.createElement('p');
+      error.className = 'no-data';
+      error.textContent = `笔记列表加载失败：${state.botMemoryNotesError}`;
+      list.appendChild(error);
+      return;
+    }
+    const formatter = chatStateApi().formatBotMemoryNotesSummary;
+    const summaries = formatter ? formatter({ notes: state.botMemoryNotes }) : state.botMemoryNotes;
+    if (!summaries.length) {
+      const empty = document.createElement('p');
+      empty.className = 'no-data';
+      empty.textContent = '还没有专题笔记。';
+      list.appendChild(empty);
+      return;
+    }
+    summaries.forEach((summary) => {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = `bot-memory-note-item${summary.topic === state.botMemoryNoteTopic ? ' active' : ''}`;
+      item.dataset.botMemoryNoteTopic = summary.topic;
+      const topic = document.createElement('strong');
+      topic.textContent = summary.topic;
+      const preview = document.createElement('small');
+      preview.textContent = `${summary.preview || '空笔记'} · version ${summary.version}`;
+      item.append(topic, preview);
+      item.addEventListener('click', () => loadBotMemoryNote(summary.topic));
+      list.appendChild(item);
+    });
+  }
+
+  function renderBotMemoryPanel() {
+    const panel = $('bot-memory-panel');
+    if (!panel) return;
+    const bot = selectedBotForMemory();
+    const project = selectedProject();
+    const host = activeHost();
+    const visible = Boolean(state.botMemoryPanelOpen && bot && project && host
+      && state.botMemoryHostId === host.id && state.botMemoryProjectId === project.id);
+    panel.hidden = !visible;
+    if (!visible) {
+      ['bot-memory-bot-label', 'bot-memory-state', 'bot-memory-error', 'bot-memory-readonly', 'bot-soul-version', 'bot-memory-version', 'bot-memory-note-version', 'bot-memory-search-state', 'bot-memory-note-state'].forEach((id) => {
+        const element = $(id);
+        if (element) element.textContent = '';
+      });
+      ['bot-soul-editor', 'bot-memory-editor', 'bot-memory-fact-input', 'bot-memory-search-input', 'bot-memory-note-topic', 'bot-memory-note-editor'].forEach((id) => {
+        const element = $(id);
+        if (element) element.value = '';
+      });
+      clearElement($('bot-memory-search-results'));
+      clearElement($('bot-memory-notes-list'));
+      return;
+    }
+    const writable = botMemoryWriteAllowed();
+    $('bot-memory-bot-label').textContent = bot.name;
+    const stateBadge = $('bot-memory-state');
+    stateBadge.className = `status-pill${state.botMemoryLoading ? '' : ' ok'}`;
+    stateBadge.textContent = state.botMemoryLoading ? '加载中…' : '已加载';
+    const readonly = $('bot-memory-readonly');
+    readonly.hidden = writable;
+    readonly.textContent = writable ? '' : '当前凭据缺少 project:write，灵魂、主记忆和专题笔记以只读方式显示。';
+    const error = $('bot-memory-error');
+    error.hidden = !state.botMemoryError && !state.botMemoryConflict;
+    error.textContent = state.botMemoryConflict
+      ? '版本冲突，内容可能已被其他客户端修改。请点击“刷新最新内容”后再编辑。'
+      : state.botMemoryError || '';
+    $('bot-soul-version').textContent = state.botSoulVersion === null ? '' : `version ${state.botSoulVersion}`;
+    $('bot-memory-version').textContent = state.botMemoryVersion === null ? '' : `version ${state.botMemoryVersion}`;
+    $('bot-memory-note-version').textContent = state.botMemoryNoteExists && state.botMemoryNoteVersion !== null
+      ? `version ${state.botMemoryNoteVersion}`
+      : state.botMemoryNoteTopic ? '新笔记' : '';
+    const setValueUnlessFocused = (id, value) => {
+      const element = $(id);
+      if (element && document.activeElement !== element) element.value = value;
+    };
+    setValueUnlessFocused('bot-soul-editor', state.botSoulMarkdown);
+    setValueUnlessFocused('bot-memory-editor', state.botMemoryMarkdown);
+    setValueUnlessFocused('bot-memory-note-topic', state.botMemoryNoteTopic);
+    setValueUnlessFocused('bot-memory-note-editor', state.botMemoryNoteContent);
+    setValueUnlessFocused('bot-memory-search-input', state.botMemorySearch);
+    const disabled = !writable || state.botMemoryLoading;
+    $('bot-soul-editor').disabled = disabled;
+    $('bot-memory-editor').disabled = disabled;
+    $('bot-memory-note-topic').disabled = disabled || state.botMemoryNoteLoading;
+    $('bot-memory-note-editor').disabled = disabled || state.botMemoryNoteLoading;
+    $('bot-soul-save-button').disabled = disabled;
+    $('bot-memory-save-button').disabled = disabled;
+    $('bot-memory-fact-input').disabled = disabled;
+    $('bot-memory-fact-form').querySelector('button').disabled = disabled;
+    $('bot-memory-note-new-button').disabled = disabled;
+    $('bot-memory-note-load-button').disabled = state.botMemoryNoteLoading || !state.botMemoryNoteTopic.trim();
+    $('bot-memory-note-save-button').disabled = disabled || state.botMemoryNoteLoading || !state.botMemoryNoteTopic.trim();
+    $('bot-memory-note-delete-button').disabled = disabled || state.botMemoryNoteLoading || !state.botMemoryNoteExists;
+    renderBotMemorySearchResults();
+    renderBotMemoryNotes();
+    const noteState = $('bot-memory-note-state');
+    noteState.textContent = state.botMemoryNoteLoading
+      ? '正在加载笔记…'
+      : state.botMemoryNoteError || (state.botMemoryNoteExists ? '已加载，可编辑后保存。' : state.botMemoryNoteTopic ? '新笔记，保存后创建。' : '输入 Topic 后加载或新建。');
+  }
+
+  async function loadBotMemoryNotes() {
+    const bot = selectedBotForMemory();
+    const project = selectedProject();
+    const host = activeHost();
+    if (!bot || !project || !host || !state.botMemoryPanelOpen) return;
+    state.botMemoryNotesLoading = true;
+    state.botMemoryNotesError = '';
+    renderBotMemoryPanel();
+    try {
+      const response = await request(host, botMemoryPath(bot.id, '/notes'));
+      if (!botMemoryIsCurrent(host, project, bot)) return;
+      state.botMemoryNotes = Array.isArray(response?.notes) ? response.notes : [];
+    } catch (error) {
+      if (!botMemoryIsCurrent(host, project, bot)) return;
+      state.botMemoryNotes = [];
+      state.botMemoryNotesError = error?.message || '未知错误';
+    } finally {
+      if (botMemoryIsCurrent(host, project, bot)) {
+        state.botMemoryNotesLoading = false;
+        renderBotMemoryPanel();
+      }
+    }
+  }
+
+  async function searchBotMemory(query = state.botMemorySearch) {
+    const bot = selectedBotForMemory();
+    const project = selectedProject();
+    const host = activeHost();
+    const value = String(query || '').trim();
+    state.botMemorySearch = value;
+    state.botMemorySearchHits = [];
+    state.botMemorySearchError = '';
+    const requestId = Number(state.botMemorySearchRequest || 0) + 1;
+    state.botMemorySearchRequest = requestId;
+    if (!bot || !project || !host || !value) {
+      state.botMemorySearchLoading = false;
+      renderBotMemoryPanel();
+      return;
+    }
+    state.botMemorySearchLoading = true;
+    renderBotMemoryPanel();
+    try {
+      const queryString = new URLSearchParams({ q: value, limit: '50' });
+      const response = await request(host, `${botMemoryPath(bot.id, '/notes')}?${queryString}`);
+      if (!botMemoryIsCurrent(host, project, bot) || state.botMemorySearchRequest !== requestId) return;
+      const formatter = chatStateApi().formatBotMemorySearchResults;
+      state.botMemorySearchHits = formatter ? formatter(response) : (response?.hits || []);
+    } catch (error) {
+      if (!botMemoryIsCurrent(host, project, bot) || state.botMemorySearchRequest !== requestId) return;
+      state.botMemorySearchError = error?.message || '未知错误';
+    } finally {
+      if (botMemoryIsCurrent(host, project, bot) && state.botMemorySearchRequest === requestId) {
+        state.botMemorySearchLoading = false;
+        renderBotMemoryPanel();
+      }
+    }
+  }
+
+  async function openBotMemory(botId) {
+    const project = selectedProject();
+    const host = activeHost();
+    const bot = state.data?.bots?.find((item) => item.id === botId && item.project_id === project?.id);
+    if (!project || !host || !bot) return;
+    const clearer = chatStateApi().clearBotMemoryState;
+    if (clearer) Object.assign(state, clearer(state));
+    state.botMemoryHostId = host.id;
+    state.botMemoryProjectId = project.id;
+    state.selectedBotId = bot.id;
+    state.botMemoryPanelOpen = true;
+    state.botMemoryLoading = true;
+    state.botMemoryError = '';
+    state.botMemoryConflict = false;
+    const requestId = state.botMemoryRequest;
+    renderBotMemoryPanel();
+    try {
+      const [soul, memory, notes] = await Promise.all([
+        request(host, `/bots/${encodeURIComponent(bot.id)}/soul`),
+        request(host, botMemoryPath(bot.id)),
+        request(host, botMemoryPath(bot.id, '/notes')),
+      ]);
+      if (!botMemoryIsCurrent(host, project, bot, requestId)) return;
+      state.botSoulMarkdown = String(soul?.soul_markdown || '');
+      state.botSoulVersion = Number(soul?.version);
+      state.botMemoryMarkdown = String(memory?.memory_markdown || '');
+      state.botMemoryVersion = Number(memory?.version);
+      state.botMemoryNotes = Array.isArray(notes?.notes) ? notes.notes : [];
+      state.botMemoryNotesError = '';
+      state.botMemoryError = '';
+      state.botMemoryConflict = false;
+    } catch (error) {
+      if (!botMemoryIsCurrent(host, project, bot, requestId)) return;
+      state.botMemoryError = error?.message || 'Bot 灵魂与记忆加载失败';
+    } finally {
+      if (botMemoryIsCurrent(host, project, bot, requestId)) {
+        state.botMemoryLoading = false;
+        renderBotMemoryPanel();
+        $('bot-memory-panel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    }
+  }
+
+  async function refreshBotMemory() {
+    const bot = selectedBotForMemory();
+    if (bot) await openBotMemory(bot.id);
+  }
+
+  function memoryConflict(error) {
+    if (error?.status !== 409) return false;
+    state.botMemoryConflict = true;
+    state.botMemoryError = '';
+    renderBotMemoryPanel();
+    showNotice('版本冲突，请刷新最新内容后重试。', true);
+    return true;
+  }
+
+  async function saveBotSoul() {
+    const bot = selectedBotForMemory();
+    if (!bot || !botMemoryWriteAllowed()) return;
+    try {
+      const value = $('bot-soul-editor').value;
+      const response = await request(activeHost(), `/bots/${encodeURIComponent(bot.id)}/soul`, {
+        method: 'PUT',
+        body: JSON.stringify({ protocol: 1, expected_version: Number(state.botSoulVersion ?? bot.version), soul_markdown: value }),
+      });
+      state.botSoulMarkdown = String(response?.soul_markdown || '');
+      state.botSoulVersion = Number(response?.version);
+      state.botMemoryVersion = state.botSoulVersion;
+      state.botMemoryConflict = false;
+      updateBotSnapshot(response, 'soul_markdown', state.botSoulMarkdown);
+      renderBotMemoryPanel();
+      showNotice('Bot 灵魂已保存');
+    } catch (error) {
+      if (!memoryConflict(error)) showNotice(`灵魂保存失败：${error.message}`, true);
+    }
+  }
+
+  async function saveBotMemory() {
+    const bot = selectedBotForMemory();
+    if (!bot || !botMemoryWriteAllowed()) return;
+    try {
+      const value = $('bot-memory-editor').value;
+      const response = await request(activeHost(), botMemoryPath(bot.id), {
+        method: 'PUT',
+        body: JSON.stringify({ protocol: 1, expected_version: Number(state.botMemoryVersion ?? bot.version), memory_markdown: value }),
+      });
+      state.botMemoryMarkdown = String(response?.memory_markdown || '');
+      state.botMemoryVersion = Number(response?.version);
+      state.botSoulVersion = state.botMemoryVersion;
+      state.botMemoryConflict = false;
+      updateBotSnapshot(response, 'memory_markdown', state.botMemoryMarkdown);
+      renderBotMemoryPanel();
+      showNotice('Bot 主记忆已保存');
+    } catch (error) {
+      if (!memoryConflict(error)) showNotice(`主记忆保存失败：${error.message}`, true);
+    }
+  }
+
+  async function appendBotMemoryFact(event) {
+    event.preventDefault();
+    const bot = selectedBotForMemory();
+    const input = $('bot-memory-fact-input');
+    const fact = input.value.trim();
+    if (!bot || !fact) return;
+    if (/[\r\n]/.test(fact)) return showNotice('事实必须是单行文本。', true);
+    if (!botMemoryWriteAllowed()) return;
+    try {
+      const response = await request(activeHost(), botMemoryPath(bot.id, '/facts'), {
+        method: 'POST',
+        body: JSON.stringify({ protocol: 1, expected_version: Number(state.botMemoryVersion ?? bot.version), fact }),
+      });
+      state.botMemoryMarkdown = String(response?.memory_markdown || '');
+      state.botMemoryVersion = Number(response?.version);
+      state.botSoulVersion = state.botMemoryVersion;
+      state.botMemoryConflict = false;
+      updateBotSnapshot(response, 'memory_markdown', state.botMemoryMarkdown);
+      input.value = '';
+      renderBotMemoryPanel();
+      showNotice('事实已追加到主记忆');
+    } catch (error) {
+      if (!memoryConflict(error)) showNotice(`事实追加失败：${error.message}`, true);
+    }
+  }
+
+  async function loadBotMemoryNote(topic = $('bot-memory-note-topic').value) {
+    const bot = selectedBotForMemory();
+    const project = selectedProject();
+    const host = activeHost();
+    const value = String(topic || '').trim();
+    state.botMemoryNoteTopic = value;
+    state.botMemoryNoteContent = '';
+    state.botMemoryNoteVersion = null;
+    state.botMemoryNoteExists = false;
+    state.botMemoryNoteError = '';
+    if (!bot || !project || !host || !value) {
+      renderBotMemoryPanel();
+      return;
+    }
+    const requestId = Number(state.botMemoryNoteRequest || 0) + 1;
+    state.botMemoryNoteRequest = requestId;
+    state.botMemoryNoteLoading = true;
+    renderBotMemoryPanel();
+    try {
+      const response = await request(host, botMemoryNotePath(bot.id, value));
+      if (!botMemoryIsCurrent(host, project, bot) || state.botMemoryNoteRequest !== requestId) return;
+      const note = response?.note || {};
+      state.botMemoryNoteTopic = String(note.topic || value);
+      state.botMemoryNoteContent = String(note.content || '');
+      state.botMemoryNoteVersion = Number(note.version);
+      state.botMemoryNoteExists = true;
+    } catch (error) {
+      if (!botMemoryIsCurrent(host, project, bot) || state.botMemoryNoteRequest !== requestId) return;
+      if (error?.status === 404) {
+        state.botMemoryNoteError = '没有找到此笔记，保存后将创建新笔记。';
+      } else {
+        state.botMemoryNoteError = error?.message || '笔记加载失败';
+      }
+    } finally {
+      if (botMemoryIsCurrent(host, project, bot) && state.botMemoryNoteRequest === requestId) {
+        state.botMemoryNoteLoading = false;
+        renderBotMemoryPanel();
+      }
+    }
+  }
+
+  function newBotMemoryNote() {
+    state.botMemoryNoteRequest = Number(state.botMemoryNoteRequest || 0) + 1;
+    state.botMemoryNoteTopic = '';
+    state.botMemoryNoteContent = '';
+    state.botMemoryNoteVersion = null;
+    state.botMemoryNoteExists = false;
+    state.botMemoryNoteError = '';
+    state.botMemoryNoteLoading = false;
+    renderBotMemoryPanel();
+    $('bot-memory-note-topic').focus();
+  }
+
+  async function saveBotMemoryNote() {
+    const bot = selectedBotForMemory();
+    const topic = String($('bot-memory-note-topic').value || state.botMemoryNoteTopic || '').trim();
+    state.botMemoryNoteTopic = topic;
+    if (!bot || !topic || !botMemoryWriteAllowed()) return;
+    try {
+      const response = await request(activeHost(), botMemoryNotePath(bot.id, topic), {
+        method: 'PUT',
+        body: JSON.stringify({
+          protocol: 1,
+          expected_version: state.botMemoryNoteExists ? Number(state.botMemoryNoteVersion) : null,
+          content: $('bot-memory-note-editor').value,
+        }),
+      });
+      const note = response?.note || {};
+      state.botMemoryNoteTopic = String(note.topic || topic);
+      state.botMemoryNoteContent = String(note.content || '');
+      state.botMemoryNoteVersion = Number(note.version);
+      state.botMemoryNoteExists = true;
+      state.botMemoryNoteError = '';
+      await loadBotMemoryNotes();
+      renderBotMemoryPanel();
+      showNotice('专题笔记已保存');
+    } catch (error) {
+      if (!memoryConflict(error)) showNotice(`笔记保存失败：${error.message}`, true);
+    }
+  }
+
+  async function deleteBotMemoryNote() {
+    const bot = selectedBotForMemory();
+    if (!bot || !state.botMemoryNoteExists || !botMemoryWriteAllowed()) return;
+    if (!window.confirm(`删除专题笔记 ${state.botMemoryNoteTopic}？`)) return;
+    try {
+      const query = new URLSearchParams({ expected_version: String(state.botMemoryNoteVersion) });
+      await request(activeHost(), `${botMemoryNotePath(bot.id, state.botMemoryNoteTopic)}?${query}`, {
+        method: 'DELETE',
+        body: JSON.stringify({ protocol: 1, expected_version: Number(state.botMemoryNoteVersion) }),
+      });
+      newBotMemoryNote();
+      await loadBotMemoryNotes();
+      showNotice('专题笔记已删除');
+    } catch (error) {
+      if (!memoryConflict(error)) showNotice(`笔记删除失败：${error.message}`, true);
+    }
   }
 
   function renderProjectTools() {
@@ -470,15 +1001,18 @@
     if (state.diffProjectId && state.diffProjectId !== project.id) clearWorktreeDiff();
     const bots = (state.data.bots || []).filter((bot) => bot.project_id === project.id);
     const tasks = (state.data.tasks || []).filter((task) => task.project_id === project.id);
+    if (state.botMemoryProjectId && (state.botMemoryProjectId !== project.id
+      || !bots.some((bot) => bot.id === state.selectedBotId))) clearBotMemoryState();
     $('project-name').textContent = project.name;
     $('project-path').textContent = project.root_path;
     $('project-stats').innerHTML = `<div><strong>${bots.length}</strong><small>Bots</small></div><div><strong>${tasks.length}</strong><small>任务</small></div><div><strong>${(state.data.runs || []).filter((run) => run.project_id === project.id).length}</strong><small>Runs</small></div>`;
-    $('bots-list').innerHTML = bots.length ? bots.map((bot) => `<article class="resource-card"><strong>${escapeHtml(bot.name)}</strong><small>${escapeHtml(bot.role)}</small><span class="tag">${escapeHtml(bot.agent_kind)}</span></article>`).join('') : '<p class="no-data">还没有 Bot，先添加一个角色。</p>';
+    $('bots-list').innerHTML = bots.length ? bots.map((bot) => `<article class="resource-card" data-bot-id="${escapeHtml(bot.id)}"><strong>${escapeHtml(bot.name)}</strong><small>${escapeHtml(bot.role)}</small><span class="tag">${escapeHtml(bot.agent_kind)}</span><div class="resource-card-actions"><button class="button ghost small" type="button" data-action="bot-memory" data-id="${escapeHtml(bot.id)}">灵魂与记忆</button></div></article>`).join('') : '<p class="no-data">还没有 Bot，先添加一个角色。</p>';
     $('task-assignee').innerHTML = `<option value="">未分配</option>${bots.map((bot) => `<option value="${escapeHtml(bot.id)}">${escapeHtml(bot.name)} · ${escapeHtml(bot.role)}</option>`).join('')}`;
     $('tasks-list').innerHTML = tasks.length ? tasks.map(renderTask).join('') : '<p class="no-data">还没有任务，创建一个任务开始协作。</p>';
     renderWorktrees(project, tasks);
     renderRuns(project, tasks, bots);
     renderArtifacts(project, tasks);
+    renderBotMemoryPanel();
     renderEvents();
     renderAdapterProbe();
     renderProjectTools();
@@ -1095,6 +1629,7 @@
     renderProjects();
     renderProjectTools();
     renderWorktreeDiff();
+    renderBotMemoryPanel();
     await loadHost();
   }
 
@@ -1130,6 +1665,7 @@
       renderHostSummary();
       renderProjectTools();
       renderWorktreeDiff();
+      renderBotMemoryPanel();
     }
     saveState();
     renderHosts();
@@ -1829,6 +2365,32 @@
     $('new-bot-button').addEventListener('click', () => { $('bot-form').hidden = false; $('bot-form').querySelector('input').focus(); });
     $('cancel-bot-button').addEventListener('click', () => { $('bot-form').reset(); $('bot-form').hidden = true; });
     $('bot-form').addEventListener('submit', createBot);
+    $('bots-list').addEventListener('click', (event) => {
+      const button = event.target.closest('[data-action="bot-memory"]');
+      if (button) openBotMemory(button.dataset.id);
+    });
+    $('bot-memory-close-button').addEventListener('click', clearBotMemoryState);
+    $('bot-memory-refresh-button').addEventListener('click', refreshBotMemory);
+    $('bot-soul-save-button').addEventListener('click', saveBotSoul);
+    $('bot-memory-save-button').addEventListener('click', saveBotMemory);
+    $('bot-memory-fact-form').addEventListener('submit', appendBotMemoryFact);
+    $('bot-memory-search-form').addEventListener('submit', (event) => {
+      event.preventDefault();
+      searchBotMemory($('bot-memory-search-input').value);
+    });
+    $('bot-memory-note-new-button').addEventListener('click', newBotMemoryNote);
+    $('bot-memory-note-topic').addEventListener('input', (event) => {
+      const value = event.target.value;
+      if (value !== state.botMemoryNoteTopic && state.botMemoryNoteExists) {
+        state.botMemoryNoteExists = false;
+        state.botMemoryNoteVersion = null;
+      }
+      state.botMemoryNoteTopic = value;
+      renderBotMemoryPanel();
+    });
+    $('bot-memory-note-load-button').addEventListener('click', () => loadBotMemoryNote());
+    $('bot-memory-note-save-button').addEventListener('click', saveBotMemoryNote);
+    $('bot-memory-note-delete-button').addEventListener('click', deleteBotMemoryNote);
     $('new-task-button').addEventListener('click', () => { $('task-form').hidden = false; $('task-form').querySelector('input').focus(); });
     $('cancel-task-button').addEventListener('click', () => { $('task-form').reset(); $('task-form').hidden = true; });
     $('task-form').addEventListener('submit', createTask);
