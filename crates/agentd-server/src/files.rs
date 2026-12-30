@@ -25,6 +25,16 @@ pub(crate) fn normalized_relative_path(raw: &str) -> Result<PathBuf, ApiError> {
     Ok(normalized)
 }
 
+fn portable_relative_path(path: &FsPath) -> String {
+    path.components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 pub(crate) async fn validate_project_parent_components(
     canonical_root: &FsPath,
     relative_path: &FsPath,
@@ -91,7 +101,7 @@ pub(crate) async fn resolve_project_path(
                 "file path escapes the project root".to_string(),
             ));
         }
-        return Ok((canonical, relative_path.to_string_lossy().to_string()));
+        return Ok((canonical, portable_relative_path(&relative_path)));
     }
     if !allow_missing {
         return Err(ApiError::BadRequest("file does not exist".to_string()));
@@ -118,7 +128,7 @@ pub(crate) async fn resolve_project_path(
         .ok_or_else(|| ApiError::BadRequest("file name is required".to_string()))?;
     Ok((
         canonical_parent.join(file_name),
-        relative_path.to_string_lossy().to_string(),
+        portable_relative_path(&relative_path),
     ))
 }
 
