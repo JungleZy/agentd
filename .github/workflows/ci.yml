@@ -50,8 +50,33 @@ jobs:
       - name: Check workspace
         run: cargo check --workspace --target ${{ matrix.target }}
 
-      - name: Test workspace
-        run: cargo test --workspace --target ${{ matrix.target }} -- --nocapture --test-threads=1
+      - name: Test workspace (Linux)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: cargo test --workspace --target ${{ matrix.target }}
+
+      - name: Test workspace packages (Windows x86_64)
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          $packages = @(
+            'agentd-domain',
+            'agentd-adapters',
+            'agentd-execution',
+            'agentd-protocol',
+            'agentd-storage',
+            'agentd-orchestration',
+            'agentd-server',
+            'agentd-worktrees',
+            'agentd-remote',
+            'agentd'
+          )
+          foreach ($package in $packages) {
+            Write-Host "=== Testing $package ==="
+            cargo test --package $package --target x86_64-pc-windows-msvc -- --nocapture --test-threads=1
+            if ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+            }
+          }
 
       - name: Test chat state helpers
         run: node crates/agentd-server/static/chat-state.test.js
