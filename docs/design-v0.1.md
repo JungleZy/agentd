@@ -72,9 +72,13 @@ Project 的组织边界不等于安全沙箱。文件权限仍由 Host 的操作
 Bot Definition 是一个长期存在的角色配置。它包括角色说明、系统提示词、Agent adapter、
 模型参数、工具权限和项目上下文。
 
-Bot Definition 还可以保存版本化的 `SOUL.md` 和 `MEMORY.md` 内容。Soul 描述稳定的行为和风格，
-Memory 保存历史上下文。Memory Notes 是按安全主题命名的独立文档，支持列表、读取、更新、删除和
-有界文本搜索。所有写入使用乐观并发版本号。
+Bot Definition 还可以保存版本化的 `SOUL.md` 和 `MEMORY.md` 内容。项目配置目录中的
+`.agentd/bots/<role>/SOUL.md`、`.agentd/bots/<role>/MEMORY.md` 是可提交的来源文件，兼容旧项目的
+`role.md` 和 `memory.md`。Soul 描述稳定的行为和风格，Memory 保存历史上下文。按主题组织时，
+`memory/<topic>.md` 是可移植的命名约定，运行时以 Memory Note 的 topic 作为逻辑路径，不允许
+绝对路径、`..` 或反斜杠。Memory Notes 支持列表、读取、更新、删除和有界文本搜索，所有写入
+使用乐观并发版本号。主题 Notes 通过 API 或 MCP 按需读取，`start-agent` 只自动注入 system prompt、
+Soul 和主 Memory。
 
 ### 3.4 Bot Run
 
@@ -197,6 +201,17 @@ Windows 配置目录优先为 `%APPDATA%\\agentd`，状态目录优先为 `%LOCA
 凭据使用操作系统密钥环时只在数据库保存引用。没有可用密钥环时使用权限为用户私有的
 加密文件，并在启动时拒绝过宽的权限。
 
+`hosts.toml` 位于配置目录，由 `agentd hosts` 管理。每个 `[[hosts]]` 项至少包含 `name` 和
+`url`，可以包含 `host_id`、`default_labels` 和 `credential_ref`。URL 只能使用 `http` 或
+`https`，`credential_ref` 只引用状态目录中的 secret 名称。文件中不得出现 Bearer token、
+refresh token、密码、API key 或其他敏感值，服务拒绝符号链接并使用临时文件和原子替换更新。
+`agentd hosts list` 只输出元数据，`add` 和 `remove` 会校验别名、URL、标签和引用。
+
+状态目录的 `secrets/` 保存按名称索引的私有 secret 文件。`agentd secrets list` 只返回名称，
+`set --from-stdin` 从标准输入写入值，`delete` 删除值。Unix 文件权限必须是用户私有，服务
+不得把 secret 值写入任务消息、事件、日志、Artifact 或协议错误。Windows 使用相同的逻辑布局，
+由 `%LOCALAPPDATA%\\agentd` 或显式 `--data-dir` 选择状态根目录。
+
 ### 5.2 项目目录
 
 用户选择的项目主目录保持原样。AgentD 不把运行时数据库写入项目根目录。
@@ -209,14 +224,19 @@ project-root/
     project.toml
     bots/
       product/
-        role.md
-        memory.md
+        SOUL.md
+        MEMORY.md
+        memory/
+          roadmap.md
       developer/
-        role.md
+        SOUL.md
     policies.toml
 ```
 
-`.agentd/project.toml`、角色提示词和策略文件不能包含凭据、配对 token 或 session 日志。
+`.agentd/project.toml`、角色提示词、Soul、Memory、主题 Notes 和策略文件不能包含凭据、配对 token
+或 session 日志。`role.md` 和 `memory.md` 仍然是兼容旧项目的文件名。`config validate` 只读取
+项目根内的 regular file，拒绝符号链接、路径穿越和敏感配置键。主题 Notes 的运行时存储由 Host
+负责，项目文件与数据库之间的导入或同步必须是显式操作。
 这些文件由用户选择是否纳入 Git。数据库和运行时目录永远不放在这里。
 
 ### 5.3 Worktree 目录
@@ -626,6 +646,28 @@ Bot 的 agent_kind 选择 `codex`、`claude`、`opencode`、`agy` 或 Custom com
 协调工具通过项目级 MCP 服务提供给 Agent。MCP 服务只暴露当前 Run 有权限使用的项目工具，
 不能绕过 Host 权限直接读任意文件或启动任意远程进程。
 
+### 8.1 `agentd mcp` stdio 协议
+
+Host 可以通过以下 CLI 子命令启动项目级 MCP 服务：
+
+```text
+agentd mcp --project-id <uuid> --role worker|coordinator|user
+  [--bot-id <uuid>] [--scope <scope> ...] [--data-dir <dir>]
+```
+
+服务从 stdin 读取 newline-delimited JSON-RPC 2.0，请求和响应各占一行，并把响应写到 stdout。
+`initialize` 返回 MCP protocol version `2024-11-05`、`tools` capability 和 `agentd` server info。
+`notifications/initialized` 与 `ping` 返回空结果，通知请求不产生响应。`tools/list` 根据当前
+actor 的 project、role、Bot 和 scope 返回工具目录，`tools/call` 执行工具时会再次检查这些条件，
+不能依赖目录过滤绕过授权。未知工具返回 MCP tool error，格式错误、无效参数和未知方法使用标准
+JSON-RPC 错误码。
+
+MCP 工具包含 `bot.soul.read`、`bot.soul.update`、`bot.memory.read`、`bot.memory.append_fact`、
+`bot.memory.search`、`bot.memory.note.list`、`bot.memory.note.read` 和 `bot.memory.note.write`。
+Memory 读取使用 `project:read`，Soul 更新使用 `project:write`，主 Memory 事实和 Note 写入
+使用 `task:write`，并按记录版本做乐观并发检查。工具输出会清理 Host 绝对路径、system prompt、
+credential reference、token 和 secret 字段。
+
 ## 9. Task 状态机
 
 Task 有一个 workflow status 和一个 delivery status。两者分开可以避免“代码已经完成”和
@@ -730,6 +772,16 @@ coordinator_decides
 Task 的策略覆盖 Project 默认值。协调 Bot 可以提出批准建议，但最终是否执行由策略和权限
 共同决定。
 
+`POST /api/v1/tasks/{task_id}/delivery/evaluate` 用于在批准前评估策略。请求至少包含
+`expected_version`，并可以提供 `project_policy`、`task_policy_override`、`tests_passed`、
+`review_approved`、`coordinator_recommends_approval`、`actor_role` 和
+`apply_if_approved`。服务端忽略请求体中的 scope，使用认证客户端实际授予的 scope。评估只
+接受 workflow 为 `review` 或 `completed` 且 delivery 为 `proposed` 的任务，Worker 永远不能
+批准交付。响应包含 `effective_policy`、`decision`、`applied` 和最新 Task。决策可以是
+`approve`、`wait_for_manual_approval`、`wait_for_tests`、`wait_for_review`、
+`wait_for_coordinator` 或带原因的 `deny`。设置 `apply_if_approved=true` 时，只有 `approve`
+会在同一版本检查下原子推进到 `approved`，过期版本返回冲突。
+
 ### 9.5 状态机不变量
 
 - 依赖未达到 `completed` 时，Task 不能进入 `dispatching`
@@ -775,6 +827,15 @@ waiting_user 或 cancel_requested Run 的 worktree。清理动作还需要确认
 `worktree.created` 和 `worktree.status_changed` 事件只包含 Worktree ID、项目和任务 ID、分支、
 状态、版本号及时间字段。事件不包含 Host 上的绝对路径。清理完成后产生的
 `worktree.status_changed` 事件可以通过事件游标重放，客户端应据此更新 Worktree 状态。
+
+### 10.1 Worktree Diff
+
+`GET /api/v1/worktrees/{worktree_id}/diff?max_bytes=262144` 需要 `project:read`。服务返回
+版本号、Worktree ID、Project ID、可选 Task ID、当前分支、`dirty`、文件摘要和有界统一 patch。
+每个文件摘要包含项目相对 `path`、Git `status`、`insertions` 和 `deletions`。`max_bytes` 默认
+为 256 KiB，服务端将其限制在 256 KiB 以内，并在响应中返回实际 `bytes`、`max_bytes` 和
+`truncated`。响应和错误不得泄露 Host 绝对路径。已移除的 Worktree 不提供 Diff，客户端应
+重新读取 Worktree 状态。
 
 ## 11. 项目控制工具
 
@@ -836,6 +897,18 @@ crates/
 
 第一版可以使用 Tokio、Axum、Serde、SQLite 和 Git 命令行。只有在实际性能或能力需求出现
 时才引入更重的基础设施。
+
+### 12.1 x86_64 构建和 CI 契约
+
+支持的正式主机目标固定为 Linux `x86_64-unknown-linux-gnu` 和 Windows
+`x86_64-pc-windows-msvc`。GitHub Actions 的 CI 使用同一矩阵分别运行工作区检查、Clippy、测试
+和聊天状态 JavaScript 测试。Linux 还运行 `cargo fmt --all -- --check`，Windows 使用 MSVC
+目标运行 `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`。
+
+Release workflow 必须使用与 CI 相同的两个目标三元组，并将资产命名为
+`agentd-x86_64-unknown-linux-gnu` 与 `agentd-x86_64-pc-windows-msvc.exe`，每个资产旁边提供
+`.sha256` 校验文件。Rust toolchain 使用 stable，Windows runner 需要 `clippy` 组件和 Node.js 20。
+其他架构或平台不是 v0.1 的 CI 门禁目标。
 
 ## 13. 验证计划
 
