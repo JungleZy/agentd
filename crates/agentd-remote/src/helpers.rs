@@ -88,9 +88,14 @@ pub(crate) fn websocket_url(base_url: &Url, path: &str) -> Result<Url, RemoteErr
 pub(crate) fn validate_relative_path(path: &str) -> Result<(), RemoteError> {
     let path = std::path::Path::new(path);
     if path.is_absolute()
-        || path
-            .components()
-            .any(|component| matches!(component, std::path::Component::ParentDir))
+        || path.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
     {
         return Err(RemoteError::UnsafeUrl);
     }
