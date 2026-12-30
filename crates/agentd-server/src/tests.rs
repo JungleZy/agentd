@@ -3,7 +3,9 @@ use agentd_domain::{BotId, Task};
 use agentd_storage::{Database, EVENT_REPLAY_WINDOW};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use futures_util::{SinkExt, StreamExt};
+#[cfg(unix)]
+use futures_util::SinkExt;
+use futures_util::StreamExt;
 use tokio::net::TcpListener;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
@@ -3658,12 +3660,10 @@ async fn delivery_endpoint_merges_review_worktree_and_records_states() {
     .expect("merge body parses");
     assert_eq!(merged["task"]["delivery_status"], "merged");
     assert_eq!(merged["merge"]["source_branch"], "agentd/server-merge");
-    assert_eq!(
-        tokio::fs::read_to_string(root.join("feature.txt"))
-            .await
-            .expect("merged file reads"),
-        "feature\n"
-    );
+    let merged_file = tokio::fs::read_to_string(root.join("feature.txt"))
+        .await
+        .expect("merged file reads");
+    assert_eq!(merged_file.replace("\r\n", "\n"), "feature\n");
     assert!(database
         .list_events_after(0)
         .expect("events list reads")
