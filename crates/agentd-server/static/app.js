@@ -13,6 +13,12 @@
     activeProjectId: localStorage.getItem(ACTIVE_PROJECT_KEY) || null,
     data: null,
     hello: null,
+    adapterProbe: null,
+    adapterProbeHostId: null,
+    adapterProbeLoading: false,
+    adapterProbeRequest: 0,
+    adapterProbeError: '',
+    hostLoadRequest: 0,
     loading: false,
     timer: null,
     eventSocket: null,
@@ -42,6 +48,8 @@
     activeFilePath: null,
     activeFileHash: null,
     selectedFilePaths: new Set(),
+    launchWarnings: [],
+    launchWarningRunId: null,
   };
 
   function defaultHost() {
@@ -117,6 +125,7 @@
   }
 
   async function pairLocal(host) {
+    const previousToken = host.token;
     const response = await fetch(apiUrl(host, '/pair/create'), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -130,6 +139,7 @@
     host.token = exchanged.refresh_token;
     host.clientId = exchanged.client_id;
     host.grantedScopes = exchanged.granted_scopes || [];
+    if (previousToken !== host.token) clearAdapterProbe('Host 已重新配对，正在重新探测适配器。');
     saveState();
   }
 
@@ -161,6 +171,98 @@
 
   function escapeHtml(value) {
     return String(value ?? '').replace(/[&<>'"]/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[character]));
+  }
+
+  function chatStateApi() {
+    return globalThis.AgentdChatState || {};
+  }
+
+  function adapterProbePermissionMessage(error) {
+    if (error?.status === 401) return '无法探测适配器：当前 Host 凭据无效或已过期，请重新配对。';
+    if (error?.status === 403) return '无法探测适配器：当前凭据缺少 host:read 权限。请使用包含 host:read 的配对邀请。';
+    return `适配器探测失败：${error?.message || '未知错误'}`;
+  }
+
+  function clearAdapterProbe(message = '连接 Host 后探测适配器。') {
+    state.adapterProbe = null;
+    state.adapterProbeHostId = null;
+    state.adapterProbeError = message;
+    state.adapterProbeLoading = false;
+    renderAdapterProbe();
+  }
+
+  function renderAdapterProbe() {
+    const panel = $('adapter-panel');
+    const status = $('adapter-probe-state');
+    const list = $('adapter-probe-list');
+    if (!panel || !status || !list) return;
+    const host = activeHost();
+    panel.dataset.hostId = state.adapterProbeHostId === host?.id ? host.id : '';
+    if (state.adapterProbeLoading && state.adapterProbeHostId === host?.id) {
+      status.className = 'adapter-probe-state';
+      status.textContent = '正在探测当前 Host 的适配器…';
+      list.innerHTML = '';
+      return;
+    }
+    if (state.adapterProbeHostId !== host?.id || !Array.isArray(state.adapterProbe)) {
+      status.className = `adapter-probe-state${state.adapterProbeError ? ' error' : ''}`;
+      status.textContent = state.adapterProbeError || '连接 Host 后探测适配器。';
+      list.innerHTML = '';
+      return;
+    }
+    status.className = 'adapter-probe-state';
+    status.textContent = `已加载 ${state.adapterProbe.length} 类适配器 · ${host.name}`;
+    list.innerHTML = state.adapterProbe.map((report) => {
+      const capability = (enabled, label) => `<span class="adapter-capability ${enabled ? 'ok' : 'muted'}">${enabled ? '✓' : '—'} ${label}</span>`;
+      const command = report.requestedProgram || report.resolvedPath
+        ? `命令 ${escapeHtml(report.requestedProgram || report.resolvedPath)}`
+        : '未配置命令';
+      const resolved = report.resolvedPath && report.resolvedPath !== report.requestedProgram
+        ? ` · ${escapeHtml(report.resolvedPath)}`
+        : '';
+      return `<article class="adapter-card" data-adapter-kind="${escapeHtml(report.kind)}" data-adapter-status="${escapeHtml(report.status)}">
+        <div class="adapter-card-heading"><strong>${escapeHtml(report.displayName)}</strong><span class="adapter-status ${escapeHtml(report.status)}">${escapeHtml(report.statusLabel)} · ${escapeHtml(report.status)}</span></div>
+        <div class="adapter-card-meta">${command}${resolved} · 版本 ${escapeHtml(report.versionLabel)}</div>
+        <div class="adapter-card-capabilities">${capability(report.supportsPty, 'PTY')}${capability(report.supportsCliPrompt, 'CLI prompt')}${capability(report.supportsStdinPrompt, 'stdin prompt')}${capability(report.supportsResize, '调整大小')}</div>
+        <div class="adapter-card-diagnostic">${escapeHtml(report.diagnostic)}</div>
+      </article>`;
+    }).join('');
+  }
+
+  async function loadAdapterProbe(checkVersion = false) {
+    const host = activeHost();
+    if (!host) {
+      clearAdapterProbe('没有选中的 Host。');
+      return;
+    }
+    if (!hasGrantedScope('host:read')) {
+      clearAdapterProbe('无法探测适配器：当前凭据缺少 host:read 权限。请重新配对。');
+      return;
+    }
+    const requestId = (state.adapterProbeRequest || 0) + 1;
+    state.adapterProbeRequest = requestId;
+    state.adapterProbeLoading = true;
+    state.adapterProbeError = '';
+    renderAdapterProbe();
+    try {
+      const query = new URLSearchParams({ check_version: checkVersion ? 'true' : 'false' });
+      const response = await request(host, `/agents/probe?${query}`);
+      if (activeHost()?.id !== host.id || state.adapterProbeRequest !== requestId) return;
+      const formatter = chatStateApi().formatAdapterProbe;
+      state.adapterProbe = formatter ? formatter(response) : (response?.agents || []);
+      state.adapterProbeHostId = host.id;
+      state.adapterProbeError = '';
+    } catch (error) {
+      if (activeHost()?.id !== host.id || state.adapterProbeRequest !== requestId) return;
+      state.adapterProbe = null;
+      state.adapterProbeHostId = null;
+      state.adapterProbeError = adapterProbePermissionMessage(error);
+    } finally {
+      if (state.adapterProbeRequest === requestId) {
+        state.adapterProbeLoading = false;
+        renderAdapterProbe();
+      }
+    }
   }
 
   function renderHosts() {
@@ -224,6 +326,7 @@
     renderRuns(project, tasks, bots);
     renderArtifacts(project, tasks);
     renderEvents();
+    renderAdapterProbe();
     if (state.filesProjectId !== project.id) {
       state.filesProjectId = project.id;
       state.filesPath = '';
@@ -438,10 +541,13 @@
     const events = state.data?.events || [];
     const filter = ($('event-filter')?.value || '').trim().toLowerCase();
     const visibleEvents = filter
-      ? events.filter((event) => `${event.name} ${event.entity_type} ${event.entity_id}`.toLowerCase().includes(filter))
+      ? events.filter((event) => `${event.name} ${event.entity_type} ${event.entity_id} ${chatStateApi().formatEventReason?.(event) || ''}`.toLowerCase().includes(filter))
       : events;
     $('event-cursor').textContent = `序列 ${state.data?.last_event_seq || 0}`;
-    $('events-list').innerHTML = visibleEvents.length ? visibleEvents.slice(-30).reverse().map((event) => `<div class="event-row"><div><strong>${escapeHtml(event.name)}</strong><div class="muted">${escapeHtml(event.entity_type)} · ${escapeHtml(event.entity_id)}</div></div><small>#${escapeHtml(event.sequence)}</small></div>`).join('') : `<p class="no-data">${filter ? '没有匹配的事件。' : '暂无事件。'}</p>`;
+    $('events-list').innerHTML = visibleEvents.length ? visibleEvents.slice(-30).reverse().map((event) => {
+      const reason = chatStateApi().formatEventReason?.(event) || '';
+      return `<div class="event-row"><div><strong>${escapeHtml(event.name)}</strong><div class="muted">${escapeHtml(event.entity_type)} · ${escapeHtml(event.entity_id)}</div>${reason ? `<div class="event-reason">${escapeHtml(reason)}</div>` : ''}</div><small>#${escapeHtml(event.sequence)}</small></div>`;
+    }).join('') : `<p class="no-data">${filter ? '没有匹配的事件。' : '暂无事件。'}</p>`;
   }
 
   function renderWorktrees(project, tasks) {
@@ -449,6 +555,27 @@
     $('worktree-task').innerHTML = `<option value="">不关联任务</option>${tasks.map((task) => `<option value="${escapeHtml(task.id)}">${escapeHtml(task.title)}</option>`).join('')}`;
     $('run-worktree').innerHTML = `<option value="">使用项目目录</option>${worktrees.filter((worktree) => !['removed', 'removing', 'provisioning'].includes(worktree.status)).map((worktree) => `<option value="${escapeHtml(worktree.id)}">${escapeHtml(worktree.branch)} · ${escapeHtml(worktree.status)}</option>`).join('')}`;
     $('worktrees-list').innerHTML = worktrees.length ? worktrees.map((worktree) => `<article class="resource-card"><strong>${escapeHtml(worktree.branch)}</strong><small>${escapeHtml(worktree.status)} · version ${escapeHtml(worktree.version)}</small><div class="artifact-meta">${escapeHtml(worktree.path)}</div><div class="resource-card-actions"><button class="button ghost" data-action="worktree-status" data-id="${escapeHtml(worktree.id)}">检查状态</button>${!['removed', 'removing'].includes(worktree.status) ? `<button class="button ghost" data-action="cleanup-worktree" data-id="${escapeHtml(worktree.id)}" data-force="false">清理</button><button class="button ghost" data-action="cleanup-worktree" data-id="${escapeHtml(worktree.id)}" data-force="true">强制清理</button>` : ''}</div></article>`).join('') : '<p class="no-data">还没有 Worktree。</p>';
+  }
+
+  function runRecoveryReason(runId) {
+    const event = (state.data?.events || []).slice().reverse().find((item) => item
+      && item.name === 'run.status_changed'
+      && item.entity_id === runId
+      && item.payload?.reason === 'host_restarted');
+    return event ? (chatStateApi().formatEventReason?.(event) || 'Host 重启恢复（reason: host_restarted）') : '';
+  }
+
+  function renderRunLaunchWarnings() {
+    const element = $('run-launch-warnings');
+    if (!element) return;
+    if (!state.launchWarnings.length) {
+      element.hidden = true;
+      element.innerHTML = '';
+      return;
+    }
+    const runLabel = state.launchWarningRunId ? `Run ${escapeHtml(state.launchWarningRunId)}` : 'Run';
+    element.hidden = false;
+    element.innerHTML = `<strong>${runLabel} 启动提示</strong><ul>${state.launchWarnings.map((warning) => `<li>${escapeHtml(warning)}</li>`).join('')}</ul>`;
   }
 
   function renderRuns(project, tasks, bots) {
@@ -469,8 +596,10 @@
       const canStop = Boolean(run.process_id) && ['starting', 'running', 'waiting_user', 'cancel_requested'].includes(run.status);
       const canRestart = ['completed', 'failed', 'cancelled'].includes(run.status);
       const unread = Number(state.data?.unread_counts?.[run.id] || 0);
-      return `<article class="task-row" data-run-id="${escapeHtml(run.id)}"><div class="task-row-main"><strong>${escapeHtml(task?.title || run.task_id)}</strong><small>${escapeHtml(bot?.name || run.bot_id)} · ${escapeHtml(run.agent_kind)}${run.worktree_path ? ` · ${escapeHtml(run.worktree_path)}` : ''}</small></div><div class="task-row-actions"><span class="task-status ${escapeHtml(run.status)}">${escapeHtml(run.status)}</span>${unread ? `<span class="run-unread" title="未读 Agent 消息">未读 ${unread}</span>` : ''}${run.process_id ? `<button class="button ghost small" data-action="terminal-run" data-id="${escapeHtml(run.id)}">终端</button><button class="button ghost small" data-action="run-log" data-id="${escapeHtml(run.id)}">日志</button>` : ''}${canStart ? `<button class="button ghost small" data-action="start-run" data-id="${escapeHtml(run.id)}">启动</button>` : ''}${canStop ? `<button class="button ghost small" data-action="stop-run" data-id="${escapeHtml(run.id)}">停止</button>` : ''}${canRestart ? `<button class="button ghost small" data-action="restart-run" data-id="${escapeHtml(run.id)}">重启</button>` : ''}</div></article>`;
+      const recoveryReason = runRecoveryReason(run.id);
+      return `<article class="task-row" data-run-id="${escapeHtml(run.id)}"><div class="task-row-main"><strong>${escapeHtml(task?.title || run.task_id)}</strong><small>${escapeHtml(bot?.name || run.bot_id)} · ${escapeHtml(run.agent_kind)}${run.worktree_path ? ` · ${escapeHtml(run.worktree_path)}` : ''}</small></div><div class="task-row-actions"><span class="task-status ${escapeHtml(run.status)}">${escapeHtml(run.status)}</span>${recoveryReason ? `<span class="run-recovery" title="${escapeHtml(recoveryReason)}">${escapeHtml(recoveryReason)}</span>` : ''}${unread ? `<span class="run-unread" title="未读 Agent 消息">未读 ${unread}</span>` : ''}${run.process_id ? `<button class="button ghost small" data-action="terminal-run" data-id="${escapeHtml(run.id)}">终端</button><button class="button ghost small" data-action="run-log" data-id="${escapeHtml(run.id)}">日志</button>` : ''}${canStart ? `<button class="button ghost small" data-action="start-run" data-id="${escapeHtml(run.id)}">启动</button>` : ''}${canStop ? `<button class="button ghost small" data-action="stop-run" data-id="${escapeHtml(run.id)}">停止</button>` : ''}${canRestart ? `<button class="button ghost small" data-action="restart-run" data-id="${escapeHtml(run.id)}">重启</button>` : ''}</div></article>`;
     }).join('') : '<p class="no-data">还没有 Run。</p>';
+    renderRunLaunchWarnings();
   }
 
   function renderArtifacts(project, tasks) {
@@ -489,13 +618,21 @@
   async function loadHost() {
     const host = activeHost();
     if (!host) return;
+    const requestId = (state.hostLoadRequest || 0) + 1;
+    state.hostLoadRequest = requestId;
+    const isCurrent = () => state.hostLoadRequest === requestId && activeHost()?.id === host.id;
+    if (state.adapterProbeHostId && state.adapterProbeHostId !== host.id) {
+      clearAdapterProbe('正在切换 Host，等待新的适配器探测结果。');
+    }
     state.loading = true;
     setConnection('连接中');
     showNotice('');
     renderHosts();
     try {
       state.hello = await request(host, '/hello');
+      if (!isCurrent()) return;
       if (!host.token && host.id === 'local') await pairLocal(host);
+      if (!isCurrent()) return;
       if (host.clientId) {
         const connection = await request(host, '/connect', {
           method: 'POST',
@@ -504,6 +641,7 @@
         host.grantedScopes = connection.granted_scopes || [];
       }
       state.data = await request(host, '/snapshot');
+      if (!isCurrent()) return;
       host.online = true;
       host.error = false;
       if (!state.activeProjectId || !(state.data.projects || []).some((project) => project.id === state.activeProjectId)) state.activeProjectId = state.data.projects?.[0]?.id || null;
@@ -511,8 +649,11 @@
       renderHosts();
       renderHostSummary();
       renderProjects();
+      await loadAdapterProbe(false);
+      if (!isCurrent()) return;
       await ensureEventStream();
     } catch (error) {
+      if (!isCurrent()) return;
       host.online = false;
       host.error = true;
       setConnection('连接失败', true);
@@ -522,21 +663,40 @@
       closeTerminal();
       state.chatRunId = null;
       clearChat('连接主机后加载对话。');
+      if (error.status === 401 || error.status === 403) {
+        await loadAdapterProbe(false);
+        if (!isCurrent()) return;
+      }
+      if (!state.adapterProbe) {
+        clearAdapterProbe(error.status === 403
+          ? '无法探测适配器：当前凭据缺少 host:read 权限。请重新配对。'
+          : '连接 Host 后探测适配器。');
+      }
       showNotice(error.message, true);
     } finally {
-      state.loading = false;
+      if (isCurrent()) state.loading = false;
     }
   }
 
   async function switchHost(id) {
     if (!state.hosts.some((host) => host.id === id)) return;
-    state.activeHostId = id;
-    state.activeProjectId = null;
+    const cleared = chatStateApi().clearHostScopedState?.(state, id);
+    if (cleared) Object.assign(state, cleared);
+    else {
+      state.activeHostId = id;
+      state.activeProjectId = null;
+      state.data = null;
+      state.hello = null;
+      clearAdapterProbe('正在切换 Host，等待新的适配器探测结果。');
+    }
+    state.hostLoadRequest += 1;
     closeEventStream();
     closeTerminal();
-    state.chatRunId = null;
     clearChat('选择一个 Run，开始和 Agent 对话。');
+    clearAdapterProbe('正在切换 Host，等待新的适配器探测结果。');
     saveState();
+    renderHostSummary();
+    renderProjects();
     await loadHost();
   }
 
@@ -557,9 +717,18 @@
     if (wasActive) {
       closeEventStream();
       closeTerminal();
-      state.activeHostId = 'local';
-      state.activeProjectId = null;
+      const cleared = chatStateApi().clearHostScopedState?.(state, 'local');
+      if (cleared) Object.assign(state, cleared);
+      else {
+        state.activeHostId = 'local';
+        state.activeProjectId = null;
+        state.data = null;
+        state.hello = null;
+      }
+      state.hostLoadRequest += 1;
       clearChat('选择一个 Run，开始和 Agent 对话。');
+      clearAdapterProbe('正在切换 Host，等待新的适配器探测结果。');
+      renderHostSummary();
     }
     saveState();
     renderHosts();
@@ -678,11 +847,22 @@
   }
 
   async function startRun(id) {
+    const host = activeHost();
     try {
-      await request(activeHost(), `/runs/${id}/start-agent`, { method: 'POST', body: JSON.stringify({ command_override: null, args: [], task_prompt: null }) });
+      const response = await request(host, `/runs/${id}/start-agent`, { method: 'POST', body: JSON.stringify({ command_override: null, args: [], task_prompt: null }) });
+      if (activeHost()?.id !== host?.id) return;
+      state.launchWarnings = chatStateApi().extractLaunchWarnings?.(response) || [];
+      state.launchWarningRunId = state.launchWarnings.length ? id : null;
       await loadHost();
-      showNotice('Run 已启动');
-    } catch (error) { showNotice(error.message, true); }
+      renderRunLaunchWarnings();
+      showNotice(state.launchWarnings.length ? 'Run 已启动，适配器报告了启动提示。' : 'Run 已启动');
+    } catch (error) {
+      if (activeHost()?.id !== host?.id) return;
+      state.launchWarnings = [];
+      state.launchWarningRunId = null;
+      renderRunLaunchWarnings();
+      showNotice(`Run 启动失败：${error.message}`, true);
+    }
   }
 
   async function stopRun(id) {
@@ -694,11 +874,22 @@
   }
 
   async function restartRun(id) {
+    const host = activeHost();
     try {
-      await request(activeHost(), `/runs/${id}/restart`, { method: 'POST', body: JSON.stringify({ command_override: null, args: [], task_prompt: null }) });
+      const response = await request(host, `/runs/${id}/restart`, { method: 'POST', body: JSON.stringify({ command_override: null, args: [], task_prompt: null }) });
+      if (activeHost()?.id !== host?.id) return;
+      state.launchWarnings = chatStateApi().extractLaunchWarnings?.(response) || [];
+      state.launchWarningRunId = state.launchWarnings.length ? id : null;
       await loadHost();
-      showNotice('Run 已重启，新的 Run 已加入队列');
-    } catch (error) { showNotice(error.message, true); }
+      renderRunLaunchWarnings();
+      showNotice(state.launchWarnings.length ? 'Run 已重启，适配器报告了启动提示。' : 'Run 已重启，新的 Run 已加入队列');
+    } catch (error) {
+      if (activeHost()?.id !== host?.id) return;
+      state.launchWarnings = [];
+      state.launchWarningRunId = null;
+      renderRunLaunchWarnings();
+      showNotice(`Run 重启失败：${error.message}`, true);
+    }
   }
 
   async function loadRunLog(id = $('terminal-run-select').value) {
@@ -1175,6 +1366,8 @@
   function bind() {
     $('host-select').addEventListener('change', (event) => switchHost(event.target.value));
     $('refresh-button').addEventListener('click', loadHost);
+    $('adapter-refresh-button').addEventListener('click', () => loadAdapterProbe(false));
+    $('adapter-full-probe-button').addEventListener('click', () => loadAdapterProbe(true));
     $('new-project-button').addEventListener('click', () => $('project-dialog').showModal());
     $('empty-create-button').addEventListener('click', () => $('project-dialog').showModal());
     $('cancel-project-button').addEventListener('click', () => $('project-dialog').close());
@@ -1262,6 +1455,7 @@
   bind();
   renderHosts();
   renderHostSummary();
+  renderAdapterProbe();
   loadHost();
   state.timer = window.setInterval(() => { if (!state.loading && document.visibilityState === 'visible') loadHost(); }, 8000);
 })();
