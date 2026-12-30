@@ -23,6 +23,8 @@ pub enum ApiError {
     Forbidden,
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("not implemented")]
+    NotImplemented,
 }
 
 impl IntoResponse for ApiError {
@@ -32,6 +34,7 @@ impl IntoResponse for ApiError {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::NotImplemented => StatusCode::NOT_IMPLEMENTED,
             Self::Adapter(_) => StatusCode::BAD_REQUEST,
             Self::Storage(StorageError::InvalidIdentifier(_)) => StatusCode::BAD_REQUEST,
             Self::Storage(StorageError::NotFound { .. })

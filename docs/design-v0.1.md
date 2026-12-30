@@ -405,6 +405,9 @@ POST /api/v1/commands
 GET  /api/v1/events?after=0
 GET  /api/v1/agents/probe?check_version=true
 GET  /api/v1/worktrees/{worktree_id}/diff?max_bytes=262144
+POST /api/v1/tasks/{task_id}/delivery/evaluate
+GET  /api/v1/projects/{project_id}/tools?role=authorized_user&bot_id=uuid
+POST /api/v1/projects/{project_id}/tools/call
 GET  /api/v1/projects/{project_id}/files?path=relative-dir
 GET  /api/v1/projects/{project_id}/files/{relative_path}
 PUT  /api/v1/projects/{project_id}/files/{relative_path}
@@ -427,6 +430,12 @@ WS   /api/v1/runs/{run_id}/terminal
 也可以由经过配对的远程客户端调用。
 适配器探测接口 `GET /api/v1/agents/probe` 需要 `host:read`，并支持 `check_version=false` 跳过版本命令。
 Worktree diff 接口需要 `project:read`，返回分支、dirty 状态、相对文件列表和有界统一 diff，`max_bytes` 最大为 256 KiB。
+交付策略评估接口需要 `task:write`。服务端将已认证客户端实际授予的 scope 传入策略评估，
+不会信任请求体中的 scope。`apply_if_approved=true` 只在决策为 `approve` 时按
+`expected_version` 原子推进 `proposed -> approved`。
+项目工具目录和调用接口分别需要 `project:read` 及工具声明的 scope。工具调用必须使用
+服务端认证得到的真实 scope，并再次校验 actor role、bot 和 project 归属。
+`hello` 和 `connect` 的能力集合增量声明 `merge_policy` 与 `project_tools`。
 
 `pair/create` 只接受 loopback 连接，生成默认 5 分钟有效、单次使用的邀请链接。链接中的
 bootstrap token 只在 fragment 中返回。Host 只保存 token 的 SHA-256 哈希。可用
@@ -761,10 +770,16 @@ worktree.diff
 run.status
 run.request_input
 human.ask
+task.merge
+project.push
+worktree.cleanup
 ```
 
 高权限工具，例如合并、推送、删除 worktree、修改远程 Host 或读取 secret，必须额外声明
 scope。工具列表隐藏不等于权限检查，Host handler 必须在执行时再次检查。
+工具目录通过 `GET /api/v1/projects/{project_id}/tools` 提供，调用通过
+`POST /api/v1/projects/{project_id}/tools/call` 执行。Worker 不能执行 coordinator 或用户专属
+工具，跨项目资源和缺少 scope 的请求都必须拒绝。
 
 ### 11.1 项目编排和 Coordinator 调度
 

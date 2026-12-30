@@ -26,6 +26,8 @@ pub(crate) async fn hello(State(state): State<AppState>) -> Result<Json<HelloRes
             "artifact_api",
             "resumable_artifact_uploads",
             "run_chat_messages",
+            "merge_policy",
+            "project_tools",
         ],
     }))
 }
@@ -135,6 +137,8 @@ pub(crate) fn protocol_capabilities() -> Vec<String> {
         "artifact_api",
         "resumable_artifact_uploads",
         "run_chat_messages",
+        "merge_policy",
+        "project_tools",
         "websocket_events",
         "remote_commands",
         "task_dependencies",

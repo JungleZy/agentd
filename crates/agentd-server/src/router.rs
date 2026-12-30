@@ -35,6 +35,10 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/api/v1/health", get(health))
         .route("/api/v1/hello", get(hello))
         .route("/api/v1/agents/probe", get(probe_agents))
+        .route(
+            "/api/v1/tasks/{task_id}/delivery/evaluate",
+            post(evaluate_delivery),
+        )
         .route("/api/v1/pair/create", post(pair_create))
         .route("/api/v1/pair/exchange", post(pair_exchange))
         .route("/api/v1/clients/{client_id}/revoke", post(revoke_client))
@@ -116,6 +120,14 @@ pub fn router_with_state(state: AppState) -> Router {
             get(list_worktrees).post(create_worktree),
         )
         .route("/api/v1/projects/{project_id}/push", post(push_project))
+        .route(
+            "/api/v1/projects/{project_id}/tools",
+            get(list_project_tools),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/tools/call",
+            post(call_project_tool),
+        )
         .route(
             "/api/v1/worktrees/{worktree_id}/remove",
             post(remove_worktree),

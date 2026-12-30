@@ -1,5 +1,66 @@
 use super::*;
 
+#[tokio::test]
+async fn control_plane_methods_build_delivery_and_tool_requests() {
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+    use serde_json::json;
+
+    let task_id = Uuid::new_v4();
+    let project_id = Uuid::new_v4();
+    let app = Router::new()
+        .route(
+            "/api/v1/tasks/{task_id}/delivery/evaluate",
+            post(|| async { Json(json!({"protocol": 1, "applied": false})) }),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/tools",
+            get(|| async { Json(json!({"protocol": 1, "tools": []})) }),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/tools/call",
+            post(|| async { Json(json!({"protocol": 1, "response": {"ok": true}})) }),
+        );
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("listener binds");
+    let address = listener.local_addr().expect("address reads");
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let client = RemoteClient::from_metadata(
+        RemoteClientMetadata {
+            protocol: PROTOCOL_VERSION,
+            base_url: format!("http://127.0.0.1:{}/", address.port()),
+            client_id: Uuid::new_v4(),
+            host_id: Uuid::new_v4(),
+        },
+        "refresh-token",
+    )
+    .expect("remote metadata creates");
+    let evaluated = client
+        .evaluate_task_delivery(task_id, &json!({"expected_version": 1}))
+        .await
+        .expect("delivery evaluation request succeeds");
+    assert_eq!(evaluated["protocol"], 1);
+    let tools = client
+        .list_project_tools(project_id, Some("coordinator"), None)
+        .await
+        .expect("tool list request succeeds");
+    assert_eq!(tools["protocol"], 1);
+    let called = client
+        .call_project_tool(
+            project_id,
+            "authorized_user",
+            None,
+            &json!({"tool": "task.list", "project_id": project_id}),
+        )
+        .await
+        .expect("tool call request succeeds");
+    assert_eq!(called["response"]["ok"], true);
+    server.abort();
+}
+
 #[test]
 fn parses_https_invitation_and_strips_fragment() {
     let (base, token) = parse_invitation("https://example.ts.net/#bootstrap-token").unwrap();
