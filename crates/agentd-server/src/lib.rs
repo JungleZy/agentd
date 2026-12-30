@@ -51,6 +51,7 @@ use uuid::Uuid;
 
 mod artifacts;
 mod auth_http;
+mod bot_memory;
 mod commands;
 mod common;
 mod error;
@@ -67,6 +68,7 @@ mod worktrees;
 
 pub(crate) use artifacts::*;
 pub(crate) use auth_http::*;
+pub(crate) use bot_memory::*;
 pub(crate) use commands::*;
 pub(crate) use common::*;
 pub use error::ApiError;

@@ -7,7 +7,7 @@ worktree 隔离，Host 负责拥有文件、进程、凭据和 Agent session。
 
 当前实现包含：
 
-- Rust workspace
+- Rust workspace，支持 Linux `x86_64` 和 Windows `x86_64`
 - Host、Project、Bot、Task、Run、Worktree、Artifact、Message、Event 的领域模型基础
 - SQLite 持久化和迁移
 - Task 状态转移校验
@@ -25,6 +25,8 @@ worktree 隔离，Host 负责拥有文件、进程、凭据和 Agent session。
 - 项目根目录约束的文件读写、目录列表和哈希冲突检测
 - Artifact 的认证上传、下载、项目内导入和事件审计
 - 项目编排、任务依赖检查和 Coordinator Bot 调度
+- Bot Soul、主 Memory、按主题 Memory Notes 及有界搜索 API
+- `start-agent` 自动把 Bot 的 system prompt、Soul 和 Memory 注入 Agent 上下文
 - 内置 Web UI，串联项目、Bot、任务、文件浏览器、事件和远程 Host
 
 远程客户端提供 `RemoteClient::pair` 和 `RemoteClient::pair_with_scopes`。后者可以在邀请允许的
@@ -38,6 +40,11 @@ Host 上执行已批准 Task 的 Worktree 交付，并返回合并 commit。目�
 `upload_artifact_resumable_reader`，断线后通过 `resume_artifact_upload` 或
 `resume_artifact_upload_reader` 从服务端偏移继续。
 
+`RemoteClient` 还提供 `get_bot_soul`、`update_bot_soul`、`get_bot_memory`、
+`update_bot_memory`、`append_bot_memory_fact`、`list_bot_memory_notes`、
+`search_bot_memory`、`get_bot_memory_note`、`upsert_bot_memory_note` 和
+`delete_bot_memory_note`。写入请求带 `expected_version`，版本不匹配时服务返回 HTTP 409。
+
 `/api/v1/runs/{run_id}/start` 当前接收显式 command 和 args，只适合本机开发验证。正式远程
 接口应由 Agent adapter 根据 Bot 配置和权限生成命令。
 
@@ -50,6 +57,10 @@ cargo run -p agentd -- serve
 ```
 
 默认监听 `127.0.0.1:8732`，数据库位于 `$XDG_STATE_HOME/agentd/agentd.sqlite3`。
+Linux 默认使用 `$XDG_CONFIG_HOME/agentd` 和 `$XDG_STATE_HOME/agentd`，未设置时分别回退到
+`~/.config/agentd` 和 `~/.local/state/agentd`。Windows 配置优先使用 `%APPDATA%\\agentd`，状态和
+Artifact 优先使用 `%LOCALAPPDATA%\\agentd`，Artifact 在 `%LOCALAPPDATA%\\agentd\\artifacts`，
+并回退到 `%USERPROFILE%\\.agentd\\artifacts`。
 
 也可以指定数据目录和监听地址。
 
@@ -96,6 +107,15 @@ GET  /api/v1/projects
 POST /api/v1/projects
 GET  /api/v1/projects/{project_id}/bots
 POST /api/v1/projects/{project_id}/bots
+GET  /api/v1/bots/{bot_id}/soul
+PUT  /api/v1/bots/{bot_id}/soul
+GET  /api/v1/bots/{bot_id}/memory
+PUT  /api/v1/bots/{bot_id}/memory
+POST /api/v1/bots/{bot_id}/memory/facts
+GET  /api/v1/bots/{bot_id}/memory/notes?q=query&limit=50
+GET  /api/v1/bots/{bot_id}/memory/notes/{topic}
+PUT  /api/v1/bots/{bot_id}/memory/notes/{topic}
+DELETE /api/v1/bots/{bot_id}/memory/notes/{topic}
 GET  /api/v1/projects/{project_id}/tasks
 POST /api/v1/projects/{project_id}/tasks
 GET  /api/v1/projects/{project_id}/runs
@@ -151,7 +171,7 @@ POST /api/v1/artifacts/{artifact_id}/import
 WS   /api/v1/events/ws?after=0  # 需要 Bearer token
 ```
 
-`hello` 和 `connect` 的能力列表包含 `merge_policy` 与 `project_tools`。交付策略评估使用
+`hello` 和 `connect` 的能力列表包含 `merge_policy`、`project_tools` 与 `bot_memory`。交付策略评估使用
 认证客户端实际获得的 scope。项目工具调用会在 Host 侧再次校验角色、Bot 和项目归属，以及
 每个工具声明的 scope。
 
@@ -219,6 +239,16 @@ curl -X POST http://127.0.0.1:8732/api/v1/runs/<run-id>/start-agent \
 ```
 
 Custom Bot 需要在请求中提供 `command_override`。
+
+Bot Soul 和 Memory API 使用 `project:read` 读取，使用 `project:write` 写入。Soul 和主 Memory
+更新请求包含 `protocol`、`expected_version` 和 Markdown 内容。Fact 请求包含
+`protocol`、`expected_version` 和单行 `fact`，服务按当前日期前置到 `MEMORY.md`。Notes 以一到两个
+安全主题段命名，写入和删除按 Note 自身版本检查。Notes 列表不带 `q` 时返回笔记，带 `q` 时返回
+有界搜索命中，`limit` 最大为 50。
+
+`start-agent` 启动时会调用 Bot prompt context 组合逻辑，把 `system_prompt`、`SOUL.md` 和
+`MEMORY.md` 作为系统提示注入。主 Memory 最多注入 16 KiB，超出部分会带截断标记。三者都为空时
+仍发送 `None`，保持没有 Bot 上下文时的兼容行为。
 
 任务交付状态通过 `POST /api/v1/tasks/{task_id}/delivery` 更新，请求包含
 `expected_version` 和 `status`。交付状态按 `none -> proposed -> approved -> merging -> merged`

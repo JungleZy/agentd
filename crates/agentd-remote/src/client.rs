@@ -120,6 +120,214 @@ impl RemoteClient {
         Ok(value)
     }
 
+    pub async fn get_bot_soul(&self, bot_id: Uuid) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(
+                self.client
+                    .get(api_url(&self.base_url, &format!("/bots/{bot_id}/soul"))?),
+            )
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn update_bot_soul(
+        &self,
+        bot_id: Uuid,
+        expected_version: i64,
+        soul_markdown: &str,
+    ) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(
+                self.client
+                    .put(api_url(&self.base_url, &format!("/bots/{bot_id}/soul"))?),
+            )
+            .json(&json!({
+                "protocol": PROTOCOL_VERSION,
+                "expected_version": expected_version,
+                "soul_markdown": soul_markdown,
+            }))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn get_bot_memory(&self, bot_id: Uuid) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(
+                self.client
+                    .get(api_url(&self.base_url, &format!("/bots/{bot_id}/memory"))?),
+            )
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn update_bot_memory(
+        &self,
+        bot_id: Uuid,
+        expected_version: i64,
+        memory_markdown: &str,
+    ) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(
+                self.client
+                    .put(api_url(&self.base_url, &format!("/bots/{bot_id}/memory"))?),
+            )
+            .json(&json!({
+                "protocol": PROTOCOL_VERSION,
+                "expected_version": expected_version,
+                "memory_markdown": memory_markdown,
+            }))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn append_bot_memory_fact(
+        &self,
+        bot_id: Uuid,
+        expected_version: i64,
+        fact: &str,
+    ) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.post(api_url(
+                &self.base_url,
+                &format!("/bots/{bot_id}/memory/facts"),
+            )?))
+            .json(&json!({
+                "protocol": PROTOCOL_VERSION,
+                "expected_version": expected_version,
+                "fact": fact,
+            }))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn list_bot_memory_notes(&self, bot_id: Uuid) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.get(api_url(
+                &self.base_url,
+                &format!("/bots/{bot_id}/memory/notes"),
+            )?))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn search_bot_memory(
+        &self,
+        bot_id: Uuid,
+        query: &str,
+        limit: usize,
+    ) -> Result<Value, RemoteError> {
+        let mut url = api_url(&self.base_url, &format!("/bots/{bot_id}/memory/notes"))?;
+        url.query_pairs_mut()
+            .append_pair("q", query)
+            .append_pair("limit", &limit.clamp(1, 50).to_string());
+        let response = self
+            .authorized(self.client.get(url))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn get_bot_memory_note(
+        &self,
+        bot_id: Uuid,
+        topic: &str,
+    ) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(
+                self.client
+                    .get(bot_memory_note_url(&self.base_url, bot_id, topic)?),
+            )
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn upsert_bot_memory_note(
+        &self,
+        bot_id: Uuid,
+        topic: &str,
+        content: &str,
+        expected_version: Option<i64>,
+    ) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(
+                self.client
+                    .put(bot_memory_note_url(&self.base_url, bot_id, topic)?),
+            )
+            .json(&json!({
+                "protocol": PROTOCOL_VERSION,
+                "expected_version": expected_version,
+                "content": content,
+            }))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn delete_bot_memory_note(
+        &self,
+        bot_id: Uuid,
+        topic: &str,
+        expected_version: i64,
+    ) -> Result<(), RemoteError> {
+        let response = self
+            .authorized(
+                self.client
+                    .delete(bot_memory_note_url(&self.base_url, bot_id, topic)?),
+            )
+            .json(&json!({
+                "protocol": PROTOCOL_VERSION,
+                "expected_version": expected_version,
+            }))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?;
+        Ok(())
+    }
+
     pub async fn probe_agents(&self, check_version: bool) -> Result<Value, RemoteError> {
         let mut url = api_url(&self.base_url, "/agents/probe")?;
         url.query_pairs_mut().append_pair(

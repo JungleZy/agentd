@@ -33,7 +33,7 @@ Worker Bot 在独立 worktree 中执行
 - Agy
 - 用户配置的自定义 CLI
 
-第一版支持 Linux 主机和 Tailscale 远程连接。服务本身使用 HTTP 和 WebSocket，
+第一版支持 Linux `x86_64`、Windows `x86_64` 主机和 Tailscale 远程连接。服务本身使用 HTTP 和 WebSocket，
 远程网络默认由 Tailscale Serve、Tailscale 网络地址或同等安全隧道提供。
 
 ## 2. 非目标
@@ -71,6 +71,10 @@ Project 的组织边界不等于安全沙箱。文件权限仍由 Host 的操作
 
 Bot Definition 是一个长期存在的角色配置。它包括角色说明、系统提示词、Agent adapter、
 模型参数、工具权限和项目上下文。
+
+Bot Definition 还可以保存版本化的 `SOUL.md` 和 `MEMORY.md` 内容。Soul 描述稳定的行为和风格，
+Memory 保存历史上下文。Memory Notes 是按安全主题命名的独立文档，支持列表、读取、更新、删除和
+有界文本搜索。所有写入使用乐观并发版本号。
 
 ### 3.4 Bot Run
 
@@ -184,6 +188,10 @@ $XDG_STATE_HOME/agentd/
 ```
 
 如果变量未设置，默认分别使用 `~/.config/agentd` 和 `~/.local/state/agentd`。
+
+Windows 配置目录优先为 `%APPDATA%\\agentd`，状态目录优先为 `%LOCALAPPDATA%\\agentd`。Artifact
+目录优先为 `%LOCALAPPDATA%\\agentd\\artifacts`，如果 `%LOCALAPPDATA%` 不可用则回退到
+`%USERPROFILE%\\.agentd\\artifacts`。
 
 配置目录保存非敏感用户偏好。状态目录保存数据库、运行记录、会话恢复数据和文件内容。
 凭据使用操作系统密钥环时只在数据库保存引用。没有可用密钥环时使用权限为用户私有的
@@ -406,6 +414,15 @@ GET  /api/v1/events?after=0
 GET  /api/v1/agents/probe?check_version=true
 GET  /api/v1/worktrees/{worktree_id}/diff?max_bytes=262144
 POST /api/v1/tasks/{task_id}/delivery/evaluate
+GET  /api/v1/bots/{bot_id}/soul
+PUT  /api/v1/bots/{bot_id}/soul
+GET  /api/v1/bots/{bot_id}/memory
+PUT  /api/v1/bots/{bot_id}/memory
+POST /api/v1/bots/{bot_id}/memory/facts
+GET  /api/v1/bots/{bot_id}/memory/notes?q=query&limit=50
+GET  /api/v1/bots/{bot_id}/memory/notes/{topic}
+PUT  /api/v1/bots/{bot_id}/memory/notes/{topic}
+DELETE /api/v1/bots/{bot_id}/memory/notes/{topic}
 GET  /api/v1/projects/{project_id}/tools?role=authorized_user&bot_id=uuid
 POST /api/v1/projects/{project_id}/tools/call
 GET  /api/v1/projects/{project_id}/files?path=relative-dir
@@ -435,7 +452,7 @@ Worktree diff 接口需要 `project:read`，返回分支、dirty 状态、相对
 `expected_version` 原子推进 `proposed -> approved`。
 项目工具目录和调用接口分别需要 `project:read` 及工具声明的 scope。工具调用必须使用
 服务端认证得到的真实 scope，并再次校验 actor role、bot 和 project 归属。
-`hello` 和 `connect` 的能力集合增量声明 `merge_policy` 与 `project_tools`。
+`hello` 和 `connect` 的能力集合增量声明 `merge_policy`、`project_tools` 与 `bot_memory`。
 
 `pair/create` 只接受 loopback 连接，生成默认 5 分钟有效、单次使用的邀请链接。链接中的
 bootstrap token 只在 fragment 中返回。Host 只保存 token 的 SHA-256 哈希。可用
@@ -480,6 +497,12 @@ WebSocket URL。
 
 能力集合包含 `file_api` 和 `artifact_api` 时，客户端可以使用项目文件和 Artifact 接口。
 包含 `resumable_artifact_uploads` 时，客户端可以使用上传会话和分片续传接口。
+
+Bot Soul 和主 Memory 读取需要 `project:read`，写入需要 `project:write`。更新请求必须携带
+`protocol` 和 `expected_version`，服务在版本不匹配时返回 409。Fact 写入会按 Host 当前日期前置
+一条单行事实。Notes 使用一到两个安全主题段，`GET /memory/notes` 不带 `q` 返回笔记列表，带
+`q` 时搜索主 Memory 和所有 Notes，`limit` 由服务限制在 1 到 50。删除 Note 可以在查询参数或
+JSON body 中传 `expected_version`。
 
 文件 API 只接受项目根目录内的相对路径，拒绝绝对路径、`..` 穿越和符号链接。读取和写入限制
 为 8 MiB UTF-8 文本。写入、删除、复制和移动请求可以带 `expected_hash`，不匹配时返回 409。
@@ -595,8 +618,10 @@ POST /api/v1/runs/{run_id}/read
 completed、failed 或 cancelled，并写入状态事件。
 
 现阶段 `/start` 接口接收显式 command 和 args，方便验证本地执行链路。`/start-agent` 会根据
-Bot 的 agent_kind 选择 `codex`、`claude`、`opencode`、`agy` 或 Custom command，并把系统提示词
-和任务提示通过 PTY stdin 注入。远程客户端不应直接获得任意命令执行权限。
+Bot 的 agent_kind 选择 `codex`、`claude`、`opencode`、`agy` 或 Custom command，并把由
+`system_prompt`、`SOUL.md` 和 `MEMORY.md` 组合出的系统上下文以及任务提示通过 PTY stdin 注入。
+主 Memory 的注入上限为 16 KiB，三者都为空时系统提示保持 `None`。远程客户端不应直接获得任意
+命令执行权限。
 
 协调工具通过项目级 MCP 服务提供给 Agent。MCP 服务只暴露当前 Run 有权限使用的项目工具，
 不能绕过 Host 权限直接读任意文件或启动任意远程进程。

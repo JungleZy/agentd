@@ -61,6 +61,91 @@ async fn control_plane_methods_build_delivery_and_tool_requests() {
     server.abort();
 }
 
+#[tokio::test]
+async fn bot_memory_methods_round_trip_through_server() {
+    let database =
+        std::sync::Arc::new(agentd_storage::Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("remote-memory".to_string(), "/tmp".to_string())
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            serde_json::from_value(serde_json::json!("custom")).expect("agent kind parses"),
+            "system".to_string(),
+        )
+        .expect("bot creates");
+    let scopes = vec!["project:read".to_string(), "project:write".to_string()];
+    let (_, bootstrap_token) = database
+        .create_pairing_grant(
+            "remote-memory".to_string(),
+            &scopes,
+            chrono::Utc::now() + chrono::Duration::minutes(5),
+        )
+        .expect("grant creates");
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("listener binds");
+    let address = listener.local_addr().expect("address reads");
+    let app = agentd_server::router(database.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let invitation = format!("http://127.0.0.1:{}#{bootstrap_token}", address.port());
+    let client = RemoteClient::pair_with_scopes(&invitation, "remote-memory", &scopes)
+        .await
+        .expect("pairing succeeds");
+
+    let soul = client.get_bot_soul(bot.id).await.expect("soul reads");
+    assert_eq!(soul["version"], 1);
+    let soul = client
+        .update_bot_soul(bot.id, 1, "# Soul")
+        .await
+        .expect("soul updates");
+    assert_eq!(soul["version"], 2);
+    let memory = client
+        .update_bot_memory(bot.id, 2, "# Memory\n\nneedle")
+        .await
+        .expect("memory updates");
+    assert_eq!(memory["version"], 3);
+    let memory = client
+        .append_bot_memory_fact(bot.id, 3, "fact")
+        .await
+        .expect("fact appends");
+    assert_eq!(memory["version"], 4);
+
+    let note = client
+        .upsert_bot_memory_note(bot.id, "Journal/Today", "needle note", None)
+        .await
+        .expect("note creates");
+    assert_eq!(note["note"]["topic"], "journal/today");
+    let notes = client
+        .list_bot_memory_notes(bot.id)
+        .await
+        .expect("notes list");
+    assert_eq!(notes["notes"].as_array().map(Vec::len), Some(1));
+    let hits = client
+        .search_bot_memory(bot.id, "needle", 1)
+        .await
+        .expect("memory searches");
+    assert_eq!(hits["hits"].as_array().map(Vec::len), Some(1));
+    let note = client
+        .get_bot_memory_note(bot.id, "journal/today")
+        .await
+        .expect("note reads");
+    assert_eq!(note["note"]["version"], 1);
+    client
+        .upsert_bot_memory_note(bot.id, "journal/today", "changed", Some(1))
+        .await
+        .expect("note updates");
+    client
+        .delete_bot_memory_note(bot.id, "journal/today", 2)
+        .await
+        .expect("note deletes");
+
+    server.abort();
+}
+
 #[test]
 fn parses_https_invitation_and_strips_fragment() {
     let (base, token) = parse_invitation("https://example.ts.net/#bootstrap-token").unwrap();

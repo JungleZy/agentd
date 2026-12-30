@@ -1,6 +1,6 @@
 use agentd_domain::{
-    AgentKind, Artifact, BotId, BotRun, DomainEvent, Host, Message, Project, ProjectId, Task,
-    Worktree, WorktreeId,
+    AgentKind, Artifact, BotId, BotMemoryNote, BotMemorySearchHit, BotRun, DomainEvent, Host,
+    Message, Project, ProjectId, Task, Worktree, WorktreeId,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -165,6 +165,87 @@ pub struct ProjectToolCallResponseDto {
     pub protocol: u32,
     pub project_id: ProjectId,
     pub result: Value,
+}
+
+fn default_protocol() -> u32 {
+    crate::PROTOCOL_VERSION
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateBotSoulRequestDto {
+    #[serde(default = "default_protocol")]
+    pub protocol: u32,
+    pub expected_version: i64,
+    pub soul_markdown: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BotSoulResponseDto {
+    pub protocol: u32,
+    pub bot_id: BotId,
+    pub soul_markdown: String,
+    pub version: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateBotMemoryRequestDto {
+    #[serde(default = "default_protocol")]
+    pub protocol: u32,
+    pub expected_version: i64,
+    pub memory_markdown: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BotMemoryResponseDto {
+    pub protocol: u32,
+    pub bot_id: BotId,
+    pub memory_markdown: String,
+    pub version: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AppendBotMemoryFactRequestDto {
+    #[serde(default = "default_protocol")]
+    pub protocol: u32,
+    pub expected_version: i64,
+    pub fact: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BotMemoryNotesResponseDto {
+    pub protocol: u32,
+    pub bot_id: BotId,
+    pub notes: Vec<BotMemoryNote>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BotMemorySearchResponseDto {
+    pub protocol: u32,
+    pub bot_id: BotId,
+    pub query: String,
+    pub limit: usize,
+    pub hits: Vec<BotMemorySearchHit>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BotMemoryNoteResponseDto {
+    pub protocol: u32,
+    pub note: BotMemoryNote,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpsertBotMemoryNoteRequestDto {
+    #[serde(default = "default_protocol")]
+    pub protocol: u32,
+    pub expected_version: Option<i64>,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DeleteBotMemoryNoteRequestDto {
+    #[serde(default = "default_protocol")]
+    pub protocol: u32,
+    pub expected_version: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -103,13 +103,10 @@ pub(crate) async fn atomic_write_file(path: &FsPath, content: &[u8]) -> Result<(
             .map_err(WorktreeError::Io)?;
         file.write_all(content).await.map_err(WorktreeError::Io)?;
         file.sync_all().await.map_err(WorktreeError::Io)?;
-        tokio::fs::rename(&temporary, path)
+        replace_file(&temporary, path)
             .await
             .map_err(WorktreeError::Io)?;
-        let directory = tokio::fs::File::open(parent)
-            .await
-            .map_err(WorktreeError::Io)?;
-        directory.sync_all().await.map_err(WorktreeError::Io)?;
+        sync_directory(parent).await?;
         Ok::<(), WorktreeError>(())
     }
     .await;
@@ -117,6 +114,47 @@ pub(crate) async fn atomic_write_file(path: &FsPath, content: &[u8]) -> Result<(
         let _ = tokio::fs::remove_file(&temporary).await;
     }
     result.map_err(ApiError::Worktree)
+}
+
+#[cfg(unix)]
+async fn sync_directory(path: &FsPath) -> Result<(), WorktreeError> {
+    let directory = tokio::fs::File::open(path)
+        .await
+        .map_err(WorktreeError::Io)?;
+    directory.sync_all().await.map_err(WorktreeError::Io)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn sync_directory(_path: &FsPath) -> Result<(), WorktreeError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn replace_file(source: &FsPath, destination: &FsPath) -> Result<(), std::io::Error> {
+    tokio::fs::rename(source, destination).await
+}
+
+#[cfg(windows)]
+async fn replace_file(source: &FsPath, destination: &FsPath) -> Result<(), std::io::Error> {
+    match tokio::fs::rename(source, destination).await {
+        Ok(()) => Ok(()),
+        Err(initial)
+            if matches!(
+                initial.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && tokio::fs::try_exists(destination).await? =>
+        {
+            tokio::fs::remove_file(destination).await?;
+            tokio::fs::rename(source, destination).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+async fn replace_file(source: &FsPath, destination: &FsPath) -> Result<(), std::io::Error> {
+    tokio::fs::rename(source, destination).await
 }
 
 pub(crate) async fn list_artifacts(
