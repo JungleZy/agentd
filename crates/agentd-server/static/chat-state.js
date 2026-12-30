@@ -12,6 +12,19 @@
     { kind: 'agy', displayName: 'Agy' },
     { kind: 'custom', displayName: 'Custom' },
   ]);
+  const MERGE_POLICY_LABELS = Object.freeze({
+    manual: '手动',
+    auto_after_tests: '测试通过后自动',
+    auto_after_review: '审阅通过后自动',
+    coordinator_decides: 'Coordinator 决定',
+  });
+  const MERGE_DECISION_LABELS = Object.freeze({
+    approve: '批准',
+    wait_for_manual_approval: '等待手动批准',
+    wait_for_tests: '等待测试通过',
+    wait_for_review: '等待审阅批准',
+    wait_for_coordinator: '等待 Coordinator 决定',
+  });
   const ADAPTER_STATUS_LABELS = Object.freeze({
     available: '可用',
     available_unverified: '可用，未验证版本',
@@ -20,6 +33,43 @@
     missing_command_override: '缺少命令覆盖',
     invalid_command: '命令无效',
   });
+
+  function formatMergePolicy(policy) {
+    const value = String(policy || '').trim().toLowerCase();
+    return MERGE_POLICY_LABELS[value] || (value ? `未知策略（${value}）` : '未选择策略');
+  }
+
+  function formatMergeDecision(decision) {
+    if (decision && typeof decision === 'object' && decision.deny) {
+      const reason = String(decision.deny.reason || '').trim();
+      return reason ? `拒绝：${reason}` : '拒绝';
+    }
+    const value = String(decision || '').trim().toLowerCase();
+    return MERGE_DECISION_LABELS[value] || (value ? `未知决策（${value}）` : '未评估');
+  }
+
+  function formatMergeEvaluation(response) {
+    const effectivePolicy = String(response?.effective_policy || '').trim().toLowerCase();
+    const decision = response?.decision;
+    return {
+      effectivePolicy,
+      effectivePolicyLabel: formatMergePolicy(effectivePolicy),
+      decision,
+      decisionLabel: formatMergeDecision(decision),
+      applied: Boolean(response?.applied),
+    };
+  }
+
+  function formatProjectToolsSummary(response) {
+    const tools = Array.isArray(response?.tools) ? response.tools : Array.isArray(response) ? response : [];
+    const highPrivilege = tools.filter((tool) => Boolean(tool?.high_privilege)).length;
+    const scopes = [...new Set(tools.flatMap((tool) => Array.isArray(tool?.required_scopes) ? tool.required_scopes : []))].sort();
+    const scopeSummary = scopes.length ? ` · scope ${scopes.join(', ')}` : '';
+    return `工具 ${tools.length} 个 · 高权限 ${highPrivilege} 个${scopeSummary}`;
+  }
+
+  // Short alias for callers that render a compact Tools & Scope summary.
+  const formatToolsSummary = formatProjectToolsSummary;
 
   function clampLimit(value) {
     const number = Number(value);
@@ -171,6 +221,16 @@
       activeFilePath: null,
       activeFileHash: null,
       selectedFilePaths: new Set(),
+      projectTools: [],
+      toolsProjectId: null,
+      toolsHostId: null,
+      toolsLoading: false,
+      toolsError: '',
+      toolsRequest: nonNegativeInteger(previous.toolsRequest) + 1,
+      mergeEvaluations: {},
+      mergeEvaluationLoading: {},
+      mergePolicySelections: {},
+      mergeEvaluationRequest: nonNegativeInteger(previous.mergeEvaluationRequest) + 1,
     };
   }
 
@@ -194,6 +254,8 @@
   return {
     DEFAULT_LIMIT,
     MAX_LIMIT,
+    MERGE_POLICY_LABELS,
+    MERGE_DECISION_LABELS,
     ADAPTER_DEFINITIONS,
     ADAPTER_STATUS_LABELS,
     buildMessageQuery,
@@ -201,6 +263,11 @@
     unreadLabel,
     preserveScrollAfterPrepend,
     adapterStatusLabel,
+    formatMergePolicy,
+    formatMergeDecision,
+    formatMergeEvaluation,
+    formatProjectToolsSummary,
+    formatToolsSummary,
     formatAdapterProbe,
     worktreeDiffTotals,
     formatWorktreeDiffFileStats,

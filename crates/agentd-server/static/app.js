@@ -49,6 +49,16 @@
     activeFilePath: null,
     activeFileHash: null,
     selectedFilePaths: new Set(),
+    projectTools: [],
+    toolsProjectId: null,
+    toolsHostId: null,
+    toolsLoading: false,
+    toolsError: '',
+    toolsRequest: 0,
+    mergeEvaluations: {},
+    mergeEvaluationLoading: {},
+    mergePolicySelections: {},
+    mergeEvaluationRequest: 0,
     launchWarnings: [],
     launchWarningRunId: null,
     diffHostId: null,
@@ -300,6 +310,137 @@
     return state.data?.projects?.find((project) => project.id === state.activeProjectId) || state.data?.projects?.[0] || null;
   }
 
+  function clearProjectScopedState() {
+    state.projectTools = [];
+    state.toolsProjectId = null;
+    state.toolsHostId = null;
+    state.toolsLoading = false;
+    state.toolsError = '';
+    state.toolsRequest = Number(state.toolsRequest || 0) + 1;
+    state.mergeEvaluations = {};
+    state.mergeEvaluationLoading = {};
+    state.mergePolicySelections = {};
+    state.mergeEvaluationRequest = Number(state.mergeEvaluationRequest || 0) + 1;
+    renderProjectTools();
+  }
+
+  function renderProjectTools() {
+    const status = $('project-tools-state');
+    const list = $('project-tools-list');
+    if (!status || !list) return;
+    const project = selectedProject();
+    const host = activeHost();
+    clearElement(list);
+    status.className = 'status-pill';
+    if (!project || !host) {
+      status.textContent = '未选择项目';
+      return;
+    }
+    if (state.toolsLoading && state.toolsProjectId === project.id && state.toolsHostId === host.id) {
+      status.textContent = '加载中…';
+      const loading = document.createElement('p');
+      loading.className = 'no-data';
+      loading.textContent = '正在加载当前客户端可见的控制工具。';
+      list.appendChild(loading);
+      return;
+    }
+    if (state.toolsProjectId !== project.id || state.toolsHostId !== host.id) {
+      status.textContent = '未加载';
+      const empty = document.createElement('p');
+      empty.className = 'no-data';
+      empty.textContent = '选择项目后加载工具目录。';
+      list.appendChild(empty);
+      return;
+    }
+    if (state.toolsError) {
+      status.className = 'status-pill error';
+      status.textContent = '加载失败';
+      const error = document.createElement('p');
+      error.className = 'no-data';
+      error.textContent = `工具目录加载失败：${state.toolsError}`;
+      list.appendChild(error);
+      return;
+    }
+    const tools = Array.isArray(state.projectTools) ? state.projectTools : [];
+    const formatter = chatStateApi().formatProjectToolsSummary || chatStateApi().formatToolsSummary;
+    status.textContent = formatter ? formatter({ tools }) : `工具 ${tools.length} 个`;
+    if (!tools.length) {
+      const empty = document.createElement('p');
+      empty.className = 'no-data';
+      empty.textContent = '当前客户端没有可见的控制工具。';
+      list.appendChild(empty);
+      return;
+    }
+    tools.forEach((tool) => {
+      const card = document.createElement('article');
+      card.className = 'project-tool-card';
+      const heading = document.createElement('div');
+      heading.className = 'project-tool-card-heading';
+      const name = document.createElement('strong');
+      name.textContent = String(tool?.name || '未命名工具');
+      heading.appendChild(name);
+      if (tool?.high_privilege) {
+        const badge = document.createElement('span');
+        badge.className = 'tool-privilege-badge';
+        badge.textContent = '高权限';
+        heading.appendChild(badge);
+      }
+      card.appendChild(heading);
+      const description = document.createElement('p');
+      description.className = 'project-tool-description';
+      description.textContent = String(tool?.description || '没有描述');
+      card.appendChild(description);
+      const scopes = document.createElement('div');
+      scopes.className = 'project-tool-scopes';
+      const requiredScopes = Array.isArray(tool?.required_scopes) ? tool.required_scopes : [];
+      scopes.textContent = `所需 scope：${requiredScopes.length ? requiredScopes.join(', ') : '无'}`;
+      card.appendChild(scopes);
+      if (tool?.requires_coordinator_or_user) {
+        const role = document.createElement('div');
+        role.className = 'project-tool-role';
+        role.textContent = '需要 Coordinator 或授权用户';
+        card.appendChild(role);
+      }
+      list.appendChild(card);
+    });
+  }
+
+  async function loadProjectTools(project = selectedProject()) {
+    const host = activeHost();
+    if (!project || !host) {
+      renderProjectTools();
+      return;
+    }
+    if (state.toolsProjectId === project.id && state.toolsHostId === host.id
+      && !state.toolsLoading && (Array.isArray(state.projectTools) || state.toolsError)) {
+      renderProjectTools();
+      return;
+    }
+    const requestId = Number(state.toolsRequest || 0) + 1;
+    state.toolsRequest = requestId;
+    state.toolsProjectId = project.id;
+    state.toolsHostId = host.id;
+    state.toolsLoading = true;
+    state.toolsError = '';
+    state.projectTools = [];
+    renderProjectTools();
+    try {
+      const response = await request(host, `/projects/${encodeURIComponent(project.id)}/tools`);
+      if (state.toolsRequest !== requestId || activeHost()?.id !== host.id || selectedProject()?.id !== project.id) return;
+      state.projectTools = Array.isArray(response?.tools) ? response.tools : [];
+      state.toolsError = '';
+    } catch (error) {
+      if (state.toolsRequest !== requestId || activeHost()?.id !== host.id || selectedProject()?.id !== project.id) return;
+      state.projectTools = [];
+      state.toolsError = error?.message || '未知错误';
+    } finally {
+      if (state.toolsRequest === requestId) {
+        state.toolsLoading = false;
+        renderProjectTools();
+      }
+    }
+  }
+
   function renderProjects() {
     const projects = state.data?.projects || [];
     const select = $('project-select');
@@ -316,7 +457,10 @@
   }
 
   function selectProject(projectId) {
-    if (state.activeProjectId !== projectId) clearWorktreeDiff();
+    if (state.activeProjectId !== projectId) {
+      clearWorktreeDiff();
+      clearProjectScopedState();
+    }
     state.activeProjectId = projectId;
     saveState();
     renderProjects();
@@ -337,6 +481,8 @@
     renderArtifacts(project, tasks);
     renderEvents();
     renderAdapterProbe();
+    renderProjectTools();
+    loadProjectTools(project);
     if (state.filesProjectId !== project.id) {
       state.filesProjectId = project.id;
       state.filesPath = '';
@@ -540,11 +686,45 @@
     } catch (error) { showNotice(`文件删除失败：${error.message}`, true); }
   }
 
+  function mergeEvaluationControls(task) {
+    const eligible = ['review', 'completed'].includes(task.status) && task.delivery_status === 'proposed';
+    if (!eligible) return '';
+    const taskId = escapeHtml(task.id);
+    const selectedPolicy = state.mergePolicySelections?.[task.id] || 'manual';
+    const response = state.mergeEvaluations?.[task.id];
+    const loading = Boolean(state.mergeEvaluationLoading?.[task.id]);
+    const formatter = chatStateApi().formatMergeEvaluation;
+    const formatted = response && formatter ? formatter(response) : null;
+    const decisionValue = typeof formatted?.decision === 'string' ? formatted.decision : formatted?.decision?.deny ? 'deny' : '';
+    const result = formatted
+      ? `<div class="merge-evaluation-result" data-merge-result="${taskId}"><span>effective_policy：${escapeHtml(formatted.effectivePolicy || 'unknown')} · ${escapeHtml(formatted.effectivePolicyLabel)}</span><span>decision：${escapeHtml(decisionValue || 'unknown')} · ${escapeHtml(formatted.decisionLabel)}</span>${formatted.applied ? '<span class="merge-applied">applied：true · 已推进为 approved</span>' : '<span>applied：false</span>'}</div>`
+      : '';
+    const policies = [
+      ['manual', 'manual · 手动'],
+      ['auto_after_tests', 'auto_after_tests · 测试通过后自动'],
+      ['auto_after_review', 'auto_after_review · 审阅通过后自动'],
+      ['coordinator_decides', 'coordinator_decides · Coordinator 决定'],
+    ];
+    const options = policies.map(([value, label]) => `<option value="${value}" ${selectedPolicy === value ? 'selected' : ''}>${label}</option>`).join('');
+    return `<div class="merge-evaluation" data-merge-form="${taskId}">
+      <div class="merge-evaluation-heading"><strong>交付策略评估</strong><span class="muted">仅限 review / completed 且 delivery 为 proposed</span></div>
+      <label class="merge-policy-field">策略<select id="merge-policy-${taskId}" data-merge-policy="${taskId}">${options}</select></label>
+      <div class="merge-condition-grid">
+        <label><input type="checkbox" data-merge-condition="tests_passed" data-merge-task-id="${taskId}" />tests_passed</label>
+        <label><input type="checkbox" data-merge-condition="review_approved" data-merge-task-id="${taskId}" />review_approved</label>
+        <label><input type="checkbox" data-merge-condition="coordinator_recommends_approval" data-merge-task-id="${taskId}" />coordinator_recommends_approval</label>
+        <label><input type="checkbox" data-merge-condition="apply_if_approved" data-merge-task-id="${taskId}" />apply_if_approved</label>
+      </div>
+      <button class="button primary small" data-action="evaluate-delivery" data-id="${taskId}" ${loading ? 'disabled' : ''}>${loading ? '评估中…' : '评估策略'}</button>
+      ${result}
+    </div>`;
+  }
+
   function renderTask(task) {
     const bot = (state.data.bots || []).find((item) => item.id === task.assignee_bot_id);
     const workflowNext = { backlog: 'ready', ready: 'dispatching', running: 'review', review: 'completed', failed: 'ready', completed: 'archived' }[task.status];
     const deliveryNext = { none: 'proposed', proposed: 'approved', merge_failed: 'merging' }[task.delivery_status];
-    return `<article class="task-row"><div class="task-row-main"><strong>${escapeHtml(task.title)}</strong><small>${escapeHtml(task.description || '没有描述')} · ${bot ? `分配给 ${escapeHtml(bot.name)}` : '未分配'}</small></div><div class="task-row-actions"><span class="task-status ${escapeHtml(task.status)}">${escapeHtml(task.status)}</span><span class="delivery-status ${escapeHtml(task.delivery_status)}">${escapeHtml(task.delivery_status)}</span>${workflowNext ? `<button class="button ghost small" data-action="task-status" data-id="${escapeHtml(task.id)}" data-next="${workflowNext}">${escapeHtml(workflowNext)}</button>` : ''}${deliveryNext ? `<button class="button ghost small" data-action="delivery-status" data-id="${escapeHtml(task.id)}" data-next="${deliveryNext}">${escapeHtml(deliveryNext)}</button>` : ''}</div></article>`;
+    return `<article class="task-row" data-task-id="${escapeHtml(task.id)}"><div class="task-row-main"><strong>${escapeHtml(task.title)}</strong><small>${escapeHtml(task.description || '没有描述')} · ${bot ? `分配给 ${escapeHtml(bot.name)}` : '未分配'}</small>${mergeEvaluationControls(task)}</div><div class="task-row-actions"><span class="task-status ${escapeHtml(task.status)}">${escapeHtml(task.status)}</span><span class="delivery-status ${escapeHtml(task.delivery_status)}">${escapeHtml(task.delivery_status)}</span>${workflowNext ? `<button class="button ghost small" data-action="task-status" data-id="${escapeHtml(task.id)}" data-next="${workflowNext}">${escapeHtml(workflowNext)}</button>` : ''}${deliveryNext ? `<button class="button ghost small" data-action="delivery-status" data-id="${escapeHtml(task.id)}" data-next="${deliveryNext}">${escapeHtml(deliveryNext)}</button>` : ''}</div></article>`;
   }
 
   function renderEvents() {
@@ -903,6 +1083,7 @@
       state.data = null;
       state.hello = null;
       clearAdapterProbe('正在切换 Host，等待新的适配器探测结果。');
+      clearProjectScopedState();
     }
     state.hostLoadRequest += 1;
     closeEventStream();
@@ -912,6 +1093,7 @@
     saveState();
     renderHostSummary();
     renderProjects();
+    renderProjectTools();
     renderWorktreeDiff();
     await loadHost();
   }
@@ -940,11 +1122,13 @@
         state.activeProjectId = null;
         state.data = null;
         state.hello = null;
+        clearProjectScopedState();
       }
       state.hostLoadRequest += 1;
       clearChat('选择一个 Run，开始和 Agent 对话。');
       clearAdapterProbe('正在切换 Host，等待新的适配器探测结果。');
       renderHostSummary();
+      renderProjectTools();
       renderWorktreeDiff();
     }
     saveState();
@@ -1548,6 +1732,57 @@
     } catch (error) { showNotice(error.message, true); }
   }
 
+  async function evaluateDelivery(id) {
+    const task = state.data?.tasks?.find((item) => item.id === id);
+    const project = selectedProject();
+    const host = activeHost();
+    const form = [...document.querySelectorAll('[data-merge-form]')].find((element) => element.dataset.mergeForm === String(id));
+    if (!task || !project || !host || !form) return;
+    const policyField = form.querySelector('[data-merge-policy]');
+    const readCondition = (name) => Boolean(form.querySelector(`[data-merge-condition="${name}"]`)?.checked);
+    const policy = policyField?.value || 'manual';
+    const requestId = Number(state.mergeEvaluationRequest || 0) + 1;
+    state.mergeEvaluationRequest = requestId;
+    state.mergePolicySelections[id] = policy;
+    state.mergeEvaluationLoading[id] = true;
+    renderWorkspace(project);
+    const isCurrent = () => state.mergeEvaluationRequest === requestId
+      && activeHost()?.id === host.id
+      && selectedProject()?.id === project.id;
+    try {
+      const response = await request(host, `/tasks/${encodeURIComponent(id)}/delivery/evaluate`, {
+        method: 'POST',
+        body: JSON.stringify({
+          expected_version: task.version,
+          project_policy: policy,
+          task_policy_override: null,
+          tests_passed: readCondition('tests_passed'),
+          review_approved: readCondition('review_approved'),
+          coordinator_recommends_approval: readCondition('coordinator_recommends_approval'),
+          actor_role: 'authorized_user',
+          apply_if_approved: readCondition('apply_if_approved'),
+        }),
+      });
+      if (!isCurrent()) return;
+      state.mergeEvaluations[id] = response;
+      if (response?.task && Array.isArray(state.data?.tasks)) {
+        state.data.tasks = state.data.tasks.map((item) => item.id === id ? response.task : item);
+      }
+      const formatted = chatStateApi().formatMergeEvaluation?.(response);
+      await loadHost();
+      if (!isCurrent()) return;
+      if (formatted?.applied) showNotice('策略评估已批准，任务交付状态已原子推进为 approved');
+      else showNotice(`策略评估完成：${formatted?.decisionLabel || '已返回结果'}`);
+    } catch (error) {
+      if (isCurrent()) showNotice(`策略评估失败：${error.message}`, true);
+    } finally {
+      if (!isCurrent()) return;
+      delete state.mergeEvaluationLoading[id];
+      const currentProject = selectedProject();
+      if (currentProject) renderWorkspace(currentProject);
+    }
+  }
+
   async function addHost(event) {
     event.preventDefault();
     const form = event.currentTarget;
@@ -1633,7 +1868,12 @@
     $('file-delete-button').addEventListener('click', deleteProjectFile);
     $('host-form').addEventListener('submit', addHost);
     $('invite-button').addEventListener('click', createInvitation);
-    $('tasks-list').addEventListener('click', (event) => { const button = event.target.closest('[data-action]'); if (button) transitionTask(button.dataset.id, button.dataset.next, button.dataset.action === 'delivery-status'); });
+    $('tasks-list').addEventListener('click', (event) => {
+      const button = event.target.closest('[data-action]');
+      if (!button) return;
+      if (button.dataset.action === 'evaluate-delivery') evaluateDelivery(button.dataset.id);
+      else transitionTask(button.dataset.id, button.dataset.next, button.dataset.action === 'delivery-status');
+    });
     $('worktrees-list').addEventListener('click', (event) => { const button = event.target.closest('[data-action]'); if (!button) return; if (button.dataset.action === 'worktree-status') inspectWorktree(button.dataset.id); if (button.dataset.action === 'worktree-diff') loadWorktreeDiff(button.dataset.id); if (button.dataset.action === 'cleanup-worktree') cleanupWorktree(button.dataset.id, button.dataset.force === 'true'); });
     $('worktree-diff-refresh-button').addEventListener('click', refreshWorktreeDiff);
     $('worktree-diff-close-button').addEventListener('click', clearWorktreeDiff);

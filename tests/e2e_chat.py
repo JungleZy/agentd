@@ -305,6 +305,18 @@ def main():
         run_id = http_json(f"{base}/api/v1/projects/{project_id}/runs", "POST", {
             "task_id": task["id"], "bot_id": bot_id,
         }, token)[1]["run"]["id"]
+        policy_task = http_json(f"{base}/api/v1/projects/{project_id}/tasks", "POST", {
+            "title": "Delivery policy browser test",
+            "description": "exercise delivery policy evaluation from the Web UI",
+            "assignee_bot_id": bot_id,
+        }, token)[1]["task"]
+        for next_status in ("ready", "dispatching", "running", "review"):
+            policy_task = http_json(f"{base}/api/v1/tasks/{policy_task['id']}/transition", "POST", {
+                "expected_version": policy_task["version"], "status": next_status,
+            }, token)[1]["task"]
+        policy_task = http_json(f"{base}/api/v1/tasks/{policy_task['id']}/delivery", "POST", {
+            "expected_version": policy_task["version"], "status": "proposed",
+        }, token)[1]["task"]
         command = "for i in $(seq 1 60); do printf 'needle-%s\\n' \"$i\"; sleep .04; done"
         http_json(f"{base}/api/v1/runs/{run_id}/start", "POST", {
             "command": "sh", "args": ["-c", command],
@@ -337,6 +349,40 @@ def main():
         wait_for(
             lambda: "e2e-review" in (devtools.evaluate("document.querySelector('#worktrees-list').textContent") or ""),
             description="modified worktree rendered in Web UI",
+        )
+        devtools.evaluate("document.querySelector('#project-tools-panel').open = true")
+        wait_for(
+            lambda: "task.list" in (devtools.evaluate("document.querySelector('#project-tools-list').textContent") or ""),
+            description="project control tools rendered in Web UI",
+        )
+        tools_text = devtools.evaluate("document.querySelector('#project-tools-list').textContent") or ""
+        assert "task.list" in tools_text, tools_text
+        assert "所需 scope" in tools_text, tools_text
+        assert "高权限" in tools_text, tools_text
+        policy_task_id = policy_task["id"]
+        wait_for(
+            lambda: policy_task["title"] in (devtools.evaluate("document.querySelector('#tasks-list').textContent") or ""),
+            description="proposed delivery task rendered in Web UI",
+        )
+        policy_id_json = json.dumps(policy_task_id)
+        devtools.evaluate(f"""(() => {{
+            const taskId = {policy_id_json};
+            const policy = document.querySelector('[data-merge-policy=\"' + taskId + '\"]');
+            policy.value = 'auto_after_tests';
+            document.querySelector('[data-merge-condition=\"tests_passed\"][data-merge-task-id=\"' + taskId + '\"]').checked = true;
+            document.querySelector('[data-merge-condition=\"apply_if_approved\"][data-merge-task-id=\"' + taskId + '\"]').checked = true;
+            document.querySelector('[data-action=\"evaluate-delivery\"][data-id=\"' + taskId + '\"]').click();
+        }})()""")
+        wait_for(
+            lambda: next(
+                (item for item in http_json(f"{base}/api/v1/snapshot", token=token)[1]["tasks"] if item["id"] == policy_task_id),
+                {},
+            ).get("delivery_status") == "approved",
+            description="delivery policy evaluation atomically approves task",
+        )
+        wait_for(
+            lambda: "approved" in (devtools.evaluate(f"document.querySelector('[data-task-id=\"{policy_task_id}\"]')?.textContent || ''") or ""),
+            description="approved delivery status refreshed in Web UI",
         )
         devtools.evaluate("document.querySelector('[data-action=\"worktree-diff\"]')?.click()")
         wait_for(

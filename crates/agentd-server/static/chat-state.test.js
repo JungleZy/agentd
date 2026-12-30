@@ -151,3 +151,62 @@ test('formats host restart recovery event reasons', () => {
   assert.equal(chatState.formatEventReason({ payload: { reason: 'manual_retry' } }), 'reason: manual_retry');
   assert.equal(chatState.formatEventReason({ payload: {} }), '');
 });
+
+test('formats delivery policy decisions for safe UI rendering', () => {
+  assert.equal(chatState.formatMergePolicy('auto_after_tests'), '测试通过后自动');
+  assert.equal(chatState.formatMergeDecision('wait_for_tests'), '等待测试通过');
+  assert.equal(
+    chatState.formatMergeDecision({ deny: { reason: '<unsafe reason>' } }),
+    '拒绝：<unsafe reason>',
+  );
+  assert.deepEqual(chatState.formatMergeEvaluation({
+    effective_policy: 'auto_after_tests',
+    decision: 'approve',
+    applied: true,
+  }), {
+    effectivePolicy: 'auto_after_tests',
+    effectivePolicyLabel: '测试通过后自动',
+    decision: 'approve',
+    decisionLabel: '批准',
+    applied: true,
+  });
+});
+
+test('formats a project tools directory summary with unique scopes', () => {
+  assert.equal(
+    chatState.formatProjectToolsSummary({
+      tools: [
+        { name: 'task.list', required_scopes: ['project:read'], high_privilege: false },
+        { name: 'task.merge', required_scopes: ['task:write', 'project:read'], high_privilege: true },
+      ],
+    }),
+    '工具 2 个 · 高权限 1 个 · scope project:read, task:write',
+  );
+});
+
+test('clears project tools and delivery evaluation state when changing host', () => {
+  const cleared = chatState.clearHostScopedState({
+    activeHostId: 'local',
+    projectTools: [{ name: 'stale.tool' }],
+    toolsProjectId: 'stale-project',
+    toolsHostId: 'local',
+    toolsLoading: true,
+    toolsError: 'stale error',
+    toolsRequest: 4,
+    mergeEvaluations: { task: { applied: true } },
+    mergeEvaluationLoading: { task: true },
+    mergePolicySelections: { task: 'auto_after_tests' },
+    mergeEvaluationRequest: 7,
+  }, 'remote');
+  assert.equal(cleared.activeHostId, 'remote');
+  assert.deepEqual(cleared.projectTools, []);
+  assert.equal(cleared.toolsProjectId, null);
+  assert.equal(cleared.toolsHostId, null);
+  assert.equal(cleared.toolsLoading, false);
+  assert.equal(cleared.toolsError, '');
+  assert.equal(cleared.toolsRequest, 5);
+  assert.deepEqual(cleared.mergeEvaluations, {});
+  assert.deepEqual(cleared.mergeEvaluationLoading, {});
+  assert.deepEqual(cleared.mergePolicySelections, {});
+  assert.equal(cleared.mergeEvaluationRequest, 8);
+});
