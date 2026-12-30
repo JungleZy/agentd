@@ -1,14 +1,12 @@
 use anyhow::Result;
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
-
 mod cli;
+mod commands;
 mod paths;
+mod project_config;
 mod runtime;
 mod signals;
-
-use cli::{Cli, Command};
-
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -17,8 +15,7 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|_| "agentd=info,tower_http=info".into()),
         )
         .init();
-
-    match Cli::parse().command {
-        Command::Serve { bind, data_dir } => runtime::serve_command(bind, data_dir).await,
-    }
+    commands::dispatch(cli::Cli::parse().command).await
 }
+#[cfg(test)]
+mod tests;

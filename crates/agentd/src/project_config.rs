@@ -1,0 +1,186 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, Clone)]
+pub struct BotConfig {
+    pub role: String,
+    pub role_markdown: String,
+    pub memory_markdown: Option<String>,
+}
+#[derive(Debug, Clone)]
+pub struct ProjectConfig {
+    pub root: PathBuf,
+    pub values: Vec<(String, String)>,
+    pub bots: Vec<BotConfig>,
+}
+const SENSITIVE: &[&str] = &[
+    "token",
+    "secret",
+    "password",
+    "api_key",
+    "private_key",
+    "credential",
+    "pairing_token",
+];
+
+fn reject_symlink(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => Err(format!(
+            "symbolic links are not allowed: {}",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(format!("missing path: {}", path.display()))
+        }
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+fn inside(root: &Path, path: &Path) -> Result<PathBuf, String> {
+    reject_symlink(path)?;
+    let c = fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !c.starts_with(root) {
+        return Err("path outside project root".into());
+    }
+    Ok(c)
+}
+fn strip_comment(line: &str) -> &str {
+    let mut quoted = false;
+    let mut escaped = false;
+    for (i, ch) in line.char_indices() {
+        if ch == '"' && !escaped {
+            quoted = !quoted;
+        }
+        if ch == '#' && !quoted {
+            return &line[..i];
+        }
+        escaped = ch == '\\' && !escaped;
+        if ch != '\\' {
+            escaped = false;
+        }
+    }
+    line
+}
+fn parse(path: &Path) -> Result<Vec<(String, String)>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut section = String::new();
+    let mut out = Vec::new();
+    for (n, raw) in text.lines().enumerate() {
+        let line = strip_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            if !line.ends_with(']') || line.len() <= 2 {
+                return Err(format!("{}:{}: invalid section", path.display(), n + 1));
+            }
+            section = line[1..line.len() - 1].trim().to_string();
+            if section.is_empty()
+                || !section
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+            {
+                return Err(format!("{}:{}: invalid section", path.display(), n + 1));
+            }
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(format!(
+                "{}:{}: expected key = value",
+                path.display(),
+                n + 1
+            ));
+        };
+        let key = key.trim();
+        let value = value.trim();
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(format!("{}:{}: invalid key", path.display(), n + 1));
+        }
+        if SENSITIVE
+            .iter()
+            .any(|s| key.eq_ignore_ascii_case(s) || key.to_ascii_lowercase().contains(s))
+        {
+            return Err(format!(
+                "{}:{}: sensitive key is not allowed",
+                path.display(),
+                n + 1
+            ));
+        }
+        let valid = if value.starts_with('"') {
+            value.len() >= 2 && value.ends_with('"')
+        } else {
+            value == "true" || value == "false" || (value.starts_with('[') && value.ends_with(']'))
+        };
+        if !valid {
+            return Err(format!("{}:{}: unsupported value", path.display(), n + 1));
+        }
+        out.push((
+            if section.is_empty() {
+                key.to_string()
+            } else {
+                format!("{section}.{key}")
+            },
+            value.to_string(),
+        ));
+    }
+    Ok(out)
+}
+pub fn load_project(root: &Path) -> Result<ProjectConfig, String> {
+    let root = fs::canonicalize(root).map_err(|e| format!("invalid project root: {e}"))?;
+    let ad_raw = root.join(".agentd");
+    let ad = inside(&root, &ad_raw)?;
+    if !ad.is_dir() {
+        return Err(".agentd is not a directory".into());
+    }
+    let project = inside(&root, &ad.join("project.toml"))?;
+    let values = parse(&project)?;
+    let bots_raw = ad.join("bots");
+    let mut bots = Vec::new();
+    if bots_raw.exists() {
+        let bots_dir = inside(&root, &bots_raw)?;
+        if !bots_dir.is_dir() {
+            return Err(".agentd/bots is not a directory".into());
+        }
+        for entry in fs::read_dir(bots_dir).map_err(|e| e.to_string())? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            reject_symlink(&path)?;
+            if !path.is_dir() {
+                return Err("bot entry is not a directory".into());
+            }
+            let role = path.file_name().unwrap().to_string_lossy().to_string();
+            if role.is_empty()
+                || role == ".."
+                || role.contains('/')
+                || role.contains('\\')
+                || role.chars().any(|c| c.is_control())
+            {
+                return Err("invalid bot role directory".into());
+            }
+            let dir = inside(&root, &path)?;
+            let role_path = inside(&root, &dir.join("role.md"))?;
+            let role_markdown = fs::read_to_string(role_path).map_err(|e| e.to_string())?;
+            if role_markdown.trim().is_empty() {
+                return Err(format!("bot {role} role.md is empty"));
+            }
+            let mem = dir.join("memory.md");
+            let memory_markdown = if mem.exists() {
+                Some(fs::read_to_string(inside(&root, &mem)?).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            bots.push(BotConfig {
+                role,
+                role_markdown,
+                memory_markdown,
+            });
+        }
+        bots.sort_by(|a, b| a.role.cmp(&b.role));
+    }
+    Ok(ProjectConfig { root, values, bots })
+}
