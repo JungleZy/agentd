@@ -145,6 +145,21 @@
                 <div id="artifacts-list" class="resource-list"></div>
               </section>
             </div>
+            <section id="worktree-diff-panel" class="panel worktree-diff-panel" hidden aria-live="polite">
+              <div class="section-heading">
+                <div><span class="eyebrow">代码审阅</span><h2>Worktree Diff</h2></div>
+                <div class="worktree-diff-toolbar">
+                  <span id="worktree-diff-state" class="status-pill" hidden></span>
+                  <button id="worktree-diff-refresh-button" class="button ghost small" type="button">刷新 Diff</button>
+                  <button id="worktree-diff-close-button" class="button ghost small" type="button">关闭 / 收起</button>
+                </div>
+              </div>
+              <div id="worktree-diff-summary" class="worktree-diff-summary"></div>
+              <div id="worktree-diff-truncated" class="worktree-diff-truncated" hidden></div>
+              <div id="worktree-diff-files" class="worktree-diff-files"></div>
+              <div id="worktree-diff-empty" class="worktree-diff-empty" hidden></div>
+              <pre id="worktree-diff-patch" class="worktree-diff-patch" aria-label="Worktree patch"></pre>
+            </section>
             <section class="panel files-panel">
               <div class="section-heading"><div><span class="eyebrow">项目文件</span><h2>文件浏览器</h2></div><div class="file-toolbar"><input id="files-path" placeholder="当前目录，例如 src" aria-label="文件目录" /><button id="directory-new-button" class="button ghost small" type="button">新建目录</button><button id="file-new-button" class="button ghost small" type="button">新建文件</button><button id="files-batch-delete-button" class="button ghost small" type="button" disabled>批量删除</button><button id="files-batch-copy-button" class="button ghost small" type="button" disabled>批量复制</button><button id="files-batch-move-button" class="button ghost small" type="button" disabled>批量移动</button><button id="files-refresh-button" class="button ghost small" type="button">刷新</button></div></div>
               <div class="file-browser">

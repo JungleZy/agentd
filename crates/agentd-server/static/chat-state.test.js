@@ -33,6 +33,34 @@ test('formats unread state and preserves scroll after prepending', () => {
   assert.equal(chatState.preserveScrollAfterPrepend(400, 120, 760), 480);
 });
 
+test('formats worktree diff summaries and file insertion/deletion statistics', () => {
+  const diff = {
+    branch: 'review/ui',
+    dirty: true,
+    files: [
+      { path: 'src/app.js', status: 'M', insertions: 4, deletions: 2 },
+      { path: 'notes.txt', status: '??', insertions: 3, deletions: 0 },
+    ],
+  };
+  assert.deepEqual(chatState.worktreeDiffTotals(diff), {
+    fileCount: 2,
+    insertions: 7,
+    deletions: 2,
+  });
+  assert.equal(chatState.formatWorktreeDiffFileStats(diff.files[0]), '+4 / -2');
+  assert.equal(chatState.formatDiffFileStats(diff.files[1]), '+3 / -0');
+  assert.equal(chatState.formatWorktreeDiffSummary(diff), 'review/ui · 有未提交修改 · 2 个文件 · +7 / -2');
+  assert.equal(chatState.formatDiffSummary({ branch: 'main', dirty: false, files: [] }), 'main · 干净 · 0 个文件 · +0 / -0');
+});
+
+test('formats bounded worktree diff truncation details', () => {
+  assert.equal(
+    chatState.formatWorktreeDiffTruncation({ truncated: true, bytes: 128, max_bytes: 256 }),
+    '已截断，已展示 128 / 256 字节。',
+  );
+  assert.equal(chatState.formatDiffTruncation({ truncated: false, bytes: 4, max_bytes: 256 }), '');
+});
+
 test('formats all adapter probe statuses and capabilities', () => {
   const reports = chatState.formatAdapterProbe({
     agents: [
@@ -82,6 +110,12 @@ test('clears host-scoped state when changing host', () => {
     eventCursor: 42,
     chatRunId: 'run-1',
     launchWarnings: ['old warning'],
+    diffHostId: 'local',
+    diffProjectId: 'local-project',
+    diffWorktreeId: 'worktree-1',
+    diffData: { branch: 'stale' },
+    diffLoading: true,
+    diffError: 'old error',
   }, 'remote');
   assert.equal(cleared.activeHostId, 'remote');
   assert.equal(cleared.activeProjectId, null);
@@ -92,6 +126,12 @@ test('clears host-scoped state when changing host', () => {
   assert.equal(cleared.eventCursor, 0);
   assert.equal(cleared.chatRunId, null);
   assert.deepEqual(cleared.launchWarnings, []);
+  assert.equal(cleared.diffHostId, null);
+  assert.equal(cleared.diffProjectId, null);
+  assert.equal(cleared.diffWorktreeId, null);
+  assert.equal(cleared.diffData, null);
+  assert.equal(cleared.diffLoading, false);
+  assert.equal(cleared.diffError, '');
 });
 
 test('extracts launch warnings from start-agent responses', () => {

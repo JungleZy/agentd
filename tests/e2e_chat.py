@@ -201,6 +201,11 @@ def main():
     source_file = os.path.join(project_dir, "README.md")
     with open(source_file, "w", encoding="utf-8") as project_file:
         project_file.write("browser file\n")
+    subprocess.run(["git", "init", "-b", "main"], cwd=project_dir, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["git", "config", "user.name", "agentd-e2e"], cwd=project_dir, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["git", "config", "user.email", "agentd-e2e@example.test"], cwd=project_dir, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["git", "add", "README.md"], cwd=project_dir, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["git", "commit", "-m", "initial"], cwd=project_dir, check=True, stdout=subprocess.DEVNULL)
     service = None
     remote_service = None
     chrome = None
@@ -275,6 +280,12 @@ def main():
             "name": "Browser E2E",
             "root_path": project_dir,
         }, token)[1]["project"]["id"]
+        worktree = http_json(f"{base}/api/v1/projects/{project_id}/worktrees", "POST", {
+            "branch": "e2e-review",
+            "base_ref": "main",
+        }, token)[1]["worktree"]
+        with open(os.path.join(worktree["path"], "README.md"), "w", encoding="utf-8") as worktree_file:
+            worktree_file.write("worktree browser change\n")
         bot_id = http_json(f"{base}/api/v1/projects/{project_id}/bots", "POST", {
             "name": "E2E worker",
             "role": "developer",
@@ -323,6 +334,20 @@ def main():
             lambda: "Browser E2E" in (devtools.evaluate("document.body.textContent") or ""),
             description="project rendered in Web UI",
         )
+        wait_for(
+            lambda: "e2e-review" in (devtools.evaluate("document.querySelector('#worktrees-list').textContent") or ""),
+            description="modified worktree rendered in Web UI",
+        )
+        devtools.evaluate("document.querySelector('[data-action=\"worktree-diff\"]')?.click()")
+        wait_for(
+            lambda: devtools.evaluate("!document.querySelector('#worktree-diff-panel').hidden")
+            and "README.md" in (devtools.evaluate("document.querySelector('#worktree-diff-files').textContent") or "")
+            and "worktree browser change" in (devtools.evaluate("document.querySelector('#worktree-diff-patch').textContent") or ""),
+            description="worktree diff rendered in Web UI",
+        )
+        diff_text = devtools.evaluate("document.querySelector('#worktree-diff-patch').textContent")
+        assert "worktree browser change" in diff_text, diff_text
+        assert "README.md" in (devtools.evaluate("document.querySelector('#worktree-diff-files').textContent") or "")
         wait_for(
             lambda: devtools.evaluate("document.querySelectorAll('#adapter-probe-list [data-adapter-kind]').length") == 5
             and devtools.evaluate("document.querySelector('#adapter-panel').dataset.hostId") == "local",
@@ -498,6 +523,7 @@ def main():
             lambda: devtools.evaluate("document.querySelector('#project-name').textContent") == "Remote Readonly E2E",
             description="remote readonly host switch",
         )
+        assert devtools.evaluate("document.querySelector('#worktree-diff-panel').hidden") is True
         wait_for(
             lambda: devtools.evaluate("document.querySelectorAll('#adapter-probe-list [data-adapter-kind]').length") == 5
             and devtools.evaluate("document.querySelector('#adapter-panel').dataset.hostId") not in ("", local_probe_host),
@@ -743,6 +769,7 @@ def main():
         shutil.rmtree(chrome_dir, ignore_errors=True)
         shutil.rmtree(data_dir, ignore_errors=True)
         shutil.rmtree(project_dir, ignore_errors=True)
+        shutil.rmtree(os.path.join(os.path.dirname(project_dir), ".agentd-worktrees"), ignore_errors=True)
         shutil.rmtree(remote_data_dir, ignore_errors=True)
         shutil.rmtree(remote_project_dir, ignore_errors=True)
         shutil.rmtree(remote_readonly_project_dir, ignore_errors=True)

@@ -103,9 +103,52 @@
     return ADAPTER_DEFINITIONS.map((definition) => formatAdapterReport(definition, byKind.get(definition.kind)));
   }
 
-  function clearHostScopedState(previous = {}, hostId = null) {
+  function nonNegativeInteger(value) {
+    const number = Number(value);
+    return Number.isFinite(number) ? Math.max(0, Math.floor(number)) : 0;
+  }
+
+  function worktreeDiffTotals(diff) {
+    const files = Array.isArray(diff?.files) ? diff.files : [];
+    return files.reduce((totals, file) => ({
+      fileCount: totals.fileCount + 1,
+      insertions: totals.insertions + nonNegativeInteger(file?.insertions),
+      deletions: totals.deletions + nonNegativeInteger(file?.deletions),
+    }), { fileCount: 0, insertions: 0, deletions: 0 });
+  }
+
+  function formatWorktreeDiffFileStats(file) {
+    return `+${nonNegativeInteger(file?.insertions)} / -${nonNegativeInteger(file?.deletions)}`;
+  }
+
+  function formatWorktreeDiffSummary(diff) {
+    const totals = worktreeDiffTotals(diff);
+    const branch = String(diff?.branch || '未知分支');
+    const dirty = diff?.dirty ? '有未提交修改' : '干净';
+    return `${branch} · ${dirty} · ${totals.fileCount} 个文件 · +${totals.insertions} / -${totals.deletions}`;
+  }
+
+  function formatWorktreeDiffTruncation(diff) {
+    if (!diff?.truncated) return '';
+    return `已截断，已展示 ${nonNegativeInteger(diff.bytes)} / ${nonNegativeInteger(diff.max_bytes)} 字节。`;
+  }
+
+  function clearWorktreeDiffState(previous = {}) {
     return {
       ...previous,
+      diffHostId: null,
+      diffProjectId: null,
+      diffWorktreeId: null,
+      diffData: null,
+      diffLoading: false,
+      diffError: '',
+      diffRequest: nonNegativeInteger(previous.diffRequest) + 1,
+    };
+  }
+
+  function clearHostScopedState(previous = {}, hostId = null) {
+    return {
+      ...clearWorktreeDiffState(previous),
       activeHostId: hostId || previous.activeHostId || null,
       activeProjectId: null,
       data: null,
@@ -159,6 +202,15 @@
     preserveScrollAfterPrepend,
     adapterStatusLabel,
     formatAdapterProbe,
+    worktreeDiffTotals,
+    formatWorktreeDiffFileStats,
+    formatWorktreeDiffSummary,
+    formatWorktreeDiffTruncation,
+    // Short aliases keep the pure formatting helpers convenient for callers.
+    formatDiffFileStats: formatWorktreeDiffFileStats,
+    formatDiffSummary: formatWorktreeDiffSummary,
+    formatDiffTruncation: formatWorktreeDiffTruncation,
+    clearWorktreeDiffState,
     clearHostScopedState,
     extractLaunchWarnings,
     formatEventReason,
