@@ -210,3 +210,72 @@ test('clears project tools and delivery evaluation state when changing host', ()
   assert.deepEqual(cleared.mergePolicySelections, {});
   assert.equal(cleared.mergeEvaluationRequest, 8);
 });
+
+test('formats Bot memory search hits with source, topic, line, and snippet', () => {
+  assert.deepEqual(chatState.formatBotMemorySearchResults({
+    hits: [
+      { source: { main_memory: null }, line_number: 3, snippet: '<safe snippet>' },
+      { source: { note: { topic: 'journal/2026-12-30' } }, line_number: 7, snippet: 'shipped UI' },
+    ],
+  }), [
+    {
+      source: 'main_memory', topic: '', sourceLabel: '主记忆', lineNumber: 3,
+      snippet: '<safe snippet>', label: '主记忆 · 第 3 行',
+    },
+    {
+      source: 'note', topic: 'journal/2026-12-30', sourceLabel: '笔记 · journal/2026-12-30', lineNumber: 7,
+      snippet: 'shipped UI', label: '笔记 · journal/2026-12-30 · 第 7 行',
+    },
+  ]);
+});
+
+test('summarizes Bot memory notes for a compact list', () => {
+  assert.deepEqual(chatState.formatBotMemoryNotesSummary({ notes: [
+    { topic: 'architecture', content: '\nFirst design decision\nsecond line', version: 2, size_bytes: 44 },
+    { topic: 'empty', content: '', version: 1, size_bytes: 0 },
+  ] }), [
+    { topic: 'architecture', preview: 'First design decision', summary: 'First design decision', version: 2, sizeBytes: 44 },
+    { topic: 'empty', preview: '空笔记', summary: '空笔记', version: 1, sizeBytes: 0 },
+  ]);
+});
+
+test('clears Bot soul, memory, notes, and search state on Host or project scope reset', () => {
+  const previous = {
+    activeHostId: 'local',
+    activeProjectId: 'project-1',
+    botMemoryHostId: 'local',
+    botMemoryProjectId: 'project-1',
+    selectedBotId: 'bot-1',
+    botMemoryPanelOpen: true,
+    botMemoryRequest: 4,
+    botSoulMarkdown: 'secret soul',
+    botSoulVersion: 2,
+    botMemoryMarkdown: '# Memory',
+    botMemoryVersion: 3,
+    botMemoryNotes: [{ topic: 'architecture' }],
+    botMemorySearch: 'needle',
+    botMemorySearchHits: [{ snippet: 'needle' }],
+    botMemoryNoteTopic: 'architecture',
+    botMemoryNoteContent: 'details',
+    botMemoryNoteVersion: 1,
+    botMemoryNoteExists: true,
+    botMemoryNoteRequest: 7,
+  };
+  const projectCleared = chatState.clearBotMemoryState(previous);
+  assert.equal(projectCleared.selectedBotId, null);
+  assert.equal(projectCleared.botMemoryPanelOpen, false);
+  assert.equal(projectCleared.botSoulMarkdown, '');
+  assert.equal(projectCleared.botMemoryMarkdown, '');
+  assert.deepEqual(projectCleared.botMemoryNotes, []);
+  assert.equal(projectCleared.botMemorySearch, '');
+  assert.deepEqual(projectCleared.botMemorySearchHits, []);
+  assert.equal(projectCleared.botMemoryNoteTopic, '');
+  assert.equal(projectCleared.botMemoryNoteExists, false);
+  assert.equal(projectCleared.botMemoryRequest, 5);
+  const hostCleared = chatState.clearHostScopedState(previous, 'remote');
+  assert.equal(hostCleared.activeHostId, 'remote');
+  assert.equal(hostCleared.activeProjectId, null);
+  assert.equal(hostCleared.selectedBotId, null);
+  assert.deepEqual(hostCleared.botMemoryNotes, []);
+  assert.equal(hostCleared.botMemorySearch, '');
+});

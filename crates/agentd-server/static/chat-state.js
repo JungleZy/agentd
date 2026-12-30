@@ -196,9 +196,80 @@
     };
   }
 
+  function clearBotMemoryState(previous = {}) {
+    return {
+      ...previous,
+      botMemoryHostId: null,
+      botMemoryProjectId: null,
+      selectedBotId: null,
+      botMemoryPanelOpen: false,
+      botMemoryLoading: false,
+      botMemoryError: '',
+      botMemoryConflict: false,
+      botMemoryRequest: nonNegativeInteger(previous.botMemoryRequest) + 1,
+      botSoulMarkdown: '',
+      botSoulVersion: null,
+      botMemoryMarkdown: '',
+      botMemoryVersion: null,
+      botMemoryNotes: [],
+      botMemoryNotesLoading: false,
+      botMemoryNotesError: '',
+      botMemorySearch: '',
+      botMemorySearchHits: [],
+      botMemorySearchLoading: false,
+      botMemorySearchError: '',
+      botMemorySearchRequest: nonNegativeInteger(previous.botMemorySearchRequest) + 1,
+      botMemoryNoteTopic: '',
+      botMemoryNoteContent: '',
+      botMemoryNoteVersion: null,
+      botMemoryNoteExists: false,
+      botMemoryNoteLoading: false,
+      botMemoryNoteError: '',
+      botMemoryNoteRequest: nonNegativeInteger(previous.botMemoryNoteRequest) + 1,
+    };
+  }
+
+  function formatBotMemorySearchHit(hit = {}) {
+    const source = hit?.source;
+    const noteTopic = source?.note?.topic || source?.Note?.topic || '';
+    const sourceLabel = noteTopic ? `笔记 · ${String(noteTopic)}` : '主记忆';
+    const lineNumber = nonNegativeInteger(hit?.line_number ?? hit?.lineNumber);
+    const snippet = String(hit?.snippet || '');
+    return {
+      source: noteTopic ? 'note' : 'main_memory',
+      topic: noteTopic ? String(noteTopic) : '',
+      sourceLabel,
+      lineNumber,
+      snippet,
+      label: `${sourceLabel} · 第 ${lineNumber} 行`,
+    };
+  }
+
+  function formatBotMemorySearchResults(response) {
+    const hits = Array.isArray(response?.hits) ? response.hits : Array.isArray(response) ? response : [];
+    return hits.map(formatBotMemorySearchHit);
+  }
+
+  function formatBotMemoryNoteSummary(note = {}) {
+    const content = String(note?.content || '');
+    const preview = content.split(/\r?\n/).map((line) => line.trim()).find(Boolean) || '空笔记';
+    return {
+      topic: String(note?.topic || ''),
+      preview: preview.slice(0, 160),
+      summary: preview.slice(0, 160),
+      version: Number.isFinite(Number(note?.version)) ? Number(note.version) : 0,
+      sizeBytes: nonNegativeInteger(note?.size_bytes ?? note?.sizeBytes),
+    };
+  }
+
+  function formatBotMemoryNotesSummary(response) {
+    const notes = Array.isArray(response?.notes) ? response.notes : Array.isArray(response) ? response : [];
+    return notes.map(formatBotMemoryNoteSummary);
+  }
+
   function clearHostScopedState(previous = {}, hostId = null) {
     return {
-      ...clearWorktreeDiffState(previous),
+      ...clearBotMemoryState(clearWorktreeDiffState(previous)),
       activeHostId: hostId || previous.activeHostId || null,
       activeProjectId: null,
       data: null,
@@ -278,7 +349,12 @@
     formatDiffSummary: formatWorktreeDiffSummary,
     formatDiffTruncation: formatWorktreeDiffTruncation,
     clearWorktreeDiffState,
+    clearBotMemoryState,
     clearHostScopedState,
+    formatBotMemorySearchHit,
+    formatBotMemorySearchResults,
+    formatBotMemoryNoteSummary,
+    formatBotMemoryNotesSummary,
     extractLaunchWarnings,
     formatEventReason,
   };

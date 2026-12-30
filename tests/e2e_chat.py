@@ -350,6 +350,34 @@ def main():
             lambda: "e2e-review" in (devtools.evaluate("document.querySelector('#worktrees-list').textContent") or ""),
             description="modified worktree rendered in Web UI",
         )
+        bot_id_json = json.dumps(bot_id)
+        devtools.evaluate(f"document.querySelector('[data-action=\\\"bot-memory\\\"][data-id={bot_id_json}]')?.click()")
+        wait_for(
+            lambda: devtools.evaluate("!document.querySelector('#bot-memory-panel').hidden")
+            and devtools.evaluate("document.querySelector('#bot-memory-bot-label').textContent") == "E2E worker"
+            and devtools.evaluate("!document.querySelector('#bot-soul-save-button').disabled"),
+            description="Bot soul and memory panel rendered",
+        )
+        devtools.evaluate("document.querySelector('#bot-soul-editor').value = '# E2E Soul\\nBe precise'; document.querySelector('#bot-soul-save-button').click()")
+        wait_for(
+            lambda: http_json(f"{base}/api/v1/bots/{bot_id}/soul", token=token)[1]["soul_markdown"] == "# E2E Soul\nBe precise",
+            description="Bot soul saved through Web UI",
+        )
+        devtools.evaluate("document.querySelector('#bot-memory-fact-input').value = 'browser remembered this fact'; document.querySelector('#bot-memory-fact-form').requestSubmit()")
+        wait_for(
+            lambda: "browser remembered this fact" in http_json(f"{base}/api/v1/bots/{bot_id}/memory", token=token)[1]["memory_markdown"],
+            description="Bot memory fact appended through Web UI",
+        )
+        devtools.evaluate("document.querySelector('#bot-memory-note-topic').value = 'architecture'; document.querySelector('#bot-memory-note-topic').dispatchEvent(new Event('input', {bubbles: true})); document.querySelector('#bot-memory-note-editor').value = 'browser architecture note'; document.querySelector('#bot-memory-note-save-button').click()")
+        wait_for(
+            lambda: http_json(f"{base}/api/v1/bots/{bot_id}/memory/notes/architecture", token=token)[1]["note"]["content"] == "browser architecture note",
+            description="Bot memory note saved through Web UI",
+        )
+        devtools.evaluate("document.querySelector('#bot-memory-search-input').value = 'architecture note'; document.querySelector('#bot-memory-search-form').requestSubmit()")
+        wait_for(
+            lambda: "browser architecture note" in (devtools.evaluate("document.querySelector('#bot-memory-search-results').textContent") or ""),
+            description="Bot memory note keyword search hit",
+        )
         devtools.evaluate("document.querySelector('#project-tools-panel').open = true")
         wait_for(
             lambda: "task.list" in (devtools.evaluate("document.querySelector('#project-tools-list').textContent") or ""),
@@ -569,6 +597,9 @@ def main():
             lambda: devtools.evaluate("document.querySelector('#project-name').textContent") == "Remote Readonly E2E",
             description="remote readonly host switch",
         )
+        assert devtools.evaluate("document.querySelector('#bot-memory-panel').hidden") is True
+        assert devtools.evaluate("document.querySelector('#bot-memory-search-input').value") == ""
+        assert devtools.evaluate("document.querySelector('#bot-memory-note-topic').value") == ""
         assert devtools.evaluate("document.querySelector('#worktree-diff-panel').hidden") is True
         wait_for(
             lambda: devtools.evaluate("document.querySelectorAll('#adapter-probe-list [data-adapter-kind]').length") == 5
