@@ -106,6 +106,26 @@ fn project_tool_catalog_marks_high_privilege_tools() {
     assert!(descriptors
         .iter()
         .any(|descriptor| descriptor.name == "message.send"));
+    for (name, scope, coordinator_only) in [
+        ("bot.soul.read", "project:read", false),
+        ("bot.soul.update", "project:write", true),
+        ("bot.memory.read", "project:read", false),
+        ("bot.memory.append_fact", "task:write", false),
+        ("bot.memory.search", "project:read", false),
+        ("bot.memory.note.list", "project:read", false),
+        ("bot.memory.note.read", "project:read", false),
+        ("bot.memory.note.write", "task:write", false),
+    ] {
+        let descriptor = descriptors
+            .iter()
+            .find(|descriptor| descriptor.name == name)
+            .expect("memory descriptor exists");
+        assert_eq!(descriptor.required_scopes, vec![scope.to_string()]);
+        assert_eq!(
+            descriptor.requires_coordinator_or_user, coordinator_only,
+            "unexpected role restriction for {name}"
+        );
+    }
 }
 
 fn project_fixture() -> (
@@ -330,6 +350,251 @@ fn project_tools_check_scopes_and_versions() {
             }
         ),
         Err(ToolError::VersionConflict)
+    ));
+}
+
+#[test]
+fn project_tools_manage_bot_soul_memory_and_notes() {
+    let (database, project, coordinator, worker) = project_fixture();
+    let executor = ProjectToolExecutor::new(database.clone());
+    let coordinator_actor = coordinator_actor(project.id, coordinator.id);
+
+    let read = executor
+        .execute(
+            &coordinator_actor,
+            ProjectToolRequest::BotSoulRead {
+                project_id: project.id,
+                bot_id: worker.id,
+            },
+        )
+        .expect("soul reads");
+    let worker_bot = match read {
+        ProjectToolResponse::Bot { bot } => bot,
+        _ => panic!("bot response expected"),
+    };
+    assert!(worker_bot.soul_markdown.is_empty());
+    assert_eq!(worker_bot.version, 1);
+
+    let updated = executor
+        .execute(
+            &coordinator_actor,
+            ProjectToolRequest::BotSoulUpdate {
+                project_id: project.id,
+                bot_id: worker.id,
+                expected_version: worker_bot.version,
+                soul_markdown: "# Soul\nBe concise".to_string(),
+            },
+        )
+        .expect("soul updates");
+    let worker_bot = match updated {
+        ProjectToolResponse::Bot { bot } => bot,
+        _ => panic!("bot response expected"),
+    };
+    assert_eq!(worker_bot.soul_markdown, "# Soul\nBe concise");
+    assert_eq!(worker_bot.version, 2);
+    assert!(matches!(
+        executor.execute(
+            &coordinator_actor,
+            ProjectToolRequest::BotSoulUpdate {
+                project_id: project.id,
+                bot_id: worker.id,
+                expected_version: 1,
+                soul_markdown: "stale".to_string(),
+            }
+        ),
+        Err(ToolError::VersionConflict)
+    ));
+
+    let appended = executor
+        .execute(
+            &coordinator_actor,
+            ProjectToolRequest::BotMemoryAppendFact {
+                project_id: project.id,
+                bot_id: worker.id,
+                expected_version: worker_bot.version,
+                fact: "SQLite is the source of truth".to_string(),
+            },
+        )
+        .expect("memory fact appends");
+    let worker_bot = match appended {
+        ProjectToolResponse::Bot { bot } => bot,
+        _ => panic!("bot response expected"),
+    };
+    assert!(worker_bot
+        .memory_markdown
+        .contains("SQLite is the source of truth"));
+    assert_eq!(worker_bot.version, 3);
+
+    let note = executor
+        .execute(
+            &coordinator_actor,
+            ProjectToolRequest::BotMemoryNoteWrite {
+                project_id: project.id,
+                bot_id: worker.id,
+                topic: "Architecture".to_string(),
+                content: "Use SQLite for durable state".to_string(),
+                expected_version: None,
+            },
+        )
+        .expect("memory note creates");
+    let note = match note {
+        ProjectToolResponse::BotMemoryNote { note } => note,
+        _ => panic!("memory note response expected"),
+    };
+    assert_eq!(note.topic, "architecture");
+    assert_eq!(note.version, 1);
+
+    let note = executor
+        .execute(
+            &coordinator_actor,
+            ProjectToolRequest::BotMemoryNoteWrite {
+                project_id: project.id,
+                bot_id: worker.id,
+                topic: "architecture".to_string(),
+                content: "SQLite remains the durable source of truth".to_string(),
+                expected_version: Some(note.version),
+            },
+        )
+        .expect("memory note updates");
+    let note = match note {
+        ProjectToolResponse::BotMemoryNote { note } => note,
+        _ => panic!("memory note response expected"),
+    };
+    assert_eq!(note.version, 2);
+
+    let read = executor
+        .execute(
+            &coordinator_actor,
+            ProjectToolRequest::BotMemoryNoteRead {
+                project_id: project.id,
+                bot_id: worker.id,
+                topic: "ARCHITECTURE".to_string(),
+            },
+        )
+        .expect("memory note reads");
+    assert!(matches!(
+        read,
+        ProjectToolResponse::BotMemoryNote { note } if note.version == 2
+    ));
+    let listed = executor
+        .execute(
+            &coordinator_actor,
+            ProjectToolRequest::BotMemoryNoteList {
+                project_id: project.id,
+                bot_id: worker.id,
+            },
+        )
+        .expect("memory notes list");
+    assert!(matches!(
+        listed,
+        ProjectToolResponse::BotMemoryNotes { notes } if notes.len() == 1
+    ));
+    let searched = executor
+        .execute(
+            &coordinator_actor,
+            ProjectToolRequest::BotMemorySearch {
+                project_id: project.id,
+                bot_id: worker.id,
+                query: "sqlite".to_string(),
+                limit: 50,
+            },
+        )
+        .expect("memory searches");
+    assert!(matches!(
+        searched,
+        ProjectToolResponse::BotMemorySearch { hits } if hits.len() == 2
+    ));
+
+    let worker_actor = worker_actor(project.id, worker.id);
+    let worker_bot = database.get_bot(worker.id).expect("worker reads");
+    assert!(matches!(
+        executor.execute(
+            &worker_actor,
+            ProjectToolRequest::BotMemoryAppendFact {
+                project_id: project.id,
+                bot_id: worker.id,
+                expected_version: worker_bot.version,
+                fact: "Worker-owned fact".to_string(),
+            }
+        ),
+        Ok(ProjectToolResponse::Bot { .. })
+    ));
+    assert!(matches!(
+        executor.execute(
+            &worker_actor,
+            ProjectToolRequest::BotMemoryNoteWrite {
+                project_id: project.id,
+                bot_id: worker.id,
+                topic: "worker-log".to_string(),
+                content: "worker note".to_string(),
+                expected_version: None,
+            }
+        ),
+        Ok(ProjectToolResponse::BotMemoryNote { .. })
+    ));
+    assert!(matches!(
+        executor.execute(
+            &worker_actor,
+            ProjectToolRequest::BotMemoryAppendFact {
+                project_id: project.id,
+                bot_id: coordinator.id,
+                expected_version: 1,
+                fact: "forbidden".to_string(),
+            }
+        ),
+        Err(ToolError::RoleDenied)
+    ));
+    assert!(matches!(
+        executor.execute(
+            &worker_actor,
+            ProjectToolRequest::BotSoulUpdate {
+                project_id: project.id,
+                bot_id: worker.id,
+                expected_version: database.get_bot(worker.id).expect("worker reads").version,
+                soul_markdown: "forbidden".to_string(),
+            }
+        ),
+        Err(ToolError::RoleDenied)
+    ));
+
+    let other_project = database
+        .create_project("other".to_string(), "other-root".to_string())
+        .expect("other project creates");
+    let other_bot = database
+        .create_bot(
+            other_project.id,
+            "other-worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("other bot creates");
+    assert!(matches!(
+        executor.execute(
+            &coordinator_actor,
+            ProjectToolRequest::BotMemoryRead {
+                project_id: project.id,
+                bot_id: other_bot.id,
+            }
+        ),
+        Err(ToolError::ResourceProjectMismatch)
+    ));
+
+    let no_scope = ToolActorContext {
+        project_id: project.id,
+        bot_id: Some(coordinator.id),
+        role: ToolActorRole::Coordinator,
+        scopes: Vec::new(),
+    };
+    assert!(matches!(
+        executor.execute(
+            &no_scope,
+            ProjectToolRequest::BotMemoryRead {
+                project_id: project.id,
+                bot_id: worker.id,
+            }
+        ),
+        Err(ToolError::MissingScope { .. })
     ));
 }
 
