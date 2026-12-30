@@ -877,8 +877,9 @@ mod tests {
             .resolve_path(&root, Path::new("relative-worktree"))
             .await
             .expect("path resolves");
-        assert_eq!(resolved, root.join("relative-worktree"));
-        assert_ne!(resolved, root);
+        let canonical_root = std::fs::canonicalize(&root).expect("root canonicalizes");
+        assert_eq!(resolved, canonical_root.join("relative-worktree"));
+        assert_ne!(resolved, canonical_root);
         let _ = std::fs::remove_dir_all(root);
     }
 }

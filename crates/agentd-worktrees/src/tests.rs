@@ -95,8 +95,9 @@ async fn resolves_relative_path_against_repository_root() {
         .resolve_path(&root, Path::new("relative-worktree"))
         .await
         .expect("path resolves");
-    assert_eq!(resolved, root.join("relative-worktree"));
-    assert_ne!(resolved, root);
+    let canonical_root = std::fs::canonicalize(&root).expect("root canonicalizes");
+    assert_eq!(resolved, canonical_root.join("relative-worktree"));
+    assert_ne!(resolved, canonical_root);
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -172,10 +173,8 @@ async fn merges_clean_worktree_into_project_branch() {
     assert_eq!(result.source_branch, "agentd/merge");
     assert_eq!(result.target_branch, "main");
     assert!(!result.commit.is_empty());
-    assert_eq!(
-        std::fs::read_to_string(root.join("feature.txt")).unwrap(),
-        "feature\n"
-    );
+    let merged = std::fs::read_to_string(root.join("feature.txt")).unwrap();
+    assert_eq!(merged.replace("\r\n", "\n"), "feature\n");
     manager
         .remove(&root, &info.path, false)
         .await
@@ -266,10 +265,8 @@ async fn aborts_conflicting_merge_and_leaves_target_clean() {
         .expect_err("merge conflicts");
     assert!(matches!(error, WorktreeError::MergeConflict(_)));
     assert!(run(&root, &["status", "--porcelain"]).stdout.is_empty());
-    assert_eq!(
-        std::fs::read_to_string(root.join("value.txt")).unwrap(),
-        "main\n"
-    );
+    let value = std::fs::read_to_string(root.join("value.txt")).unwrap();
+    assert_eq!(value.replace("\r\n", "\n"), "main\n");
     manager
         .remove(&root, &info.path, false)
         .await
