@@ -613,6 +613,22 @@ permission_mode
 
 敏感环境变量通过 Host 的 secret reference 注入，不进入数据库事件、任务消息和客户端日志。
 
+`start-agent` 请求可以增量携带 `env_secret_refs`，每一项包含环境变量名和 Host 状态目录
+`secrets/` 下的 secret 名称。
+
+```json
+{
+  "env_secret_refs": [
+    {"env_key": "OPENAI_API_KEY", "secret_name": "openai.api-key"}
+  ]
+}
+```
+
+Host 只接受非空且不含 `=` 或控制字符的 `env_key`。`secret_name` 只允许 ASCII 字母、数字、
+`.`、`_` 和 `-`，拒绝 `..`、路径分隔符和符号链接。Unix Host 要求 `secrets/` 为 `0700`，
+secret 文件为 `0600`。读取的值只在启动进程的内存环境中存在，不能出现在 Run 响应、领域事件、
+任务消息、日志或协议错误中。缺失 secret、权限过宽和非法引用都会在启动前被拒绝。
+
 `POST /api/v1/runs/{run_id}/restart` 只能作用于已结束的 Run。服务会保留旧 Run 的历史输出，
 创建一个同项目、任务、Bot 和 Worktree 的新 Run，再按 Agent adapter 启动新进程。活动 Run
 必须先停止，重启不会复用旧 Run 的版本号或进程 ID。

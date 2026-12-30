@@ -137,6 +137,13 @@ pub(crate) fn spawn_blocking_reader(
 }
 
 pub(crate) async fn record_output(process: Arc<ManagedProcess>, chunk: OutputChunk) {
+    let Some(chunk) = redact_output_chunk(&process, chunk) else {
+        return;
+    };
+    record_output_raw(process, chunk).await;
+}
+
+async fn record_output_raw(process: Arc<ManagedProcess>, chunk: OutputChunk) {
     let mut output = process.output.lock().await;
     output.push_back(chunk.clone());
     let mut size: usize = output.iter().map(|item| item.data.len()).sum();
@@ -149,6 +156,45 @@ pub(crate) async fn record_output(process: Arc<ManagedProcess>, chunk: OutputChu
     }
     drop(output);
     let _ = process.events.send(ProcessEvent::Output(chunk));
+}
+
+fn redact_output_chunk(process: &ManagedProcess, mut chunk: OutputChunk) -> Option<OutputChunk> {
+    let Some(redactor) = &process.output_redactor else {
+        return Some(chunk);
+    };
+    let Ok(mut redactor) = redactor.lock() else {
+        return None;
+    };
+    chunk.data = redactor.redact(&chunk.data, chunk.stream);
+    (!chunk.data.is_empty()).then_some(chunk)
+}
+
+async fn flush_redacted_output(process: Arc<ManagedProcess>) {
+    let Some(redactor) = &process.output_redactor else {
+        return;
+    };
+    let (data, stream) = {
+        let Ok(mut redactor) = redactor.lock() else {
+            return;
+        };
+        redactor.finish()
+    };
+    if data.is_empty() {
+        return;
+    }
+    let sequence = process.next_sequence.fetch_add(1, Ordering::AcqRel);
+    record_output_raw(
+        process.clone(),
+        OutputChunk {
+            process_id: process.process_id,
+            run_id: process.run_id,
+            stream,
+            sequence,
+            data,
+            occurred_at: Utc::now(),
+        },
+    )
+    .await;
 }
 
 pub(crate) async fn wait_pipe_child(
@@ -188,6 +234,7 @@ pub(crate) fn spawn_waiter(process: Arc<ManagedProcess>, child: WaitableChild) -
         .unwrap_or(ProcessStatus::Failed);
         process.child_reaped.finish_one();
         process.readers_done.wait().await;
+        flush_redacted_output(process.clone()).await;
         let final_status = if process.stop_requested.load(Ordering::Acquire) {
             ProcessStatus::Stopped
         } else {

@@ -1,9 +1,10 @@
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 use super::*;
 
 use tokio::time::{sleep, Duration};
 
+#[cfg(unix)]
 #[tokio::test]
 async fn captures_output_and_exit_status_before_wait_returns() {
     let manager = ProcessManager::default();
@@ -24,6 +25,7 @@ async fn captures_output_and_exit_status_before_wait_returns() {
     assert_eq!(output[0].data, b"hello");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn sends_input_to_process() {
     let manager = ProcessManager::default();
@@ -54,6 +56,7 @@ async fn sends_input_to_process() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn stopping_a_process_during_wait_reaps_it_and_is_idempotent() {
     let manager = ProcessManager::default();
@@ -85,6 +88,7 @@ async fn stopping_a_process_during_wait_reaps_it_and_is_idempotent() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn attach_covers_history_and_future_events() {
     let manager = ProcessManager::default();
@@ -121,6 +125,7 @@ async fn attach_covers_history_and_future_events() {
     assert_eq!(sequences, vec![1, 2]);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn pty_captures_output_and_resizes() {
     let manager = ProcessManager::default();
@@ -156,6 +161,7 @@ async fn pty_captures_output_and_resizes() {
     }));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn shutdown_stops_long_processes_without_hanging() {
     let manager = ProcessManager::default();
@@ -177,6 +183,7 @@ async fn shutdown_stops_long_processes_without_hanging() {
     ));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn output_since_and_attach_since_replay_from_a_sequence() {
     let manager = ProcessManager::default();
@@ -209,4 +216,128 @@ async fn output_since_and_attach_since_replay_from_a_sequence() {
         .await
         .expect("process attaches");
     assert!(attachment.chunks.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn spawn_with_env_injects_values_into_pipe_processes() {
+    let manager = ProcessManager::default();
+    let process_id = manager
+        .spawn_with_env(
+            None,
+            "sh",
+            &[
+                "-c".to_string(),
+                "printf %s \"$AGENTD_TEST_ENV\"".to_string(),
+            ],
+            ".",
+            &[
+                ("AGENTD_TEST_ENV".to_string(), "pipe-value".to_string()),
+                (String::new(), "ignored".to_string()),
+            ],
+        )
+        .await
+        .expect("process starts");
+    manager.wait(process_id).await.expect("process exits");
+    let output = manager.output(process_id).await.expect("output reads");
+    assert!(output
+        .iter()
+        .any(|chunk| chunk.data.windows(10).any(|value| value == b"pipe-value")));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn spawn_with_env_injects_values_into_pipe_processes() {
+    let manager = ProcessManager::default();
+    let process_id = manager
+        .spawn_with_env(
+            None,
+            "cmd.exe",
+            &["/C".to_string(), "echo %AGENTD_TEST_ENV%".to_string()],
+            ".",
+            &[("AGENTD_TEST_ENV".to_string(), "pipe-value".to_string())],
+        )
+        .await
+        .expect("process starts");
+    manager.wait(process_id).await.expect("process exits");
+    let output = manager.output(process_id).await.expect("output reads");
+    assert!(output
+        .iter()
+        .any(|chunk| chunk.data.windows(10).any(|value| value == b"pipe-value")));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn spawn_pty_with_env_injects_values_into_pty_processes() {
+    let manager = ProcessManager::default();
+    let process_id = manager
+        .spawn_pty_with_env(
+            None,
+            "sh",
+            &[
+                "-c".to_string(),
+                "printf %s \"$AGENTD_TEST_ENV\"".to_string(),
+            ],
+            ".",
+            TerminalSize::default(),
+            &[("AGENTD_TEST_ENV".to_string(), "pty-value".to_string())],
+        )
+        .await
+        .expect("PTY process starts");
+    manager.wait(process_id).await.expect("PTY process exits");
+    let output = manager.output(process_id).await.expect("output reads");
+    assert!(output
+        .iter()
+        .any(|chunk| chunk.data.windows(9).any(|value| value == b"pty-value")));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn redacted_env_values_do_not_enter_process_output() {
+    let manager = ProcessManager::default();
+    let process_id = manager
+        .spawn_pty_with_env_redacted(
+            None,
+            "sh",
+            &[
+                "-c".to_string(),
+                "printf prefix; printf %s \"$AGENTD_TEST_SECRET\"; printf suffix".to_string(),
+            ],
+            ".",
+            TerminalSize::default(),
+            &[("AGENTD_TEST_SECRET".to_string(), "redact-me".to_string())],
+            &["redact-me".to_string()],
+        )
+        .await
+        .expect("PTY process starts");
+    manager.wait(process_id).await.expect("PTY process exits");
+    let output = manager.output(process_id).await.expect("output reads");
+    let output = output
+        .iter()
+        .map(|chunk| String::from_utf8_lossy(&chunk.data))
+        .collect::<String>();
+    assert_eq!(output, "prefix[REDACTED]suffix");
+    assert!(!output.contains("redact-me"));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn spawn_pty_with_env_injects_values_into_pty_processes() {
+    let manager = ProcessManager::default();
+    let process_id = manager
+        .spawn_pty_with_env(
+            None,
+            "cmd.exe",
+            &["/C".to_string(), "echo %AGENTD_TEST_ENV%".to_string()],
+            ".",
+            TerminalSize::default(),
+            &[("AGENTD_TEST_ENV".to_string(), "pty-value".to_string())],
+        )
+        .await
+        .expect("PTY process starts");
+    manager.wait(process_id).await.expect("PTY process exits");
+    let output = manager.output(process_id).await.expect("output reads");
+    assert!(output
+        .iter()
+        .any(|chunk| chunk.data.windows(9).any(|value| value == b"pty-value")));
 }

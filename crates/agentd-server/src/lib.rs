@@ -18,8 +18,8 @@ use agentd_orchestration::{
 use agentd_protocol::{
     AgentCapabilitiesDto, AgentProbeListResponse, AgentProbeReportDto, BotSummary, CommandRequest,
     CommandResponse, ConnectRequest, ConnectResponse, EventEnvelope, PairCreateRequest,
-    PairCreateResponse, PairExchangeRequest, PairExchangeResponse, SnapshotResponse,
-    WorktreeDiffResponse, PROTOCOL_VERSION,
+    PairCreateResponse, PairExchangeRequest, PairExchangeResponse, SecretEnvBinding,
+    SnapshotResponse, WorktreeDiffResponse, PROTOCOL_VERSION,
 };
 use agentd_storage::{ArtifactInput, ArtifactUploadInput, AuthClient, Database, StorageError};
 use agentd_worktrees::{GitWorktreeManager, WorktreeError};
