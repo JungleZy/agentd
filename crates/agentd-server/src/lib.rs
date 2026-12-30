@@ -1,4 +1,8 @@
-use agentd_adapters::{build_command, AdapterError, AgentLaunchRequest};
+use agentd_adapters::{
+    build_launch_plan, probe_all_agents_with_path, AdapterError, AgentCapabilities,
+    AgentLaunchOptions, AgentLaunchRequest, AgentProbeReport, LaunchMode, ProbeStatus,
+    PromptDelivery, PromptDeliveryMode,
+};
 use agentd_domain::{
     AgentKind, ArtifactUpload, ArtifactUploadId, DeliveryStatus, MessageRole, ProjectId, RunId,
     TaskId, TaskStatus, WorktreeId, WorktreeStatus,
@@ -8,9 +12,10 @@ use agentd_execution::{
 };
 use agentd_orchestration::CoordinatorScheduler;
 use agentd_protocol::{
-    BotSummary, CommandRequest, CommandResponse, ConnectRequest, ConnectResponse, EventEnvelope,
-    PairCreateRequest, PairCreateResponse, PairExchangeRequest, PairExchangeResponse,
-    SnapshotResponse, PROTOCOL_VERSION,
+    AgentCapabilitiesDto, AgentProbeListResponse, AgentProbeReportDto, BotSummary, CommandRequest,
+    CommandResponse, ConnectRequest, ConnectResponse, EventEnvelope, PairCreateRequest,
+    PairCreateResponse, PairExchangeRequest, PairExchangeResponse, SnapshotResponse,
+    PROTOCOL_VERSION,
 };
 use agentd_storage::{ArtifactInput, ArtifactUploadInput, AuthClient, Database, StorageError};
 use agentd_worktrees::{GitWorktreeManager, WorktreeError};

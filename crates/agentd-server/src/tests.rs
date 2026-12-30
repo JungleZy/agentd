@@ -456,6 +456,85 @@ async fn hello_endpoint_returns_host_capabilities() {
 }
 
 #[tokio::test]
+async fn agent_probe_endpoint_requires_host_read_and_returns_all_adapters() {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let app = router(database.clone());
+    let unauthorized = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/agents/probe?check_version=false")
+                .body(Body::empty())
+                .expect("probe request builds"),
+        )
+        .await
+        .expect("probe unauthorized response arrives");
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+    let (_, project_reader_grant) = database
+        .create_pairing_grant(
+            "project-reader".to_string(),
+            &["project:read".to_string()],
+            Utc::now() + ChronoDuration::minutes(5),
+        )
+        .expect("project reader grant creates");
+    let (_, project_reader_token) = database
+        .exchange_pairing_grant(
+            &project_reader_grant,
+            "project-reader",
+            &["project:read".to_string()],
+        )
+        .expect("project reader grant exchanges");
+    let forbidden = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/agents/probe?check_version=false")
+                .header("authorization", format!("Bearer {project_reader_token}"))
+                .body(Body::empty())
+                .expect("probe forbidden request builds"),
+        )
+        .await
+        .expect("probe forbidden response arrives");
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+    let (_, refresh_token) = issue_test_client(&database);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/agents/probe?check_version=false")
+                .header("authorization", format!("Bearer {refresh_token}"))
+                .body(Body::empty())
+                .expect("probe authorized request builds"),
+        )
+        .await
+        .expect("probe authorized response arrives");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("probe body reads"),
+    )
+    .expect("probe body parses");
+    assert_eq!(body["protocol"], PROTOCOL_VERSION);
+    let agents = body["agents"].as_array().expect("agents is an array");
+    assert_eq!(agents.len(), 5);
+    for agent in agents {
+        assert!(agent["kind"].is_string());
+        assert!(agent["status"].is_string());
+        assert!(agent["capabilities"]["display_name"].is_string());
+        assert!(!agent["resolved_path"]
+            .as_str()
+            .unwrap_or_default()
+            .contains('/'));
+        assert!(!agent["diagnostic"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("/home/"));
+    }
+}
+
+#[tokio::test]
 async fn pairing_endpoint_is_loopback_only_and_single_use() {
     let database = Arc::new(Database::open_in_memory().expect("database opens"));
     let app = router(database);

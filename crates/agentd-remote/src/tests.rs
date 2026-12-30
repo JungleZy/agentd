@@ -111,7 +111,11 @@ async fn artifact_methods_complete_a_paired_http_flow() {
             root.to_string_lossy().to_string(),
         )
         .expect("project creates");
-    let scopes = vec!["file:read".to_string(), "file:write".to_string()];
+    let scopes = vec![
+        "host:read".to_string(),
+        "file:read".to_string(),
+        "file:write".to_string(),
+    ];
     let (_, bootstrap_token) = database
         .create_pairing_grant(
             "remote-test".to_string(),
@@ -137,6 +141,12 @@ async fn artifact_methods_complete_a_paired_http_flow() {
     let client = RemoteClient::pair_with_scopes(&invitation, "remote-test", &scopes)
         .await
         .expect("remote pairing succeeds");
+    let probe = client
+        .probe_agents(false)
+        .await
+        .expect("remote adapter probe succeeds");
+    assert_eq!(probe["protocol"], 1);
+    assert_eq!(probe["agents"].as_array().map(Vec::len), Some(5));
     client
         .create_directory(project.id, "files")
         .await

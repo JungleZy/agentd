@@ -403,6 +403,7 @@ POST /api/v1/connect
 GET  /api/v1/snapshot?after=0
 POST /api/v1/commands
 GET  /api/v1/events?after=0
+GET  /api/v1/agents/probe?check_version=true
 GET  /api/v1/projects/{project_id}/files?path=relative-dir
 GET  /api/v1/projects/{project_id}/files/{relative_path}
 PUT  /api/v1/projects/{project_id}/files/{relative_path}
@@ -703,6 +704,8 @@ Task 的策略覆盖 Project 默认值。协调 Bot 可以提出批准建议，�
 - 重复 request ID 不得产生重复状态转移或重复副作用
 - 失去客户端连接不会自动停止 Run
 - Host 重启后，未结算 Run 进入恢复流程，不能被默认为完成
+- Host 恢复时，`starting`、`running`、`waiting_user` 结算为 `failed`，`cancel_requested`
+  结算为 `cancelled`。关联 active Worktree 进入 `retained`，恢复事务必须幂等并写入状态事件
 - `completed` 表示工作流结果被接受，`merged` 只表示交付已经进入目标分支
 
 ## 10. Worktree 生命周期
@@ -814,6 +817,7 @@ crates/
 - Agent 进程退出但 Run 状态未结算
 - Git worktree 创建中途失败
 - 远程 Host 重启
+- Host 启动恢复未结算 Run、Task 和 Worktree
 - 配对 token 过期或重复使用
 - 权限撤销后已有连接仍然存活
 - 文件内容 hash 冲突

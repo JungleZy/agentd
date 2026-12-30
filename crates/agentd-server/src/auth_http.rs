@@ -30,6 +30,95 @@ pub(crate) async fn hello(State(state): State<AppState>) -> Result<Json<HelloRes
     }))
 }
 
+pub(crate) async fn probe_agents(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AgentProbeQuery>,
+) -> Result<Json<AgentProbeListResponse>, ApiError> {
+    authenticate(&headers, &state, "host:read")?;
+    let reports = probe_all_agents_with_path(None, query.check_version.unwrap_or(true))
+        .into_iter()
+        .map(agent_probe_report_dto)
+        .collect();
+    Ok(Json(AgentProbeListResponse {
+        protocol: PROTOCOL_VERSION,
+        agents: reports,
+    }))
+}
+
+fn agent_probe_report_dto(report: AgentProbeReport) -> AgentProbeReportDto {
+    AgentProbeReportDto {
+        kind: report.kind,
+        display_name: report.display_name.to_string(),
+        status: probe_status_name(report.status).to_string(),
+        requested_program: report.requested_program.as_deref().map(safe_program_name),
+        resolved_path: report
+            .resolved_path
+            .as_deref()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().to_string()),
+        version: report.version,
+        capabilities: agent_capabilities_dto(report.capabilities),
+        diagnostic: report.diagnostic,
+    }
+}
+
+fn agent_capabilities_dto(capabilities: AgentCapabilities) -> AgentCapabilitiesDto {
+    AgentCapabilitiesDto {
+        kind: capabilities.kind,
+        display_name: capabilities.display_name.to_string(),
+        default_program: capabilities.default_program.map(str::to_string),
+        requires_command_override: capabilities.requires_command_override,
+        supports_pty: capabilities.supports_pty,
+        prefers_pty: capabilities.prefers_pty,
+        supports_resize: capabilities.supports_resize,
+        supports_stdin_prompt: capabilities.supports_stdin_prompt,
+        supports_cli_prompt: capabilities.supports_cli_prompt,
+        interactive_prompt_mode: prompt_delivery_name(capabilities.interactive_prompt_mode),
+        non_interactive_prompt_mode: capabilities
+            .non_interactive_prompt_mode
+            .map(prompt_delivery_name),
+        supports_structured_protocol: capabilities.supports_structured_protocol,
+        version_args: capabilities
+            .version_args
+            .iter()
+            .map(|arg| (*arg).to_string())
+            .collect(),
+        recommended_env: capabilities
+            .recommended_env
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect(),
+        install_hint: capabilities.install_hint.to_string(),
+    }
+}
+
+fn prompt_delivery_name(mode: PromptDeliveryMode) -> String {
+    match mode {
+        PromptDeliveryMode::PtyStdin => "pty_stdin".to_string(),
+        PromptDeliveryMode::PositionalArg => "positional_arg".to_string(),
+        PromptDeliveryMode::FlagArg(flag) => format!("flag_arg:{flag}"),
+    }
+}
+
+fn probe_status_name(status: ProbeStatus) -> &'static str {
+    match status {
+        ProbeStatus::Available => "available",
+        ProbeStatus::AvailableUnverified => "available_unverified",
+        ProbeStatus::MissingCommandOverride => "missing_command_override",
+        ProbeStatus::NotFound => "not_found",
+        ProbeStatus::NotExecutable => "not_executable",
+        ProbeStatus::InvalidCommand => "invalid_command",
+    }
+}
+
+fn safe_program_name(program: &str) -> String {
+    FsPath::new(program)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| program.to_string())
+}
+
 pub(crate) fn protocol_capabilities() -> Vec<String> {
     [
         "projects",

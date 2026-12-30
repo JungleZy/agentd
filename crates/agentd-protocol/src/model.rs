@@ -30,6 +30,43 @@ pub struct ConnectResponse {
     pub last_event_seq: i64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentCapabilitiesDto {
+    pub kind: AgentKind,
+    pub display_name: String,
+    pub default_program: Option<String>,
+    pub requires_command_override: bool,
+    pub supports_pty: bool,
+    pub prefers_pty: bool,
+    pub supports_resize: bool,
+    pub supports_stdin_prompt: bool,
+    pub supports_cli_prompt: bool,
+    pub interactive_prompt_mode: String,
+    pub non_interactive_prompt_mode: Option<String>,
+    pub supports_structured_protocol: bool,
+    pub version_args: Vec<String>,
+    pub recommended_env: BTreeMap<String, String>,
+    pub install_hint: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentProbeReportDto {
+    pub kind: AgentKind,
+    pub display_name: String,
+    pub status: String,
+    pub requested_program: Option<String>,
+    pub resolved_path: Option<String>,
+    pub version: Option<String>,
+    pub capabilities: AgentCapabilitiesDto,
+    pub diagnostic: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentProbeListResponse {
+    pub protocol: u32,
+    pub agents: Vec<AgentProbeReportDto>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct PairCreateRequest {
     pub client_name: String,

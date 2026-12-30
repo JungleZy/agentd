@@ -524,3 +524,166 @@ fn worktree_cleanup_events_are_replayable_without_host_paths() {
     assert!(after_cleanup.events.is_empty());
     assert_eq!(after_cleanup.last_event_seq, cleanup_event.sequence);
 }
+
+#[test]
+fn recovers_unsettled_runs_tasks_and_worktrees_idempotently() {
+    let database = Database::open_in_memory().expect("database opens");
+    let project = database
+        .create_project(
+            "recovery-project".to_string(),
+            "/tmp/recovery-project".to_string(),
+        )
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "recovery-worker".to_string(),
+            "worker".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot creates");
+
+    let cases = [
+        ("starting", RunStatus::Starting, TaskStatus::Dispatching),
+        ("running", RunStatus::Running, TaskStatus::Running),
+        ("waiting", RunStatus::WaitingUser, TaskStatus::WaitingUser),
+        (
+            "cancel-requested",
+            RunStatus::CancelRequested,
+            TaskStatus::CancelRequested,
+        ),
+    ];
+    let mut expected = Vec::new();
+    for (name, target_run_status, target_task_status) in cases {
+        let task = database
+            .create_task(
+                project.id,
+                format!("{name} task"),
+                String::new(),
+                Some(bot.id),
+            )
+            .expect("task creates");
+        let ready = database
+            .transition_task(task.id, task.version, TaskStatus::Ready)
+            .expect("task becomes ready");
+        let path = format!("/tmp/recovery-worktrees/{name}");
+        let worktree = database
+            .create_worktree_record(
+                project.id,
+                Some(task.id),
+                path.clone(),
+                format!("agentd/{name}"),
+                agentd_domain::WorktreeStatus::Active,
+            )
+            .expect("worktree creates");
+        let (mut task, mut run) = database
+            .dispatch_task(project.id, task.id, bot.id, Some(path.clone()))
+            .expect("task dispatches");
+        assert_eq!(task.version, ready.version + 1);
+        run = database
+            .update_run(run.id, run.version, RunStatus::Starting, None)
+            .expect("run starts");
+        if target_run_status != RunStatus::Starting {
+            run = database
+                .update_run(
+                    run.id,
+                    run.version,
+                    RunStatus::Running,
+                    Some(Uuid::new_v4()),
+                )
+                .expect("run becomes active");
+            task = database
+                .transition_task(task.id, task.version, TaskStatus::Running)
+                .expect("task becomes active");
+            if target_run_status == RunStatus::WaitingUser {
+                run = database
+                    .update_run(run.id, run.version, RunStatus::WaitingUser, run.process_id)
+                    .expect("run waits for user");
+                task = database
+                    .transition_task(task.id, task.version, TaskStatus::WaitingUser)
+                    .expect("task waits for user");
+            } else if target_run_status == RunStatus::CancelRequested {
+                run = database
+                    .update_run(
+                        run.id,
+                        run.version,
+                        RunStatus::CancelRequested,
+                        run.process_id,
+                    )
+                    .expect("run cancellation requests");
+                task = database
+                    .transition_task(task.id, task.version, TaskStatus::CancelRequested)
+                    .expect("task cancellation requests");
+            }
+        }
+        assert_eq!(run.status, target_run_status);
+        assert_eq!(task.status, target_task_status);
+        assert_eq!(worktree.status, agentd_domain::WorktreeStatus::Active);
+        expected.push((run.id, task.id, worktree.id, path, target_run_status));
+    }
+
+    let event_count_before = database.list_events_after(0).expect("events list").len();
+    assert_eq!(database.recover_unsettled_runs().expect("runs recover"), 4);
+
+    for (run_id, task_id, worktree_id, path, original_run_status) in &expected {
+        let run = database.get_run(*run_id).expect("recovered run loads");
+        let expected_run_status = if *original_run_status == RunStatus::CancelRequested {
+            RunStatus::Cancelled
+        } else {
+            RunStatus::Failed
+        };
+        assert_eq!(run.status, expected_run_status);
+        assert!(run.process_id.is_none());
+        let expected_run_version = match *original_run_status {
+            RunStatus::Starting => 3,
+            RunStatus::Running => 4,
+            RunStatus::WaitingUser | RunStatus::CancelRequested => 5,
+            _ => unreachable!("only unsettled statuses are seeded"),
+        };
+        assert_eq!(run.version, expected_run_version);
+
+        let task = database.get_task(*task_id).expect("recovered task loads");
+        let expected_task_status = match *original_run_status {
+            RunStatus::WaitingUser | RunStatus::CancelRequested => TaskStatus::Cancelled,
+            _ => TaskStatus::Failed,
+        };
+        assert_eq!(task.status, expected_task_status);
+        assert!(task.version >= 4);
+
+        let worktree = database
+            .get_worktree(*worktree_id)
+            .expect("recovered worktree loads");
+        assert_eq!(worktree.status, agentd_domain::WorktreeStatus::Retained);
+        assert_eq!(worktree.version, 2);
+
+        let recovery_events = database
+            .list_events_after(0)
+            .expect("events list")
+            .into_iter()
+            .filter(|event| {
+                event.payload["reason"] == "host_restarted"
+                    && (event.entity_id == run_id.to_string()
+                        || event.entity_id == task_id.to_string()
+                        || event.entity_id == worktree_id.to_string())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(recovery_events.len(), 3);
+        assert!(recovery_events
+            .iter()
+            .all(|event| !event.payload.to_string().contains(path)));
+    }
+
+    let event_count_after = database.list_events_after(0).expect("events list").len();
+    assert_eq!(event_count_after, event_count_before + 12);
+    assert_eq!(
+        database
+            .recover_unsettled_runs()
+            .expect("recovery is idempotent"),
+        0
+    );
+    assert_eq!(
+        database.list_events_after(0).expect("events list").len(),
+        event_count_after
+    );
+}

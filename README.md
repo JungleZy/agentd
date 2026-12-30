@@ -77,6 +77,11 @@ cargo run -p agentd -- serve \
 除了 health、hello 和配对创建接口，资源 CRUD、Run 控制、事件列表和 WebSocket 都要求
 `Authorization: Bearer <refresh_token>`。写入接口还会检查对应 scope。
 
+`GET /api/v1/agents/probe?check_version=true` 返回当前 Host 上 Codex、Claude Code、OpenCode、
+Agy 和 Custom 五类适配器的能力声明与探测结果，需要 `host:read` scope。设置
+`check_version=false` 时只检查可执行文件和能力，不运行 provider 的版本命令。远程客户端对应
+提供 `RemoteClient::probe_agents`。
+
 ```text
 GET  /api/v1/health
 GET  /api/v1/hello
@@ -233,6 +238,11 @@ Coordinator Bot 会为已分配 Worker Bot 的 ready 任务原子地
 真正启动 Agent 仍通过对应 Run 的 `start-agent` 接口完成。
 
 架构约束和后续协议设计见 [`docs/design-v0.1.md`](docs/design-v0.1.md)。
+
+Host 启动时会在 HTTP 监听前恢复上一次进程退出时遗留的未结算 Run。`starting`、`running` 和
+`waiting_user` 进入 `failed`，`cancel_requested` 进入 `cancelled`。关联仍在活动状态的
+Worktree 会恢复为 `retained`。恢复在 SQLite 事务中执行并且可以重复执行，不会把 Run 默认为
+`completed`。
 
 ## 浏览器 E2E
 
