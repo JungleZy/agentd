@@ -1,6 +1,6 @@
 use agentd_domain::{
-    Artifact, Bot, BotId, BotRun, DeliveryStatus, Message, Project, ProjectId, RunId, Task,
-    TaskDependency, TaskId, TaskStatus, Worktree, WorktreeId,
+    Artifact, Bot, BotId, BotMemoryNote, BotMemorySearchHit, BotRun, DeliveryStatus, Message,
+    Project, ProjectId, RunId, Task, TaskDependency, TaskId, TaskStatus, Worktree, WorktreeId,
 };
 use agentd_storage::{ArtifactInput, Database, StorageError};
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,56 @@ pub enum ProjectToolRequest {
     ProjectRead { project_id: ProjectId },
     #[serde(rename = "bot.list")]
     BotList { project_id: ProjectId },
+    #[serde(rename = "bot.soul.read")]
+    BotSoulRead {
+        project_id: ProjectId,
+        bot_id: BotId,
+    },
+    #[serde(rename = "bot.soul.update")]
+    BotSoulUpdate {
+        project_id: ProjectId,
+        bot_id: BotId,
+        expected_version: i64,
+        soul_markdown: String,
+    },
+    #[serde(rename = "bot.memory.read")]
+    BotMemoryRead {
+        project_id: ProjectId,
+        bot_id: BotId,
+    },
+    #[serde(rename = "bot.memory.append_fact")]
+    BotMemoryAppendFact {
+        project_id: ProjectId,
+        bot_id: BotId,
+        expected_version: i64,
+        fact: String,
+    },
+    #[serde(rename = "bot.memory.search")]
+    BotMemorySearch {
+        project_id: ProjectId,
+        bot_id: BotId,
+        query: String,
+        limit: usize,
+    },
+    #[serde(rename = "bot.memory.note.list")]
+    BotMemoryNoteList {
+        project_id: ProjectId,
+        bot_id: BotId,
+    },
+    #[serde(rename = "bot.memory.note.read")]
+    BotMemoryNoteRead {
+        project_id: ProjectId,
+        bot_id: BotId,
+        topic: String,
+    },
+    #[serde(rename = "bot.memory.note.write")]
+    BotMemoryNoteWrite {
+        project_id: ProjectId,
+        bot_id: BotId,
+        topic: String,
+        content: String,
+        expected_version: Option<i64>,
+    },
     #[serde(rename = "task.list")]
     TaskList { project_id: ProjectId },
     #[serde(rename = "task.create")]
@@ -152,6 +202,9 @@ pub enum ProjectToolResponse {
     Bots {
         bots: Vec<Bot>,
     },
+    Bot {
+        bot: Bot,
+    },
     Tasks {
         tasks: Vec<Task>,
     },
@@ -180,6 +233,15 @@ pub enum ProjectToolResponse {
     },
     Worktree {
         worktree: Worktree,
+    },
+    BotMemorySearch {
+        hits: Vec<BotMemorySearchHit>,
+    },
+    BotMemoryNotes {
+        notes: Vec<BotMemoryNote>,
+    },
+    BotMemoryNote {
+        note: BotMemoryNote,
     },
 }
 
@@ -230,6 +292,62 @@ pub fn project_tool_descriptors() -> Vec<ToolDescriptor> {
             false,
             false,
             "List Bots belonging to the selected project",
+        ),
+        descriptor(
+            "bot.soul.read",
+            &["project:read"],
+            false,
+            false,
+            "Read a Bot soul and version from the selected project",
+        ),
+        descriptor(
+            "bot.soul.update",
+            &["project:write"],
+            true,
+            false,
+            "Update a Bot soul with optimistic concurrency",
+        ),
+        descriptor(
+            "bot.memory.read",
+            &["project:read"],
+            false,
+            false,
+            "Read a Bot main memory and version from the selected project",
+        ),
+        descriptor(
+            "bot.memory.append_fact",
+            &["task:write"],
+            false,
+            false,
+            "Prepend a dated fact to a Bot main memory",
+        ),
+        descriptor(
+            "bot.memory.search",
+            &["project:read"],
+            false,
+            false,
+            "Search a Bot main memory and notes with a bounded keyword query",
+        ),
+        descriptor(
+            "bot.memory.note.list",
+            &["project:read"],
+            false,
+            false,
+            "List memory notes for a Bot",
+        ),
+        descriptor(
+            "bot.memory.note.read",
+            &["project:read"],
+            false,
+            false,
+            "Read one Bot memory note by topic",
+        ),
+        descriptor(
+            "bot.memory.note.write",
+            &["task:write"],
+            false,
+            false,
+            "Create or update one Bot memory note",
         ),
         descriptor(
             "task.list",
@@ -427,6 +545,95 @@ impl ProjectToolExecutor {
             ProjectToolRequest::BotList { project_id } => Ok(ProjectToolResponse::Bots {
                 bots: self.database.list_bots(project_id).map_err(map_storage)?,
             }),
+            ProjectToolRequest::BotSoulRead { project_id, bot_id }
+            | ProjectToolRequest::BotMemoryRead { project_id, bot_id } => {
+                let bot = self.ensure_bot_project(bot_id, project_id)?;
+                Ok(ProjectToolResponse::Bot { bot })
+            }
+            ProjectToolRequest::BotSoulUpdate {
+                project_id,
+                bot_id,
+                expected_version,
+                soul_markdown,
+            } => {
+                self.ensure_bot_project(bot_id, project_id)?;
+                if actor.role == ToolActorRole::Worker {
+                    return Err(ToolError::RoleDenied);
+                }
+                Ok(ProjectToolResponse::Bot {
+                    bot: self
+                        .database
+                        .update_bot_soul(bot_id, expected_version, soul_markdown)
+                        .map_err(map_storage)?,
+                })
+            }
+            ProjectToolRequest::BotMemoryAppendFact {
+                project_id,
+                bot_id,
+                expected_version,
+                fact,
+            } => {
+                self.ensure_bot_project(bot_id, project_id)?;
+                self.ensure_worker_bot_write(actor, bot_id)?;
+                Ok(ProjectToolResponse::Bot {
+                    bot: self
+                        .database
+                        .append_bot_memory_fact(bot_id, expected_version, fact)
+                        .map_err(map_storage)?,
+                })
+            }
+            ProjectToolRequest::BotMemorySearch {
+                project_id,
+                bot_id,
+                query,
+                limit,
+            } => {
+                self.ensure_bot_project(bot_id, project_id)?;
+                Ok(ProjectToolResponse::BotMemorySearch {
+                    hits: self
+                        .database
+                        .search_bot_memory(bot_id, query, limit)
+                        .map_err(map_storage)?,
+                })
+            }
+            ProjectToolRequest::BotMemoryNoteList { project_id, bot_id } => {
+                self.ensure_bot_project(bot_id, project_id)?;
+                Ok(ProjectToolResponse::BotMemoryNotes {
+                    notes: self
+                        .database
+                        .list_bot_memory_notes(bot_id)
+                        .map_err(map_storage)?,
+                })
+            }
+            ProjectToolRequest::BotMemoryNoteRead {
+                project_id,
+                bot_id,
+                topic,
+            } => {
+                self.ensure_bot_project(bot_id, project_id)?;
+                Ok(ProjectToolResponse::BotMemoryNote {
+                    note: self
+                        .database
+                        .get_bot_memory_note(bot_id, topic)
+                        .map_err(map_storage)?,
+                })
+            }
+            ProjectToolRequest::BotMemoryNoteWrite {
+                project_id,
+                bot_id,
+                topic,
+                content,
+                expected_version,
+            } => {
+                self.ensure_bot_project(bot_id, project_id)?;
+                self.ensure_worker_bot_write(actor, bot_id)?;
+                Ok(ProjectToolResponse::BotMemoryNote {
+                    note: self
+                        .database
+                        .upsert_bot_memory_note(bot_id, topic, content, expected_version)
+                        .map_err(map_storage)?,
+                })
+            }
             ProjectToolRequest::TaskList { project_id } => Ok(ProjectToolResponse::Tasks {
                 tasks: self.database.list_tasks(project_id).map_err(map_storage)?,
             }),
@@ -674,6 +881,17 @@ impl ProjectToolExecutor {
         }
         Ok(bot)
     }
+
+    fn ensure_worker_bot_write(
+        &self,
+        actor: &ToolActorContext,
+        target_bot_id: BotId,
+    ) -> Result<(), ToolError> {
+        if actor.role == ToolActorRole::Worker && actor.bot_id != Some(target_bot_id) {
+            return Err(ToolError::RoleDenied);
+        }
+        Ok(())
+    }
 }
 
 impl ProjectToolRequest {
@@ -681,6 +899,14 @@ impl ProjectToolRequest {
         match self {
             Self::ProjectRead { .. } => "project.read",
             Self::BotList { .. } => "bot.list",
+            Self::BotSoulRead { .. } => "bot.soul.read",
+            Self::BotSoulUpdate { .. } => "bot.soul.update",
+            Self::BotMemoryRead { .. } => "bot.memory.read",
+            Self::BotMemoryAppendFact { .. } => "bot.memory.append_fact",
+            Self::BotMemorySearch { .. } => "bot.memory.search",
+            Self::BotMemoryNoteList { .. } => "bot.memory.note.list",
+            Self::BotMemoryNoteRead { .. } => "bot.memory.note.read",
+            Self::BotMemoryNoteWrite { .. } => "bot.memory.note.write",
             Self::TaskList { .. } => "task.list",
             Self::TaskCreate { .. } => "task.create",
             Self::TaskAssign { .. } => "task.assign",
@@ -703,6 +929,14 @@ impl ProjectToolRequest {
         match self {
             Self::ProjectRead { project_id }
             | Self::BotList { project_id }
+            | Self::BotSoulRead { project_id, .. }
+            | Self::BotSoulUpdate { project_id, .. }
+            | Self::BotMemoryRead { project_id, .. }
+            | Self::BotMemoryAppendFact { project_id, .. }
+            | Self::BotMemorySearch { project_id, .. }
+            | Self::BotMemoryNoteList { project_id, .. }
+            | Self::BotMemoryNoteRead { project_id, .. }
+            | Self::BotMemoryNoteWrite { project_id, .. }
             | Self::TaskList { project_id }
             | Self::TaskCreate { project_id, .. }
             | Self::TaskAssign { project_id, .. }
