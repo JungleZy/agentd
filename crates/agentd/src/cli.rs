@@ -66,6 +66,14 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: SecretsCommand,
     },
+    Pair {
+        #[command(subcommand)]
+        command: PairCommand,
+    },
+    Remote {
+        #[command(subcommand)]
+        command: RemoteCommand,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -153,5 +161,60 @@ pub(crate) enum SecretsCommand {
         name: String,
         #[arg(long)]
         data_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum PairCommand {
+    Create {
+        /// Name recorded for the client that will consume this invitation.
+        #[arg(long, required = true)]
+        client_name: String,
+        /// Loopback URL of the local agentd service.
+        #[arg(long, default_value = "http://127.0.0.1:8732")]
+        url: String,
+        /// Scopes to request for the one-time invitation.
+        #[arg(long, num_args = 1..)]
+        scope: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    Exchange {
+        /// One-time invitation URL returned by `pair create`.
+        invitation_url: String,
+        /// Alias to use for the paired remote host.
+        #[arg(long, required = true)]
+        name: String,
+        /// Client name sent to the remote host. Defaults to the host alias.
+        #[arg(long)]
+        client_name: Option<String>,
+        /// Scopes to request while consuming the invitation.
+        #[arg(long, num_args = 1..)]
+        scope: Vec<String>,
+        /// Secret-store name for the refresh token.
+        #[arg(long)]
+        credential_ref: Option<String>,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum RemoteCommand {
+    Probe {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        skip_version: bool,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
 }

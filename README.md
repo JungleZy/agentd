@@ -113,6 +113,9 @@ agentd-x86_64-pc-windows-msvc.exe.sha256
 | `agentd secrets list [--json] [--data-dir DIR]` | 只列出 secret 名称，不输出值。 |
 | `agentd secrets set NAME --from-stdin [--data-dir DIR]` | 从标准输入写入或替换用户私有 secret 文件。 |
 | `agentd secrets delete NAME [--data-dir DIR]` | 删除用户私有 secret。 |
+| `agentd pair create --client-name NAME [--url URL] [--scope SCOPE ...] [--json]` | 通过本机 loopback Host 生成一次性配对邀请。 |
+| `agentd pair exchange INVITATION_URL --name HOST_ALIAS [--client-name NAME] [--scope SCOPE ...] [--credential-ref REF] [--config-dir DIR] [--data-dir DIR] [--json]` | 消费邀请，把 refresh token 保存到私有 secrets，并把远程 Host 元数据写入 `hosts.toml`。 |
+| `agentd remote probe HOST_ALIAS [--skip-version] [--config-dir DIR] [--data-dir DIR] [--json]` | 使用已保存的 Host 凭据探测远程 Host 上的五类 Agent adapter。 |
 | `agentd mcp --project-id UUID --role worker\|coordinator\|user [--bot-id UUID] [--scope SCOPE ...] [--data-dir DIR]` | 通过 stdio 提供 newline-delimited JSON-RPC MCP 项目工具。每次工具调用都会重新检查项目、角色、Bot 归属和 scope。 |
 
 示例：
@@ -122,6 +125,10 @@ agentd probe --json
 agentd config validate .
 agentd hosts add --name build-host --url https://build.example.test --credential-ref build_token
 agentd secrets set build_token --from-stdin < ./build-token.txt
+agentd pair create --client-name laptop --scope host:read --scope project:read
+agentd pair exchange 'http://127.0.0.1:8732#ONE_TIME_TOKEN' --name build-host \
+  --config-dir ~/.config/agentd --data-dir ~/.local/state/agentd
+agentd remote probe build-host --skip-version
 agentd mcp --project-id 00000000-0000-0000-0000-000000000000 \
   --role coordinator --scope project:read --scope task:write
 ```

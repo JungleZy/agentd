@@ -1,15 +1,25 @@
 use crate::{
-    cli::{ConfigCommand, HostsCommand, McpRole, SecretsCommand},
+    cli::{ConfigCommand, HostsCommand, McpRole, PairCommand, RemoteCommand, SecretsCommand},
     config_sync::{self, SyncSummary},
     host_config::{HostEntry, HostStore},
     paths, project_config,
-    secrets::SecretStore,
+    secrets::{validate_secret_name, SecretStore},
 };
 use agentd_domain::ProjectId;
 use agentd_orchestration::{ProjectToolExecutor, ToolActorContext, ToolActorRole};
+use agentd_remote::{RemoteClient, RemoteClientMetadata};
 use agentd_storage::Database;
 use anyhow::{anyhow, Result};
-use std::{io::Read, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use serde::{Deserialize, Serialize};
+use std::{
+    io::Read,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
+
+const REMOTE_PROTOCOL_VERSION: u32 = 1;
 
 pub async fn run_serve(bind: SocketAddr, data_dir: Option<PathBuf>) -> Result<()> {
     crate::runtime::serve_command(bind, data_dir).await
@@ -245,6 +255,386 @@ pub fn run_secrets_delete(data_dir: Option<PathBuf>, name: String) -> Result<()>
     store.delete(&name)
 }
 
+#[derive(Debug, Deserialize)]
+struct PairCreateResponse {
+    protocol: u32,
+    invitation: String,
+    expires_at: String,
+    requested_scopes: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct PairCreateOutput {
+    invitation: String,
+    expires_at: String,
+    requested_scopes: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct PairCreateRequest<'a> {
+    client_name: &'a str,
+    requested_scopes: &'a [String],
+}
+
+#[derive(Debug, Deserialize)]
+struct PairExchangeResponse {
+    protocol: u32,
+    client_id: uuid::Uuid,
+    host_id: uuid::Uuid,
+    refresh_token: String,
+    granted_scopes: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct PairExchangeRequest<'a> {
+    protocol: u32,
+    bootstrap_token: &'a str,
+    client_name: &'a str,
+    requested_scopes: &'a [String],
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct PairExchangeOutput {
+    alias: String,
+    host_id: String,
+    url: String,
+    credential_ref: String,
+    granted_scopes: Vec<String>,
+}
+
+fn parse_base_url(value: &str, require_loopback: bool) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(value).map_err(|_| anyhow!("invalid URL"))?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || (url.path() != "/" && !url.path().is_empty())
+    {
+        return Err(anyhow!("URL must be a base HTTP or HTTPS URL"));
+    }
+    if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+        return Err(anyhow!("URL must use HTTP or HTTPS and include a host"));
+    }
+    if require_loopback {
+        let host = url.host_str().unwrap_or_default();
+        let is_loopback = host
+            .parse::<IpAddr>()
+            .map(|address| address.is_loopback())
+            .unwrap_or(false);
+        if !is_loopback {
+            return Err(anyhow!("pair create URL must use a loopback host"));
+        }
+    } else if url.scheme() == "http" {
+        let host = url.host_str().unwrap_or_default();
+        let is_loopback = host
+            .parse::<IpAddr>()
+            .map(|address| address.is_loopback())
+            .unwrap_or(false);
+        if !is_loopback {
+            return Err(anyhow!("HTTP invitation URLs must use a loopback host"));
+        }
+    }
+    Ok(url)
+}
+
+fn api_url(mut base: reqwest::Url, path: &str) -> reqwest::Url {
+    base.set_path(path);
+    base.set_query(None);
+    base.set_fragment(None);
+    base
+}
+
+fn parse_invitation(value: &str) -> Result<(reqwest::Url, String)> {
+    let invitation = reqwest::Url::parse(value).map_err(|_| anyhow!("invalid invitation URL"))?;
+    let token = invitation
+        .fragment()
+        .filter(|fragment| !fragment.is_empty())
+        .ok_or_else(|| anyhow!("invitation URL has no pairing token"))?
+        .to_string();
+    let mut base = invitation;
+    base.set_fragment(None);
+    parse_base_url(base.as_str(), false)?;
+    Ok((base, token))
+}
+
+fn http_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|_| anyhow!("unable to create HTTP client"))
+}
+
+pub(crate) async fn pair_create_output(
+    client_name: &str,
+    url: &str,
+    requested_scopes: Vec<String>,
+) -> Result<PairCreateOutput> {
+    if client_name.trim().is_empty() {
+        return Err(anyhow!("client name is required"));
+    }
+    let base = parse_base_url(url, true)?;
+    let response = http_client()?
+        .post(api_url(base, "/api/v1/pair/create"))
+        .json(&PairCreateRequest {
+            client_name,
+            requested_scopes: &requested_scopes,
+        })
+        .send()
+        .await
+        .map_err(|_| anyhow!("pair create request failed"))?;
+    if !response.status().is_success() {
+        return Err(anyhow!(
+            "pair create request failed with status {}",
+            response.status()
+        ));
+    }
+    let response = response
+        .json::<PairCreateResponse>()
+        .await
+        .map_err(|_| anyhow!("pair create response was invalid"))?;
+    if response.protocol != REMOTE_PROTOCOL_VERSION || response.invitation.trim().is_empty() {
+        return Err(anyhow!("pair create response has an invalid protocol"));
+    }
+    Ok(PairCreateOutput {
+        invitation: response.invitation,
+        expires_at: response.expires_at,
+        requested_scopes: response.requested_scopes,
+    })
+}
+
+pub async fn run_pair_create(
+    client_name: String,
+    url: String,
+    requested_scopes: Vec<String>,
+    json: bool,
+) -> Result<()> {
+    let output = pair_create_output(&client_name, &url, requested_scopes).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        println!("invitation: {}", output.invitation);
+        println!("expires_at: {}", output.expires_at);
+        println!(
+            "requested_scopes: {}",
+            if output.requested_scopes.is_empty() {
+                "-".to_string()
+            } else {
+                output.requested_scopes.join(", ")
+            }
+        );
+    }
+    Ok(())
+}
+
+pub(crate) async fn pair_exchange_output(
+    invitation: &str,
+    alias: String,
+    client_name: Option<String>,
+    requested_scopes: Vec<String>,
+    credential_ref: Option<String>,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<PairExchangeOutput> {
+    crate::host_config::validate_alias(&alias)?;
+    let credential_ref = credential_ref.unwrap_or_else(|| format!("host-{alias}-token"));
+    validate_secret_name(&credential_ref)?;
+    let config_dir = config_dir.unwrap_or_else(paths::default_config_dir);
+    let data_dir = data_dir.unwrap_or_else(paths::default_data_dir);
+    let host_store = HostStore::new(&config_dir);
+    if host_store.list()?.iter().any(|entry| entry.name == alias) {
+        return Err(anyhow!("host alias already exists"));
+    }
+    let secret_store = SecretStore::new(&data_dir);
+    if secret_store
+        .list()?
+        .iter()
+        .any(|name| name == &credential_ref)
+    {
+        return Err(anyhow!("credential reference already exists"));
+    }
+
+    let (base_url, bootstrap_token) = parse_invitation(invitation)?;
+    let client_name = client_name.unwrap_or_else(|| alias.clone());
+    if client_name.trim().is_empty() {
+        return Err(anyhow!("client name is required"));
+    }
+    let response = http_client()?
+        .post(api_url(base_url.clone(), "/api/v1/pair/exchange"))
+        .json(&PairExchangeRequest {
+            protocol: REMOTE_PROTOCOL_VERSION,
+            bootstrap_token: &bootstrap_token,
+            client_name: &client_name,
+            requested_scopes: &requested_scopes,
+        })
+        .send()
+        .await
+        .map_err(|_| anyhow!("pair exchange request failed"))?;
+    if !response.status().is_success() {
+        return Err(anyhow!(
+            "pair exchange request failed with status {}",
+            response.status()
+        ));
+    }
+    let response = response
+        .json::<PairExchangeResponse>()
+        .await
+        .map_err(|_| anyhow!("pair exchange response was invalid"))?;
+    if response.protocol != REMOTE_PROTOCOL_VERSION || response.refresh_token.is_empty() {
+        return Err(anyhow!("pair exchange response has an invalid protocol"));
+    }
+
+    let remote_client = RemoteClient::from_metadata(
+        RemoteClientMetadata {
+            protocol: response.protocol,
+            base_url: base_url.to_string(),
+            client_id: response.client_id,
+            host_id: response.host_id,
+        },
+        response.refresh_token.clone(),
+    )
+    .map_err(|_| anyhow!("pair exchange response has invalid host metadata"))?;
+    let metadata = remote_client.metadata();
+    secret_store.set(&credential_ref, &response.refresh_token)?;
+    let entry = HostEntry {
+        name: alias.clone(),
+        url: metadata.base_url.clone(),
+        host_id: Some(metadata.host_id.to_string()),
+        default_labels: Vec::new(),
+        credential_ref: Some(credential_ref.clone()),
+    };
+    if let Err(error) = host_store.add(entry) {
+        let _ = secret_store.delete(&credential_ref);
+        return Err(error);
+    }
+    Ok(PairExchangeOutput {
+        alias,
+        host_id: metadata.host_id.to_string(),
+        url: metadata.base_url,
+        credential_ref,
+        granted_scopes: response.granted_scopes,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_pair_exchange(
+    invitation: String,
+    alias: String,
+    client_name: Option<String>,
+    requested_scopes: Vec<String>,
+    credential_ref: Option<String>,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output = pair_exchange_output(
+        &invitation,
+        alias,
+        client_name,
+        requested_scopes,
+        credential_ref,
+        config_dir,
+        data_dir,
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        println!("alias: {}", output.alias);
+        println!("host_id: {}", output.host_id);
+        println!("url: {}", output.url);
+        println!("credential_ref: {}", output.credential_ref);
+        println!(
+            "granted_scopes: {}",
+            if output.granted_scopes.is_empty() {
+                "-".to_string()
+            } else {
+                output.granted_scopes.join(", ")
+            }
+        );
+    }
+    Ok(())
+}
+
+pub(crate) async fn remote_probe_output(
+    alias: &str,
+    skip_version: bool,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    crate::host_config::validate_alias(alias)?;
+    let host_store = HostStore::new(config_dir.unwrap_or_else(paths::default_config_dir));
+    let entry = host_store
+        .list()?
+        .into_iter()
+        .find(|entry| entry.name == alias)
+        .ok_or_else(|| anyhow!("host alias not found"))?;
+    let credential_ref = entry
+        .credential_ref
+        .ok_or_else(|| anyhow!("host has no credential reference"))?;
+    let host_id = entry
+        .host_id
+        .as_deref()
+        .ok_or_else(|| anyhow!("host has no host id"))?
+        .parse::<uuid::Uuid>()
+        .map_err(|_| anyhow!("host id is invalid"))?;
+    let token =
+        SecretStore::new(data_dir.unwrap_or_else(paths::default_data_dir)).read(&credential_ref)?;
+    let client = RemoteClient::from_metadata(
+        RemoteClientMetadata {
+            protocol: REMOTE_PROTOCOL_VERSION,
+            base_url: entry.url,
+            client_id: uuid::Uuid::nil(),
+            host_id,
+        },
+        token,
+    )
+    .map_err(|_| anyhow!("host metadata is invalid"))?;
+    client
+        .probe_agents(!skip_version)
+        .await
+        .map_err(|_| anyhow!("remote probe request failed"))
+}
+
+pub async fn run_remote_probe(
+    alias: String,
+    skip_version: bool,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output = remote_probe_output(&alias, skip_version, config_dir, data_dir).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        let agents = output
+            .get("agents")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| anyhow!("remote probe response was invalid"))?;
+        for agent in agents {
+            let display_name = agent
+                .get("display_name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown");
+            let status = agent
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown");
+            let path = agent
+                .get("resolved_path")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("-");
+            let version = agent
+                .get("version")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("-");
+            println!("{display_name}: status={status}, path={path}, version={version}");
+        }
+    }
+    Ok(())
+}
+
 fn host_to_json(entry: &HostEntry) -> serde_json::Value {
     let mut output = serde_json::Map::new();
     output.insert("name".into(), serde_json::Value::String(entry.name.clone()));
@@ -351,6 +741,45 @@ pub async fn dispatch(command: crate::cli::Command) -> Result<()> {
                 name,
                 data_dir: nested_data_dir,
             } => run_secrets_delete(nested_data_dir.or(data_dir), name),
+        },
+        crate::cli::Command::Pair { command } => match command {
+            PairCommand::Create {
+                client_name,
+                url,
+                scope,
+                json,
+            } => run_pair_create(client_name, url, scope, json).await,
+            PairCommand::Exchange {
+                invitation_url,
+                name,
+                client_name,
+                scope,
+                credential_ref,
+                config_dir,
+                data_dir,
+                json,
+            } => {
+                run_pair_exchange(
+                    invitation_url,
+                    name,
+                    client_name,
+                    scope,
+                    credential_ref,
+                    config_dir,
+                    data_dir,
+                    json,
+                )
+                .await
+            }
+        },
+        crate::cli::Command::Remote { command } => match command {
+            RemoteCommand::Probe {
+                host_alias,
+                skip_version,
+                config_dir,
+                data_dir,
+                json,
+            } => run_remote_probe(host_alias, skip_version, config_dir, data_dir, json).await,
         },
     }
 }

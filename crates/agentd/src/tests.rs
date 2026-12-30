@@ -1,5 +1,6 @@
 use super::{
     cli::Cli,
+    commands::{pair_create_output, pair_exchange_output, remote_probe_output},
     config_sync,
     host_config::{HostEntry, HostStore},
     mcp::serve_stdio,
@@ -12,7 +13,8 @@ use agentd_orchestration::{ProjectToolExecutor, ToolActorContext, ToolActorRole}
 use agentd_storage::Database;
 use clap::Parser;
 use serde_json::{json, Value};
-use std::{fs, io::Cursor, path::PathBuf, sync::Arc};
+use std::{fs, io::Cursor, net::SocketAddr, path::PathBuf, sync::Arc};
+use tokio::net::TcpListener;
 use uuid::Uuid;
 fn temp() -> PathBuf {
     let p = std::env::temp_dir().join(format!(
@@ -264,6 +266,128 @@ fn cli_parses_commands() {
         "/tmp/agentd-state"
     ])
     .is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "pair",
+        "create",
+        "--client-name",
+        "laptop",
+        "--scope",
+        "host:read",
+        "project:read",
+        "--json"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "pair",
+        "exchange",
+        "http://127.0.0.1:8732#invite",
+        "--name",
+        "build-host",
+        "--client-name",
+        "laptop",
+        "--credential-ref",
+        "build-token",
+        "--config-dir",
+        "/tmp/agentd-config",
+        "--data-dir",
+        "/tmp/agentd-state",
+        "--json"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "remote",
+        "probe",
+        "build-host",
+        "--skip-version",
+        "--config-dir",
+        "/tmp/agentd-config",
+        "--data-dir",
+        "/tmp/agentd-state",
+        "--json"
+    ])
+    .is_ok());
+}
+
+#[tokio::test]
+async fn pair_and_remote_cli_round_trip_persists_secret_and_host_without_leaking_token() {
+    let database = Arc::new(Database::open_in_memory().unwrap());
+    let app = agentd_server::router(database);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let non_loopback = pair_create_output("cli-test", "https://example.test:8732", Vec::new())
+        .await
+        .unwrap_err();
+    assert!(non_loopback.to_string().contains("loopback"));
+
+    let created = pair_create_output(
+        "cli-test",
+        &format!("http://{address}"),
+        vec!["host:read".to_string()],
+    )
+    .await
+    .unwrap();
+    let created_json = serde_json::to_value(&created).unwrap();
+    let invitation = created_json["invitation"].as_str().unwrap().to_string();
+    assert!(invitation.starts_with("http://127.0.0.1:"));
+
+    let config_dir = temp();
+    let data_dir = temp();
+    let exchanged = pair_exchange_output(
+        &invitation,
+        "build-host".to_string(),
+        None,
+        vec!["host:read".to_string()],
+        None,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    let exchanged_json = serde_json::to_value(&exchanged).unwrap();
+    let credential_ref = exchanged_json["credential_ref"].as_str().unwrap();
+    assert_eq!(credential_ref, "host-build-host-token");
+    assert_eq!(exchanged_json["granted_scopes"], json!(["host:read"]));
+    let refresh_token = SecretStore::new(&data_dir).read(credential_ref).unwrap();
+    assert!(!refresh_token.is_empty());
+    assert!(!exchanged_json.to_string().contains(&refresh_token));
+
+    let hosts = HostStore::new(&config_dir).list().unwrap();
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0].name, "build-host");
+    assert_eq!(
+        hosts[0].host_id.as_deref(),
+        Some(exchanged_json["host_id"].as_str().unwrap())
+    );
+    assert_eq!(hosts[0].credential_ref.as_deref(), Some(credential_ref));
+    assert!(!fs::read_to_string(config_dir.join("hosts.toml"))
+        .unwrap()
+        .contains(&refresh_token));
+    let probe = remote_probe_output(
+        "build-host",
+        true,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(probe["protocol"], 1);
+    assert_eq!(probe["agents"].as_array().unwrap().len(), 5);
+
+    server.abort();
+    fs::remove_dir_all(config_dir).unwrap();
+    fs::remove_dir_all(data_dir).unwrap();
 }
 
 fn config_sync_fixture() -> (PathBuf, PathBuf, Uuid) {

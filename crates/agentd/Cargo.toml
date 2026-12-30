@@ -19,6 +19,7 @@ serde_json.workspace = true
 agentd-execution = { path = "../agentd-execution" }
 agentd-worktrees = { path = "../agentd-worktrees" }
 agentd-server = { path = "../agentd-server" }
+agentd-remote = { path = "../agentd-remote" }
 agentd-storage = { path = "../agentd-storage" }
 anyhow.workspace = true
 axum.workspace = true
