@@ -15,12 +15,14 @@ use serde::{Deserialize, Serialize};
 use std::{
     io::Read,
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
 const REMOTE_PROTOCOL_VERSION: u32 = 1;
+const DEFAULT_MEMORY_SEARCH_LIMIT: usize = 50;
+const MAX_REMOTE_WORKTREE_DIFF_BYTES: usize = 256 * 1024;
 
 pub async fn run_serve(bind: SocketAddr, data_dir: Option<PathBuf>) -> Result<()> {
     crate::runtime::serve_command(bind, data_dir).await
@@ -883,6 +885,479 @@ pub async fn run_remote_schedule(
     Ok(())
 }
 
+fn read_regular_file(path: &Path) -> Result<String> {
+    let metadata =
+        std::fs::symlink_metadata(path).map_err(|_| anyhow!("unable to read set file"))?;
+    if metadata.file_type().is_symlink() {
+        return Err(anyhow!("set file must not be a symbolic link"));
+    }
+    if !metadata.is_file() {
+        return Err(anyhow!("set file must be a regular file"));
+    }
+    std::fs::read_to_string(path).map_err(|_| anyhow!("unable to read set file"))
+}
+
+pub(crate) async fn remote_bot_soul_output(
+    alias: &str,
+    bot_id: uuid::Uuid,
+    set_file: Option<PathBuf>,
+    expected_version: Option<i64>,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    let output = match (set_file, expected_version) {
+        (Some(path), Some(expected_version)) => {
+            let soul_markdown = read_regular_file(&path)?;
+            let client = remote_client_for_alias(alias, config_dir, data_dir, false)?;
+            client
+                .update_bot_soul(bot_id, expected_version, &soul_markdown)
+                .await
+                .map_err(|_| anyhow!("remote bot soul update request failed"))?
+        }
+        (Some(_), None) => {
+            return Err(anyhow!(
+                "--expected-version is required when --set-file is provided"
+            ))
+        }
+        (None, Some(_)) => {
+            return Err(anyhow!(
+                "--set-file is required when --expected-version is provided"
+            ))
+        }
+        (None, None) => {
+            let client = remote_client_for_alias(alias, config_dir, data_dir, false)?;
+            client
+                .get_bot_soul(bot_id)
+                .await
+                .map_err(|_| anyhow!("remote bot soul request failed"))?
+        }
+    };
+    if !output.is_object()
+        || output.get("bot_id").and_then(serde_json::Value::as_str) != Some(&bot_id.to_string())
+        || output
+            .get("soul_markdown")
+            .and_then(serde_json::Value::as_str)
+            .is_none()
+        || output
+            .get("version")
+            .and_then(serde_json::Value::as_i64)
+            .is_none()
+    {
+        return Err(anyhow!("remote bot soul response was invalid"));
+    }
+    Ok(output)
+}
+
+pub async fn run_remote_bot_soul(
+    alias: String,
+    bot_id: uuid::Uuid,
+    set_file: Option<PathBuf>,
+    expected_version: Option<i64>,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output = remote_bot_soul_output(
+        &alias,
+        bot_id,
+        set_file,
+        expected_version,
+        config_dir,
+        data_dir,
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        println!("bot_id: {}", output["bot_id"]);
+        println!("version: {}", output["version"]);
+        println!("soul:");
+        let soul = output["soul_markdown"]
+            .as_str()
+            .ok_or_else(|| anyhow!("remote bot soul response was invalid"))?;
+        print!("{soul}");
+        if !soul.ends_with('\n') {
+            println!();
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn remote_bot_memory_output(
+    alias: &str,
+    bot_id: uuid::Uuid,
+    append_fact: Option<String>,
+    expected_version: Option<i64>,
+    search: Option<String>,
+    limit: Option<usize>,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    if append_fact.is_some() && search.is_some() {
+        return Err(anyhow!(
+            "--append-fact and --search cannot be used together"
+        ));
+    }
+    if append_fact.is_some() && expected_version.is_none() {
+        return Err(anyhow!(
+            "--expected-version is required when --append-fact is provided"
+        ));
+    }
+    if append_fact.is_none() && expected_version.is_some() {
+        return Err(anyhow!("--expected-version requires --append-fact"));
+    }
+    if search.is_none() && limit.is_some() {
+        return Err(anyhow!("--limit requires --search"));
+    }
+
+    let searching = search.is_some();
+    let client = remote_client_for_alias(alias, config_dir, data_dir, false)?;
+    let output = match (append_fact, search) {
+        (Some(fact), None) => client
+            .append_bot_memory_fact(
+                bot_id,
+                expected_version.expect("append fact version was checked"),
+                &fact,
+            )
+            .await
+            .map_err(|_| anyhow!("remote bot memory append request failed"))?,
+        (None, Some(query)) => client
+            .search_bot_memory(bot_id, &query, limit.unwrap_or(DEFAULT_MEMORY_SEARCH_LIMIT))
+            .await
+            .map_err(|_| anyhow!("remote bot memory search request failed"))?,
+        (None, None) => client
+            .get_bot_memory(bot_id)
+            .await
+            .map_err(|_| anyhow!("remote bot memory request failed"))?,
+        (Some(_), Some(_)) => unreachable!("append and search were checked above"),
+    };
+    if output.get("bot_id").and_then(serde_json::Value::as_str) != Some(&bot_id.to_string()) {
+        return Err(anyhow!("remote bot memory response was invalid"));
+    }
+    if searching {
+        if output
+            .get("hits")
+            .and_then(serde_json::Value::as_array)
+            .is_none()
+            || output
+                .get("query")
+                .and_then(serde_json::Value::as_str)
+                .is_none()
+            || output
+                .get("limit")
+                .and_then(serde_json::Value::as_u64)
+                .is_none()
+        {
+            return Err(anyhow!("remote bot memory search response was invalid"));
+        }
+    } else if output
+        .get("memory_markdown")
+        .and_then(serde_json::Value::as_str)
+        .is_none()
+        || output
+            .get("version")
+            .and_then(serde_json::Value::as_i64)
+            .is_none()
+    {
+        return Err(anyhow!("remote bot memory response was invalid"));
+    }
+    Ok(output)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_remote_bot_memory(
+    alias: String,
+    bot_id: uuid::Uuid,
+    append_fact: Option<String>,
+    expected_version: Option<i64>,
+    search: Option<String>,
+    limit: Option<usize>,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let searching = search.is_some();
+    let output = remote_bot_memory_output(
+        &alias,
+        bot_id,
+        append_fact,
+        expected_version,
+        search,
+        limit,
+        config_dir,
+        data_dir,
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else if searching {
+        println!("bot_id: {}", output["bot_id"]);
+        println!("query: {}", output["query"]);
+        println!("limit: {}", output["limit"]);
+        let hits = output["hits"]
+            .as_array()
+            .ok_or_else(|| anyhow!("remote bot memory search response was invalid"))?;
+        println!("hits: {}", hits.len());
+        for hit in hits {
+            let source = format_memory_hit_source(hit.get("source"));
+            let line_number = hit
+                .get("line_number")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let snippet = hit
+                .get("snippet")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            println!("  {source}:{line_number}: {snippet}");
+        }
+    } else {
+        println!("bot_id: {}", output["bot_id"]);
+        println!("version: {}", output["version"]);
+        println!("memory:");
+        let memory = output["memory_markdown"]
+            .as_str()
+            .ok_or_else(|| anyhow!("remote bot memory response was invalid"))?;
+        print!("{memory}");
+        if !memory.ends_with('\n') {
+            println!();
+        }
+    }
+    Ok(())
+}
+
+fn format_memory_hit_source(source: Option<&serde_json::Value>) -> String {
+    match source {
+        Some(value) if value.as_str() == Some("main_memory") => "main_memory".to_string(),
+        Some(value) => value
+            .get("note")
+            .and_then(|note| note.get("topic"))
+            .and_then(serde_json::Value::as_str)
+            .map(|topic| format!("note:{topic}"))
+            .unwrap_or_else(|| "unknown".to_string()),
+        None => "unknown".to_string(),
+    }
+}
+
+fn cap_worktree_diff_output(mut output: serde_json::Value) -> Result<serde_json::Value> {
+    let patch = output
+        .get("patch")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow!("remote worktree diff response was invalid"))?
+        .to_string();
+    let service_max_bytes = output
+        .get("max_bytes")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok())
+        .unwrap_or(MAX_REMOTE_WORKTREE_DIFF_BYTES);
+    let max_bytes = service_max_bytes.min(MAX_REMOTE_WORKTREE_DIFF_BYTES);
+    if patch.len() > max_bytes {
+        let mut boundary = max_bytes;
+        while boundary > 0 && !patch.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        let patch = &patch[..boundary];
+        output["patch"] = serde_json::Value::String(patch.to_string());
+        output["bytes"] = serde_json::Value::from(patch.len());
+        output["max_bytes"] = serde_json::Value::from(max_bytes);
+        output["truncated"] = serde_json::Value::Bool(true);
+    }
+    Ok(output)
+}
+
+pub(crate) async fn remote_worktree_diff_output(
+    alias: &str,
+    worktree_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    let client = remote_client_for_alias(alias, config_dir, data_dir, false)?;
+    let output = client
+        .worktree_diff(worktree_id, Some(MAX_REMOTE_WORKTREE_DIFF_BYTES))
+        .await
+        .map_err(|_| anyhow!("remote worktree diff request failed"))?;
+    cap_worktree_diff_output(output)
+}
+
+pub async fn run_remote_worktree_diff(
+    alias: String,
+    worktree_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output = remote_worktree_diff_output(&alias, worktree_id, config_dir, data_dir).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        println!("worktree_id: {}", output["worktree_id"]);
+        println!("project_id: {}", output["project_id"]);
+        println!(
+            "task_id: {}",
+            output.get("task_id").unwrap_or(&serde_json::Value::Null)
+        );
+        println!("branch: {}", output["branch"]);
+        println!("dirty: {}", output["dirty"]);
+        println!("bytes: {} / {}", output["bytes"], output["max_bytes"]);
+        println!("truncated: {}", output["truncated"]);
+        let files = output["files"]
+            .as_array()
+            .ok_or_else(|| anyhow!("remote worktree diff response was invalid"))?;
+        println!("files: {}", files.len());
+        for file in files {
+            println!(
+                "  {} {} +{} -{}",
+                file.get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("?"),
+                file.get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("?"),
+                file.get("insertions")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+                file.get("deletions")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+            );
+        }
+        println!("patch:");
+        let patch = output["patch"]
+            .as_str()
+            .ok_or_else(|| anyhow!("remote worktree diff response was invalid"))?;
+        print!("{patch}");
+        if !patch.ends_with('\n') {
+            println!();
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn remote_mcp_config_output(
+    alias: &str,
+    run_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    let client = remote_client_for_alias(alias, config_dir, data_dir, false)?;
+    let response = client
+        .run_mcp_config(run_id)
+        .await
+        .map_err(|_| anyhow!("remote MCP config request failed"))?;
+    let command = response
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow!("remote MCP config response was invalid"))?;
+    let args = response
+        .get("args")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow!("remote MCP config response was invalid"))?;
+    if args.iter().any(|arg| arg.as_str().is_none()) {
+        return Err(anyhow!("remote MCP config response was invalid"));
+    }
+    let protocol = response
+        .get("protocol")
+        .cloned()
+        .ok_or_else(|| anyhow!("remote MCP config response was invalid"))?;
+    let response_run_id = response
+        .get("run_id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow!("remote MCP config response was invalid"))?;
+    if response_run_id != run_id.to_string() || command.trim().is_empty() {
+        return Err(anyhow!("remote MCP config response was invalid"));
+    }
+    let project_id = response
+        .get("project_id")
+        .cloned()
+        .ok_or_else(|| anyhow!("remote MCP config response was invalid"))?;
+    let bot_id = response
+        .get("bot_id")
+        .cloned()
+        .ok_or_else(|| anyhow!("remote MCP config response was invalid"))?;
+    let role = response
+        .get("role")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow!("remote MCP config response was invalid"))?;
+    Ok(serde_json::json!({
+        "protocol": protocol,
+        "run_id": response_run_id,
+        "project_id": project_id,
+        "bot_id": bot_id,
+        "role": role,
+        "command": command,
+        "args": args,
+    }))
+}
+
+pub async fn run_remote_mcp_config(
+    alias: String,
+    run_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output = remote_mcp_config_output(&alias, run_id, config_dir, data_dir).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        println!("command: {}", output["command"]);
+        println!("args:");
+        for arg in output["args"]
+            .as_array()
+            .ok_or_else(|| anyhow!("remote MCP config response was invalid"))?
+        {
+            println!("  {}", arg.as_str().unwrap_or(""));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn remote_task_retry_output(
+    alias: &str,
+    task_id: uuid::Uuid,
+    expected_version: i64,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    let client = remote_client_for_alias(alias, config_dir, data_dir, false)?;
+    let output = client
+        .retry_task(task_id, expected_version)
+        .await
+        .map_err(|_| anyhow!("remote task retry request failed"))?;
+    let returned_task_id = output
+        .get("task")
+        .and_then(|task| task.get("id"))
+        .and_then(serde_json::Value::as_str);
+    if returned_task_id != Some(&task_id.to_string()) {
+        return Err(anyhow!("remote task retry response was invalid"));
+    }
+    Ok(output)
+}
+
+pub async fn run_remote_task_retry(
+    alias: String,
+    task_id: uuid::Uuid,
+    expected_version: i64,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output =
+        remote_task_retry_output(&alias, task_id, expected_version, config_dir, data_dir).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        let task = output
+            .get("task")
+            .ok_or_else(|| anyhow!("remote task retry response was invalid"))?;
+        println!("task_id: {}", task["id"]);
+        println!("status: {}", task["status"]);
+        println!("delivery_status: {}", task["delivery_status"]);
+        println!("version: {}", task["version"]);
+    }
+    Ok(())
+}
+
 fn format_json_list(value: &serde_json::Value) -> String {
     value
         .as_array()
@@ -1073,6 +1548,84 @@ pub async fn dispatch(command: crate::cli::Command) -> Result<()> {
                     host_alias,
                     project_id,
                     coordinator_bot_id,
+                    config_dir,
+                    data_dir,
+                    json,
+                )
+                .await
+            }
+            RemoteCommand::BotSoul {
+                host_alias,
+                bot_id,
+                set_file,
+                expected_version,
+                config_dir,
+                data_dir,
+                json,
+            } => {
+                run_remote_bot_soul(
+                    host_alias,
+                    bot_id,
+                    set_file,
+                    expected_version,
+                    config_dir,
+                    data_dir,
+                    json,
+                )
+                .await
+            }
+            RemoteCommand::BotMemory {
+                host_alias,
+                bot_id,
+                append_fact,
+                expected_version,
+                search,
+                limit,
+                config_dir,
+                data_dir,
+                json,
+            } => {
+                run_remote_bot_memory(
+                    host_alias,
+                    bot_id,
+                    append_fact,
+                    expected_version,
+                    search,
+                    limit,
+                    config_dir,
+                    data_dir,
+                    json,
+                )
+                .await
+            }
+            RemoteCommand::WorktreeDiff {
+                host_alias,
+                worktree_id,
+                config_dir,
+                data_dir,
+                json,
+            } => {
+                run_remote_worktree_diff(host_alias, worktree_id, config_dir, data_dir, json).await
+            }
+            RemoteCommand::McpConfig {
+                host_alias,
+                run_id,
+                config_dir,
+                data_dir,
+                json,
+            } => run_remote_mcp_config(host_alias, run_id, config_dir, data_dir, json).await,
+            RemoteCommand::TaskRetry {
+                host_alias,
+                task_id,
+                expected_version,
+                config_dir,
+                data_dir,
+                json,
+            } => {
+                run_remote_task_retry(
+                    host_alias,
+                    task_id,
+                    expected_version,
                     config_dir,
                     data_dir,
                     json,

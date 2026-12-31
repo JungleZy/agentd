@@ -1,8 +1,10 @@
 use super::{
     cli::Cli,
     commands::{
-        pair_create_output, pair_exchange_output, remote_connect_output, remote_probe_output,
-        remote_projects_output, remote_schedule_output,
+        pair_create_output, pair_exchange_output, remote_bot_memory_output, remote_bot_soul_output,
+        remote_connect_output, remote_mcp_config_output, remote_probe_output,
+        remote_projects_output, remote_schedule_output, remote_task_retry_output,
+        remote_worktree_diff_output,
     },
     config_sync,
     doctor::{build_report, CheckStatus},
@@ -363,6 +365,88 @@ fn cli_parses_commands() {
         "--json"
     ])
     .is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "remote",
+        "bot-soul",
+        "build-host",
+        "--bot-id",
+        "00000000-0000-0000-0000-000000000002",
+        "--set-file",
+        "SOUL.md",
+        "--expected-version",
+        "3",
+        "--config-dir",
+        "/tmp/agentd-config",
+        "--data-dir",
+        "/tmp/agentd-state",
+        "--json"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "remote",
+        "bot-memory",
+        "build-host",
+        "--bot-id",
+        "00000000-0000-0000-0000-000000000002",
+        "--append-fact",
+        "shipped",
+        "--expected-version",
+        "3",
+        "--config-dir",
+        "/tmp/agentd-config",
+        "--data-dir",
+        "/tmp/agentd-state",
+        "--json"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "remote",
+        "bot-memory",
+        "build-host",
+        "--bot-id",
+        "00000000-0000-0000-0000-000000000002",
+        "--search",
+        "ship",
+        "--limit",
+        "5",
+        "--json"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "remote",
+        "worktree-diff",
+        "build-host",
+        "--worktree-id",
+        "00000000-0000-0000-0000-000000000003",
+        "--json"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "remote",
+        "mcp-config",
+        "build-host",
+        "--run-id",
+        "00000000-0000-0000-0000-000000000004",
+        "--json"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "remote",
+        "task-retry",
+        "build-host",
+        "--task-id",
+        "00000000-0000-0000-0000-000000000005",
+        "--expected-version",
+        "7",
+        "--json"
+    ])
+    .is_ok());
 }
 
 #[tokio::test]
@@ -660,6 +744,270 @@ async fn remote_connect_projects_and_schedule_round_trip_without_token_output() 
     server.abort();
     fs::remove_dir_all(config_dir).unwrap();
     fs::remove_dir_all(data_dir).unwrap();
+}
+
+#[tokio::test]
+async fn remote_bot_worktree_mcp_and_retry_cli_round_trip_without_token_output() {
+    let root = temp();
+    let root_string = root.to_str().unwrap().to_string();
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(["-C", root_string.as_str()])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(git(&["init"]).status.success());
+    assert!(git(&["branch", "-M", "main"]).status.success());
+    assert!(git(&["config", "user.name", "agentd-cli-test"])
+        .status
+        .success());
+    assert!(git(&["config", "user.email", "agentd-cli@example.test"])
+        .status
+        .success());
+    fs::write(root.join("README.md"), "initial\n").unwrap();
+    assert!(git(&["add", "."]).status.success());
+    assert!(git(&["commit", "-m", "initial"]).status.success());
+    fs::write(root.join("README.md"), "changed\n").unwrap();
+
+    let database = Arc::new(Database::open_in_memory().unwrap());
+    let project = database
+        .create_project("remote-cli-ops".into(), root_string.clone())
+        .unwrap();
+    let mut bot = database
+        .create_bot(
+            project.id,
+            "worker".into(),
+            "developer".into(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .unwrap();
+    bot = database
+        .update_bot_soul(bot.id, bot.version, "# Soul\nbe careful".into())
+        .unwrap();
+    bot = database
+        .update_bot_memory(bot.id, bot.version, "# Memory\n\n- known fact".into())
+        .unwrap();
+    let mut task = database
+        .create_task(
+            project.id,
+            "retry me".into(),
+            "task description".into(),
+            Some(bot.id),
+        )
+        .unwrap();
+    task = database
+        .transition_task(task.id, task.version, agentd_domain::TaskStatus::Ready)
+        .unwrap();
+    task = database
+        .transition_task(
+            task.id,
+            task.version,
+            agentd_domain::TaskStatus::Dispatching,
+        )
+        .unwrap();
+    task = database
+        .transition_task(task.id, task.version, agentd_domain::TaskStatus::Failed)
+        .unwrap();
+    let worktree = database
+        .create_worktree_record(
+            project.id,
+            Some(task.id),
+            root_string.clone(),
+            "main".into(),
+            serde_json::from_value(serde_json::json!("ready")).unwrap(),
+        )
+        .unwrap();
+    let run = database
+        .create_run(project.id, task.id, bot.id, Some(root_string))
+        .unwrap();
+
+    let app = agentd_server::router(database);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let scopes = vec![
+        "host:read".to_string(),
+        "project:read".to_string(),
+        "project:write".to_string(),
+        "task:write".to_string(),
+        "run:control".to_string(),
+    ];
+    let created = pair_create_output(
+        "remote-cli-ops",
+        &format!("http://{address}"),
+        scopes.clone(),
+    )
+    .await
+    .unwrap();
+    let invitation = serde_json::to_value(created).unwrap()["invitation"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let config_dir = temp();
+    let data_dir = temp();
+    pair_exchange_output(
+        &invitation,
+        "remote-cli-host".into(),
+        None,
+        scopes,
+        None,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    let token = SecretStore::new(&data_dir)
+        .read("host-remote-cli-host-token")
+        .unwrap();
+
+    let soul = remote_bot_soul_output(
+        "remote-cli-host",
+        bot.id,
+        None,
+        None,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(soul["soul_markdown"], "# Soul\nbe careful");
+    let soul_file = root.join("updated-soul.md");
+    fs::write(&soul_file, "# Updated Soul\nbe precise\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let symlink_path = root.join("soul-link.md");
+        symlink(&soul_file, &symlink_path).unwrap();
+        let error = remote_bot_soul_output(
+            "remote-cli-host",
+            bot.id,
+            Some(symlink_path),
+            Some(soul["version"].as_i64().unwrap()),
+            Some(config_dir.clone()),
+            Some(data_dir.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("symbolic link"));
+    }
+    let soul = remote_bot_soul_output(
+        "remote-cli-host",
+        bot.id,
+        Some(soul_file),
+        Some(soul["version"].as_i64().unwrap()),
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(soul["soul_markdown"], "# Updated Soul\nbe precise\n");
+
+    let memory = remote_bot_memory_output(
+        "remote-cli-host",
+        bot.id,
+        None,
+        None,
+        None,
+        None,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(memory["memory_markdown"]
+        .as_str()
+        .unwrap()
+        .contains("known fact"));
+    let appended = remote_bot_memory_output(
+        "remote-cli-host",
+        bot.id,
+        Some("new fact".into()),
+        Some(memory["version"].as_i64().unwrap()),
+        None,
+        None,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(appended["memory_markdown"]
+        .as_str()
+        .unwrap()
+        .contains("new fact"));
+    let search = remote_bot_memory_output(
+        "remote-cli-host",
+        bot.id,
+        None,
+        None,
+        Some("fact".into()),
+        Some(5),
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(!search["hits"].as_array().unwrap().is_empty());
+    assert!(search["hits"].as_array().unwrap().len() <= 5);
+
+    let diff = remote_worktree_diff_output(
+        "remote-cli-host",
+        worktree.id,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(diff["worktree_id"], worktree.id.to_string());
+    assert!(diff["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|file| file["path"].as_str() == Some("README.md")));
+    assert!(diff["patch"].as_str().unwrap().len() <= diff["max_bytes"].as_u64().unwrap() as usize);
+
+    let mcp = remote_mcp_config_output(
+        "remote-cli-host",
+        run.id,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mcp["command"], "agentd");
+    assert!(mcp["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|arg| arg == "mcp"));
+
+    let retried = remote_task_retry_output(
+        "remote-cli-host",
+        task.id,
+        task.version,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(retried["task"]["status"], "ready");
+
+    for output in [&soul, &memory, &appended, &search, &diff, &mcp, &retried] {
+        assert!(!output.to_string().contains(&token));
+    }
+    server.abort();
+    fs::remove_dir_all(config_dir).unwrap();
+    fs::remove_dir_all(data_dir).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 fn config_sync_fixture() -> (PathBuf, PathBuf, Uuid) {

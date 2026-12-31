@@ -120,6 +120,11 @@ agentd-x86_64-pc-windows-msvc.exe.sha256
 | `agentd remote connect HOST_ALIAS [--after SEQ] [--config-dir DIR] [--data-dir DIR] [--json]` | 验证远程 Host 连接，并显示 host ID、授权 scope、能力和事件重放状态。 |
 | `agentd remote projects HOST_ALIAS [--config-dir DIR] [--data-dir DIR] [--json]` | 列出远程项目以及每个项目的 Bot、Task 数量。 |
 | `agentd remote schedule HOST_ALIAS --project-id UUID --coordinator-bot-id UUID [--config-dir DIR] [--data-dir DIR] [--json]` | 在远程 Host 原子调度 Coordinator，显示已 dispatch 和 blocked 的任务。 |
+| `agentd remote bot-soul HOST_ALIAS --bot-id UUID [--set-file PATH --expected-version N] [--config-dir DIR] [--data-dir DIR] [--json]` | 读取远程 Bot Soul 和版本，或从常规文件安全更新 Soul。符号链接会被拒绝。 |
+| `agentd remote bot-memory HOST_ALIAS --bot-id UUID [--append-fact TEXT --expected-version N]` / `[--search QUERY --limit N]` | 读取主 Memory，追加带版本检查的事实，或显示有界搜索命中。 |
+| `agentd remote worktree-diff HOST_ALIAS --worktree-id UUID [--config-dir DIR] [--data-dir DIR] [--json]` | 显示 worktree 变更文件统计、截断状态和有界 patch。 |
+| `agentd remote mcp-config HOST_ALIAS --run-id UUID [--config-dir DIR] [--data-dir DIR] [--json]` | 输出可直接传给外部 Agent CLI 的 MCP stdio command 和 args，不包含凭据。 |
+| `agentd remote task-retry HOST_ALIAS --task-id UUID --expected-version N [--config-dir DIR] [--data-dir DIR] [--json]` | 对失败任务执行带版本检查的原子重试，并将状态重置为 `ready`。 |
 | `agentd mcp --project-id UUID --role worker\|coordinator\|user [--bot-id UUID] [--scope SCOPE ...] [--data-dir DIR]` | 通过 stdio 提供 newline-delimited JSON-RPC MCP 项目工具。每次工具调用都会重新检查项目、角色、Bot 归属和 scope。 |
 
 示例：
@@ -139,6 +144,16 @@ agentd remote projects build-host
 agentd remote schedule build-host \
   --project-id 00000000-0000-0000-0000-000000000001 \
   --coordinator-bot-id 00000000-0000-0000-0000-000000000002
+agentd remote bot-soul build-host --bot-id BOT_UUID
+agentd remote bot-soul build-host --bot-id BOT_UUID \
+  --set-file ./SOUL.md --expected-version 3 --json
+agentd remote bot-memory build-host --bot-id BOT_UUID
+agentd remote bot-memory build-host --bot-id BOT_UUID \
+  --append-fact "released v0.2" --expected-version 4
+agentd remote bot-memory build-host --bot-id BOT_UUID --search release --limit 10
+agentd remote worktree-diff build-host --worktree-id WORKTREE_UUID
+agentd remote mcp-config build-host --run-id RUN_UUID --json
+agentd remote task-retry build-host --task-id TASK_UUID --expected-version 7
 agentd mcp --project-id 00000000-0000-0000-0000-000000000000 \
   --role coordinator --scope project:read --scope task:write
 ```
@@ -163,6 +178,13 @@ agentd remote connect build-host --config-dir "$config_dir" --data-dir "$state_d
 agentd remote projects build-host --config-dir "$config_dir" --data-dir "$state_dir"
 agentd remote schedule build-host --project-id PROJECT_UUID \
   --coordinator-bot-id COORDINATOR_BOT_UUID --config-dir "$config_dir" --data-dir "$state_dir"
+agentd remote bot-soul build-host --bot-id BOT_UUID --config-dir "$config_dir" --data-dir "$state_dir"
+agentd remote bot-memory build-host --bot-id BOT_UUID --search release --limit 10 \
+  --config-dir "$config_dir" --data-dir "$state_dir"
+agentd remote worktree-diff build-host --worktree-id WORKTREE_UUID \
+  --config-dir "$config_dir" --data-dir "$state_dir"
+agentd remote task-retry build-host --task-id TASK_UUID --expected-version TASK_VERSION \
+  --config-dir "$config_dir" --data-dir "$state_dir"
 ```
 
 Windows `x86_64` 使用 PowerShell 时，可以显式指定配置和状态目录：
@@ -179,11 +201,21 @@ agentd.exe remote connect build-host --config-dir $configDir --data-dir $stateDi
 agentd.exe remote projects build-host --config-dir $configDir --data-dir $stateDir
 agentd.exe remote schedule build-host --project-id PROJECT_UUID `
   --coordinator-bot-id COORDINATOR_BOT_UUID --config-dir $configDir --data-dir $stateDir
+agentd.exe remote bot-soul build-host --bot-id BOT_UUID --config-dir $configDir --data-dir $stateDir
+agentd.exe remote bot-memory build-host --bot-id BOT_UUID --search release --limit 10 `
+  --config-dir $configDir --data-dir $stateDir
+agentd.exe remote worktree-diff build-host --worktree-id WORKTREE_UUID `
+  --config-dir $configDir --data-dir $stateDir
+agentd.exe remote task-retry build-host --task-id TASK_UUID --expected-version TASK_VERSION `
+  --config-dir $configDir --data-dir $stateDir
 ```
 
 `doctor --json` 适合 CI 或开机检查。`fail` 会返回非零退出码，只有 `ok` 和 `warn` 时返回 0。
 `remote connect` 的 `--after` 参数可以带上客户端最后观察到的事件序号，输出会报告
 `event_replay` 是 `available` 还是需要重新获取 snapshot。远程运维命令都不会打印 refresh token。
+`bot-soul --set-file` 只接受普通文件并拒绝符号链接。Soul 和 Memory 写入、任务重试都会携带
+`expected_version`，遇到并发修改时请重新读取版本后重试。MCP 配置只输出 command 和 args，
+worktree diff 的 patch 默认最多 256 KiB，Memory 搜索最多返回 50 条命中。
 
 ## Bot Soul 和 Memory
 
