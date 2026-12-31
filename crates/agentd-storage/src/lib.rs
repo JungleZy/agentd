@@ -33,6 +33,8 @@ mod projects;
 mod runs;
 mod tasks;
 mod worktrees;
+pub use decisions::{HumanDecision, HumanDecisionStatus};
+pub use deliveries::{MessageDelivery, MessageDeliveryStatus};
 
 pub use auth::{AuthClient, PairingGrant};
 pub use events::{EventPage, Snapshot, SnapshotBot, EVENT_PAGE_SIZE, EVENT_REPLAY_WINDOW};
