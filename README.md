@@ -584,3 +584,7 @@ python3 tests/e2e_chat.py
 默认使用 `/opt/google/chrome/chrome`。如果 Chrome 安装在其他位置，可以设置
 `AGENTD_E2E_CHROME`。设置 `AGENTD_E2E_SCREENSHOT=/tmp/agentd-e2e.png` 可以在成功后保存
 当前页面截图。该测试是显式 opt-in，不会包含在默认 `cargo test --workspace` 中。
+
+### Run journal diagnostics
+
+`agentd run-journal --bot <bot-id> --limit 20 --json` reads local `journal/*` bot notes and emits a bounded, redacted summary. Optional `--project`, `--task`, and `--run` filters are applied only to matching allowlisted journal identifiers. Without `--bot`, the command returns a successful JSON diagnostic with `available: false`; remote journal enumeration is currently unavailable. The output never includes prompts, memory bodies, tokens, absolute paths, or raw provider stderr.

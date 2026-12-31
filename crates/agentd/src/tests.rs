@@ -227,6 +227,18 @@ fn cli_parses_commands() {
     assert!(Cli::try_parse_from(["agentd", "probe", "--json"]).is_ok());
     assert!(Cli::try_parse_from([
         "agentd",
+        "run-journal",
+        "--bot",
+        "00000000-0000-0000-0000-000000000002",
+        "--task",
+        "00000000-0000-0000-0000-000000000003",
+        "--limit",
+        "3",
+        "--json"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
         "doctor",
         "--data-dir",
         "/tmp/agentd-state",

@@ -257,6 +257,87 @@ pub async fn run_status(url: String, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Emit a deliberately small journal report. The current storage API does not expose
+/// enumeration, so this command remains useful as a safe capability diagnostic and
+/// never prints database paths, intent documents, prompts, or provider stderr.
+pub fn run_run_journal(
+    data_dir: Option<PathBuf>,
+    project: Option<uuid::Uuid>,
+    task: Option<uuid::Uuid>,
+    run: Option<uuid::Uuid>,
+    bot: Option<uuid::Uuid>,
+    limit: u16,
+    json: bool,
+) -> Result<()> {
+    let mut entries = Vec::new();
+    if let Some(bot_id) = bot {
+        let dir = data_dir.unwrap_or_else(paths::default_data_dir);
+        let database = Database::open(dir.join("agentd.sqlite3"))?;
+        for note in database.list_bot_memory_notes(bot_id)? {
+            if !note.topic.starts_with("journal/") {
+                continue;
+            }
+            if project.is_some_and(|id| note.project_id != id) {
+                continue;
+            }
+            let parsed = serde_json::from_str::<serde_json::Value>(&note.content).ok();
+            let object = parsed.as_ref().and_then(|v| v.as_object());
+            let matches_uuid = |filter: Option<uuid::Uuid>, key: &str| {
+                filter.is_none_or(|id| {
+                    object.and_then(|o| o.get(key)).and_then(|v| v.as_str())
+                        == Some(id.to_string()).as_deref()
+                })
+            };
+            if !matches_uuid(task, "task_id") || !matches_uuid(run, "run_id") {
+                continue;
+            }
+            let item = serde_json::json!({
+                "topic": note.topic,
+                "updated_at": note.updated_at,
+                "status": object.and_then(|o| o.get("status")).and_then(|v| v.as_str()),
+                "result": object.and_then(|o| o.get("result")).and_then(|v| v.as_str()),
+                "source_sequence": object.and_then(|o| o.get("source_sequence")).and_then(|v| v.as_i64()),
+                "failure": object.is_some_and(|o| o.get("failure").is_some()),
+                "needs_reconcile": object.is_some_and(|o| o.get("needs_reconcile").and_then(|v| v.as_bool()).unwrap_or(false)),
+            });
+            entries.push(item);
+            if entries.len() >= limit as usize {
+                break;
+            }
+        }
+    }
+    let report = serde_json::json!({
+        "available": bot.is_some(),
+        "reason": if bot.is_some() { serde_json::Value::Null } else { serde_json::json!("bot filter required for local journal lookup") },
+        "filters": { "project": project, "task": task, "run": run, "bot": bot },
+        "limit": limit,
+        "entries": entries,
+        "counts": { "failure": entries.iter().filter(|e| e["failure"] == true).count(), "needs_reconcile": entries.iter().filter(|e| e["needs_reconcile"] == true).count() },
+        "source_sequence": null
+    });
+    let failure_count = entries.iter().filter(|e| e["failure"] == true).count();
+    let reconcile_count = entries
+        .iter()
+        .filter(|e| e["needs_reconcile"] == true)
+        .count();
+    if json {
+        println!("{}", serde_json::to_string(&report)?);
+    } else {
+        println!(
+            "run journal: {}",
+            if bot.is_some() {
+                "available"
+            } else {
+                "unavailable"
+            }
+        );
+        println!("entries: {}", entries.len());
+        println!("failures: {failure_count}");
+        println!("needs_reconcile: {reconcile_count}");
+    }
+    Ok(())
+}
+
 pub fn run_hosts_list(config_dir: Option<PathBuf>, json: bool) -> Result<()> {
     let store = HostStore::new(config_dir.unwrap_or_else(paths::default_config_dir));
     let entries = store.list()?;
@@ -3382,6 +3463,15 @@ pub async fn dispatch(command: crate::cli::Command) -> Result<()> {
                 },
         } => run_config_export(project_root, project_id, data_dir, force, json),
         crate::cli::Command::Status { url, json } => run_status(url, json).await,
+        crate::cli::Command::RunJournal {
+            data_dir,
+            project,
+            task,
+            run,
+            bot,
+            limit,
+            json,
+        } => run_run_journal(data_dir, project, task, run, bot, limit, json),
         crate::cli::Command::Hosts {
             config_dir,
             command,
