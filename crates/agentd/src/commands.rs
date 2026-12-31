@@ -269,14 +269,41 @@ pub fn run_run_journal(
     limit: u16,
     json: bool,
 ) -> Result<()> {
-    let _ = data_dir;
+    let mut entries = Vec::new();
+    if let Some(bot_id) = bot {
+        let dir = data_dir.unwrap_or_else(paths::default_data_dir);
+        let database = Database::open(&dir.join("agentd.sqlite3"))?;
+        for note in database.list_bot_memory_notes(bot_id)? {
+            if !note.topic.starts_with("journal/") {
+                continue;
+            }
+            if project.is_some_and(|id| note.project_id != id) {
+                continue;
+            }
+            let parsed = serde_json::from_str::<serde_json::Value>(&note.content).ok();
+            let object = parsed.as_ref().and_then(|v| v.as_object());
+            let item = serde_json::json!({
+                "topic": note.topic,
+                "updated_at": note.updated_at,
+                "status": object.and_then(|o| o.get("status")).and_then(|v| v.as_str()),
+                "result": object.and_then(|o| o.get("result")).and_then(|v| v.as_str()),
+                "source_sequence": object.and_then(|o| o.get("source_sequence")).and_then(|v| v.as_i64()),
+                "failure": object.is_some_and(|o| o.get("failure").is_some()),
+                "needs_reconcile": object.is_some_and(|o| o.get("needs_reconcile").and_then(|v| v.as_bool()).unwrap_or(false)),
+            });
+            entries.push(item);
+            if entries.len() >= limit as usize {
+                break;
+            }
+        }
+    }
     let report = serde_json::json!({
-        "available": false,
-        "reason": "journal enumeration endpoint unavailable",
+        "available": bot.is_some(),
+        "reason": if bot.is_some() { serde_json::Value::Null } else { serde_json::json!("bot filter required for local journal lookup") },
         "filters": { "project": project, "task": task, "run": run, "bot": bot },
         "limit": limit,
-        "entries": [],
-        "counts": { "failure": 0, "needs_reconcile": 0 },
+        "entries": entries,
+        "counts": { "failure": entries.iter().filter(|e| e["failure"] == true).count(), "needs_reconcile": entries.iter().filter(|e| e["needs_reconcile"] == true).count() },
         "source_sequence": null
     });
     if json {
