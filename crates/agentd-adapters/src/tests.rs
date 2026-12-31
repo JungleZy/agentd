@@ -716,6 +716,261 @@ fn custom_adapter_impl_remains_source_compatible_with_default_trait_methods() {
 }
 
 #[test]
+fn exposes_model_and_mcp_capabilities_for_each_adapter() {
+    let codex = capabilities_for(AgentKind::Codex);
+    assert!(codex.supports_model_flag);
+    assert_eq!(codex.model_flag, Some("--model"));
+    assert_eq!(codex.mcp_injection_mode, McpInjectionMode::CodexConfigFlag);
+
+    let claude = capabilities_for(AgentKind::Claude);
+    assert!(claude.supports_model_flag);
+    assert_eq!(claude.model_flag, Some("--model"));
+    assert_eq!(
+        claude.mcp_injection_mode,
+        McpInjectionMode::ClaudeMcpConfigJson
+    );
+
+    for kind in [AgentKind::OpenCode, AgentKind::Agy] {
+        let capabilities = capabilities_for(kind);
+        assert!(capabilities.supports_model_flag);
+        assert_eq!(capabilities.model_flag, Some("--model"));
+        assert_eq!(
+            capabilities.mcp_injection_mode,
+            McpInjectionMode::EnvJsonFallback
+        );
+    }
+
+    let custom = capabilities_for(AgentKind::Custom);
+    assert!(!custom.supports_model_flag);
+    assert_eq!(custom.model_flag, None);
+    assert_eq!(custom.mcp_injection_mode, McpInjectionMode::EnvJsonFallback);
+}
+
+#[test]
+fn injects_codex_mcp_config_with_toml_escaping_and_model_flag() {
+    let plan = build_launch_plan(
+        &AgentLaunchRequest {
+            kind: AgentKind::Codex,
+            command_override: None,
+            args: vec!["run".to_string()],
+            system_prompt: None,
+            task_prompt: None,
+        },
+        &AgentLaunchOptions::default()
+            .with_model("o4-mini")
+            .with_mcp_server(
+                McpStdioServerConfig::new(
+                    "repo-server",
+                    "mcp\"server\\bin",
+                    vec!["--root".to_string(), "line\n\"quoted".to_string()],
+                )
+                .expect("valid MCP config"),
+            ),
+    )
+    .expect("codex plan");
+
+    assert_eq!(
+        plan.command.args,
+        vec![
+            "--model",
+            "o4-mini",
+            "run",
+            "-c",
+            "mcp_servers.repo-server.command=\"mcp\\\"server\\\\bin\"",
+            "-c",
+            "mcp_servers.repo-server.args=[\"--root\",\"line\\n\\\"quoted\"]",
+        ]
+    );
+    assert_eq!(
+        plan.env,
+        vec![("TERM".to_string(), "xterm-256color".to_string())]
+    );
+    assert!(plan.warnings.is_empty());
+}
+
+#[test]
+fn injects_claude_mcp_config_as_escaped_inline_json() {
+    let plan = build_launch_plan(
+        &AgentLaunchRequest {
+            kind: AgentKind::Claude,
+            command_override: None,
+            args: Vec::new(),
+            system_prompt: None,
+            task_prompt: None,
+        },
+        &AgentLaunchOptions::default().with_mcp_server(
+            McpStdioServerConfig::new(
+                "quoted-name",
+                "mcp\"server",
+                vec!["a\\b".to_string(), "line\nnext".to_string()],
+            )
+            .expect("valid MCP config"),
+        ),
+    )
+    .expect("claude plan");
+
+    assert_eq!(plan.command.args[0], "--mcp-config");
+    assert_eq!(
+        plan.command.args[1],
+        r#"{"mcpServers":{"quoted-name":{"command":"mcp\"server","args":["a\\b","line\nnext"]}}}"#
+    );
+    assert_eq!(
+        plan.env,
+        vec![("TERM".to_string(), "xterm-256color".to_string())]
+    );
+    assert!(plan.warnings.is_empty());
+}
+
+#[test]
+fn uses_mcp_environment_fallback_for_opencode_agy_and_custom() {
+    let server = McpStdioServerConfig::new(
+        "search",
+        "mcp-search",
+        vec!["--scope".to_string(), "source\"tree".to_string()],
+    )
+    .expect("valid MCP config");
+    for (kind, command_override) in [
+        (AgentKind::OpenCode, None),
+        (AgentKind::Agy, None),
+        (AgentKind::Custom, Some("custom-agent")),
+    ] {
+        let plan = build_launch_plan(
+            &AgentLaunchRequest {
+                kind,
+                command_override: command_override.map(str::to_string),
+                args: Vec::new(),
+                system_prompt: None,
+                task_prompt: None,
+            },
+            &AgentLaunchOptions::default().with_mcp_server(server.clone()),
+        )
+        .expect("fallback MCP plan");
+        assert!(plan.env.contains(&(
+            "AGENTD_MCP_SERVERS_JSON".to_string(),
+            r#"{"mcpServers":{"search":{"command":"mcp-search","args":["--scope","source\"tree"]}}}"#
+                .to_string(),
+        )));
+        assert!(plan.command.args.is_empty());
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("AGENTD_MCP_SERVERS_JSON")));
+    }
+}
+
+#[test]
+fn injects_model_flag_for_builtin_adapters_and_env_for_custom() {
+    for kind in [
+        AgentKind::Codex,
+        AgentKind::Claude,
+        AgentKind::OpenCode,
+        AgentKind::Agy,
+    ] {
+        let plan = build_launch_plan(
+            &AgentLaunchRequest {
+                kind,
+                command_override: None,
+                args: vec!["run".to_string()],
+                system_prompt: None,
+                task_prompt: None,
+            },
+            &AgentLaunchOptions::default().with_model("o4-mini"),
+        )
+        .expect("model flag plan");
+        assert_eq!(plan.command.args, vec!["--model", "o4-mini", "run"]);
+        assert_eq!(
+            plan.env,
+            vec![("TERM".to_string(), "xterm-256color".to_string())]
+        );
+        assert!(plan.warnings.is_empty());
+    }
+
+    let custom = build_launch_plan(
+        &AgentLaunchRequest {
+            kind: AgentKind::Custom,
+            command_override: Some("custom-agent".to_string()),
+            args: vec!["run".to_string()],
+            system_prompt: None,
+            task_prompt: None,
+        },
+        &AgentLaunchOptions::default().with_model("custom-model"),
+    )
+    .expect("custom model plan");
+    assert_eq!(custom.command.args, vec!["run"]);
+    assert_eq!(
+        custom.env,
+        vec![
+            ("TERM".to_string(), "xterm-256color".to_string()),
+            ("AGENTD_MODEL".to_string(), "custom-model".to_string()),
+        ]
+    );
+    assert!(custom
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("AGENTD_MODEL")));
+}
+
+#[test]
+fn rejects_invalid_model_and_mcp_values_before_launch() {
+    let request = AgentLaunchRequest {
+        kind: AgentKind::Codex,
+        command_override: None,
+        args: Vec::new(),
+        system_prompt: None,
+        task_prompt: None,
+    };
+    for (model, expected) in [
+        ("", AdapterError::EmptyModel),
+        ("   ", AdapterError::EmptyModel),
+        ("bad\nmodel", AdapterError::InvalidModel),
+        ("bad\0model", AdapterError::ModelContainsNul),
+    ] {
+        let error = build_launch_plan(&request, &AgentLaunchOptions::default().with_model(model))
+            .expect_err("invalid model must be rejected");
+        assert_eq!(error, expected);
+    }
+
+    let invalid_name = AgentLaunchOptions::default().with_mcp_server(McpStdioServerConfig {
+        name: "bad.name".to_string(),
+        command: "mcp".to_string(),
+        args: Vec::new(),
+    });
+    assert_eq!(
+        build_launch_plan(&request, &invalid_name).expect_err("invalid name"),
+        AdapterError::InvalidMcpServerName
+    );
+
+    let nul_command = McpStdioServerConfig {
+        name: "valid".to_string(),
+        command: "mcp\0server".to_string(),
+        args: Vec::new(),
+    };
+    assert_eq!(
+        build_launch_plan(
+            &request,
+            &AgentLaunchOptions::default().with_mcp_server(nul_command)
+        )
+        .expect_err("NUL command"),
+        AdapterError::McpServerCommandContainsNul
+    );
+
+    let nul_argument = McpStdioServerConfig {
+        name: "valid".to_string(),
+        command: "mcp".to_string(),
+        args: vec!["bad\0argument".to_string()],
+    };
+    assert_eq!(
+        build_launch_plan(
+            &request,
+            &AgentLaunchOptions::default().with_mcp_server(nul_argument)
+        )
+        .expect_err("NUL argument"),
+        AdapterError::McpServerArgumentContainsNul
+    );
+    assert!(McpStdioServerConfig::new("bad.name", "mcp", Vec::new()).is_err());
+}
+
+#[test]
 #[ignore = "opt-in host check for installed local agent CLIs"]
 fn opt_in_probes_local_host_agent_clis() {
     let reports = probe_all_agents();
