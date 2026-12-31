@@ -1533,7 +1533,14 @@ fn memory_proposal_acceptance_provenance_contract() {
     let a = db.create_memory_proposal(x).unwrap();
     db.transition_memory_proposal_with_request_id(a.id, 1, MemoryProposalState::Accepted, "r2")
         .unwrap();
-    assert!(db.get_bot(b.id).unwrap().memory_markdown.contains("fact"));
+    let after = db.get_bot(b.id).unwrap();
+    let memory = after.memory_markdown.clone();
+    let retried = db
+        .transition_memory_proposal_with_request_id(a.id, 1, MemoryProposalState::Accepted, "r2")
+        .unwrap();
+    assert_eq!(retried.version, 2);
+    assert_eq!(db.get_bot(b.id).unwrap().memory_markdown, memory);
+    assert!(memory.contains("fact"));
 }
 #[test]
 fn memory_proposal_expected_version_and_redaction_contract() {
