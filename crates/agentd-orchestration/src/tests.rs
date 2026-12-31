@@ -1,11 +1,49 @@
 use super::*;
 
-use agentd_domain::{AgentKind, DeliveryStatus, TaskStatus};
+use agentd_domain::{AgentKind, BotId, DeliveryStatus, MessageId, ProjectId, TaskId, TaskStatus};
 use agentd_storage::{Database, OperationStatus, StorageError};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Barrier;
+use std::sync::Mutex;
 use std::thread;
 use uuid::Uuid;
+
+type DeliveryTargetKey = (ProjectId, MessageId, BotId, Option<TaskId>);
+
+#[derive(Default)]
+struct RecordingDispatchPersistence {
+    deliveries: Mutex<HashMap<DeliveryTargetKey, PersistedDispatchDelivery>>,
+}
+
+impl DispatchPlanPersistence for RecordingDispatchPersistence {
+    type Error = std::convert::Infallible;
+
+    fn create_or_reuse_dispatch_delivery(
+        &self,
+        project_id: ProjectId,
+        message_id: MessageId,
+        bot_id: BotId,
+        task_id: Option<TaskId>,
+        request_id: Uuid,
+    ) -> Result<PersistedDispatchDelivery, Self::Error> {
+        let mut deliveries = self.deliveries.lock().expect("recording lock");
+        let key = (project_id, message_id, bot_id, task_id);
+        if let Some(delivery) = deliveries.get(&key) {
+            return Ok(PersistedDispatchDelivery {
+                reused: true,
+                ..*delivery
+            });
+        }
+        let delivery = PersistedDispatchDelivery {
+            delivery_id: Uuid::from_u128(900 + deliveries.len() as u128),
+            request_id,
+            reused: false,
+        };
+        deliveries.insert(key, delivery);
+        Ok(delivery)
+    }
+}
 
 fn policy_input(
     project_policy: MergePolicy,
@@ -320,6 +358,61 @@ fn duplicate_same_target_has_only_one_dispatch_decision() {
     assert!(plan[0].decision.as_ref().unwrap().is_dispatchable());
     assert!(plan[1].decision.is_none());
     assert_eq!(plan[1].ordinal, 1);
+}
+
+#[test]
+fn dispatch_plan_application_uses_trait_boundary_and_retries_safely() {
+    let persistence = RecordingDispatchPersistence::default();
+    let bot_id = Uuid::from_u128(700);
+    let task_id = Uuid::from_u128(701);
+    let mention = |ordinal| {
+        MessageMentionTarget::Resolved(BotMention {
+            bot_id,
+            name: "构建者".to_string(),
+            syntax: "@构建者".to_string(),
+            ordinal,
+        })
+    };
+    let request = DispatchPlanRequest::new(
+        Uuid::from_u128(702),
+        Uuid::from_u128(703),
+        Uuid::from_u128(704),
+        vec![
+            mention(0),
+            mention(1),
+            MessageMentionTarget::Unknown {
+                syntax: "@未知 secret".to_string(),
+                ordinal: 2,
+            },
+        ],
+        vec![Some(task_id), Some(task_id), None],
+        vec![
+            WakePolicy::WhenIdle,
+            WakePolicy::CreateTask,
+            WakePolicy::WhenIdle,
+        ],
+        vec![DispatchContext::default(); 3],
+    );
+
+    let first = apply_dispatch_plan(&persistence, &request).expect("trait plan applies");
+    assert_eq!(first.len(), 3);
+    assert_eq!(first[0].code, DispatchReceiptCode::Accepted);
+    assert_eq!(first[1].code, DispatchReceiptCode::DuplicateTarget);
+    assert_eq!(first[0].delivery_id, first[1].delivery_id);
+    assert_eq!(first[2].code, DispatchReceiptCode::UnknownMention);
+    assert!(first[2].delivery_id.is_none());
+    assert_eq!(
+        persistence.deliveries.lock().expect("recording lock").len(),
+        1
+    );
+
+    let retry = apply_dispatch_plan(&persistence, &request).expect("trait plan retries");
+    assert_eq!(retry[0].delivery_id, first[0].delivery_id);
+    assert!(retry[0].reused);
+    assert_eq!(
+        persistence.deliveries.lock().expect("recording lock").len(),
+        1
+    );
 }
 
 #[test]
