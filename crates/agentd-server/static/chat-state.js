@@ -1345,8 +1345,59 @@
     )).reduce((current, event) => applyCollaborationEvent(current, event), copyCollaborationState(previous))
   );
 
+  function collaborationCardActionable(card = {}) {
+    const status = String(card?.status || '').trim().toLowerCase();
+    if (card?.type === 'decision') return status === 'pending';
+    if (card?.type === 'operation') return ['failed', 'needs_reconcile'].includes(status);
+    if (card?.type === 'message_delivery' || card?.type === 'delivery_receipt') {
+      return Boolean(card?.persisted && card?.requestId);
+    }
+    return false;
+  }
+
+  function collaborationCardPriority(card = {}) {
+    const status = String(card?.status || '').trim().toLowerCase();
+    if (card?.type === 'decision' && status === 'pending') return 0;
+    if (['failed', 'needs_reconcile', 'permission_denied'].includes(status)) return 1;
+    if (['pending', 'running', 'proposed', 'dispatching'].includes(status)) return 2;
+    if (collaborationCardActionable(card)) return 2;
+    return 3;
+  }
+
+  function collaborationCardSummary(card = {}) {
+    const statusLabel = String(card?.statusLabel || '未知状态').slice(0, 80);
+    if (card?.type === 'delivery') {
+      const changes = Array.isArray(card?.transitions) ? card.transitions.length : 0;
+      return changes ? `${statusLabel} · ${changes} 次状态变化` : statusLabel;
+    }
+    if (card?.type === 'message_delivery' || card?.type === 'delivery_receipt') {
+      return String(card?.receiptSummary || statusLabel).slice(0, 180);
+    }
+    if (card?.type === 'decision') {
+      const options = Array.isArray(card?.options) ? card.options.length : 0;
+      return options ? `${statusLabel} · ${options} 个选项` : statusLabel;
+    }
+    if (card?.type === 'operation') {
+      const phase = safeCollaborationCode(card?.phase);
+      const attempt = safeCollaborationNumber(card?.attempt, 0);
+      return [statusLabel, phase, attempt ? `尝试 ${attempt}` : ''].filter(Boolean).join(' · ').slice(0, 180);
+    }
+    return statusLabel;
+  }
+
+  function enrichCollaborationCard(card = {}) {
+    const priority = collaborationCardPriority(card);
+    return {
+      ...card,
+      priority,
+      actionable: collaborationCardActionable(card),
+      summary: collaborationCardSummary(card),
+    };
+  }
+
   function collaborationCardSort(left, right) {
     return safeCollaborationNumber(left?.sequence, 0) - safeCollaborationNumber(right?.sequence, 0)
+      || safeCollaborationNumber(left?.priority, 3) - safeCollaborationNumber(right?.priority, 3)
       || String(left?.id || '').localeCompare(String(right?.id || ''));
   }
 
@@ -1479,7 +1530,30 @@
         version: operation.version || 0,
       });
     });
-    return cards.sort(collaborationCardSort);
+    return cards.map(enrichCollaborationCard).sort(collaborationCardSort);
+  }
+
+  function buildCollaborationSummary(collaboration = {}, options = {}) {
+    const cards = buildCollaborationCards(collaboration, options);
+    const byType = {};
+    cards.forEach((card) => {
+      byType[card.type] = (byType[card.type] || 0) + 1;
+    });
+    const failedStatuses = new Set(['failed', 'needs_reconcile', 'merge_failed', 'permission_denied']);
+    const pendingStatuses = new Set(['pending', 'proposed', 'running', 'dispatching']);
+    const failed = cards.filter((card) => failedStatuses.has(String(card.status || '').toLowerCase())).length;
+    const pending = cards.filter((card) => pendingStatuses.has(String(card.status || '').toLowerCase())).length;
+    const actionable = cards.filter((card) => card.actionable).length;
+    return {
+      total: cards.length,
+      actionable,
+      pending,
+      failed,
+      needsReconcile: cards.filter((card) => String(card.status || '').toLowerCase() === 'needs_reconcile').length,
+      byType,
+      empty: cards.length === 0,
+      label: cards.length ? `协作更新 ${cards.length}` : '暂无协作更新',
+    };
   }
 
   // Build the project landing summary exclusively from host snapshot/event data.
@@ -2088,6 +2162,7 @@
     seedCollaborationState,
     mergeCollaborationEvents,
     buildCollaborationCards,
+    buildCollaborationSummary,
     buildProjectHomeSummary,
     selectCollaborationCards,
     buildDeliveryRetryRequest,

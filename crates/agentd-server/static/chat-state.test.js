@@ -746,6 +746,57 @@ test('merges persisted delivery rows and duplicate targets without duplicating c
   assert.equal(chatState.buildCollaborationCards(replayed, { projectId: 'project-1', tasks: [{ id: 'task-1', project_id: 'project-1', title: 'Ship UI' }] }).length, cards.length);
 });
 
+test('projects safe collaboration summaries and stable card action metadata', () => {
+  const empty = chatState.buildCollaborationSummary(chatState.emptyCollaborationState(), {
+    projectId: 'project-1',
+    tasks: [],
+  });
+  assert.deepEqual(empty, {
+    total: 0,
+    actionable: 0,
+    pending: 0,
+    failed: 0,
+    needsReconcile: 0,
+    byType: {},
+    empty: true,
+    label: '暂无协作更新',
+  });
+
+  const state = chatState.seedCollaborationState([
+    {
+      id: 'decision-event', sequence: 3, name: 'human_decision.created',
+      entity_kind: 'human_decision', entity_id: 'decision-1',
+      payload: { project_id: 'project-1', task_id: 'task-1', status: 'pending', version: 1, question: 'private question' },
+    },
+    {
+      id: 'operation-event', sequence: 4, name: 'operation.needs_reconcile',
+      entity_kind: 'operation', entity_id: 'operation-1',
+      payload: { project_id: 'project-1', task_id: 'task-1', status: 'needs_reconcile', phase: 'git_push', attempt: 2, version: 2 },
+    },
+  ], [{ id: 'task-1', project_id: 'project-1', title: 'Ship UI' }]);
+  const cards = chatState.buildCollaborationCards(state, {
+    projectId: 'project-1',
+    tasks: [{ id: 'task-1', project_id: 'project-1', title: 'Ship UI' }],
+  });
+  assert.deepEqual(cards.map((card) => [card.type, card.actionable, card.priority]), [
+    ['decision', true, 0],
+    ['operation', true, 1],
+  ]);
+  assert.equal(cards[0].summary, '等待人工决策');
+  assert.equal(cards[1].summary, '需要恢复 · git_push · 尝试 2');
+  assert.equal(cards[0].summary.includes('private question'), false);
+  const summary = chatState.buildCollaborationSummary(state, {
+    projectId: 'project-1',
+    tasks: [{ id: 'task-1', project_id: 'project-1', title: 'Ship UI' }],
+  });
+  assert.equal(summary.total, 2);
+  assert.equal(summary.actionable, 2);
+  assert.equal(summary.failed, 1);
+  assert.equal(summary.needsReconcile, 1);
+  assert.deepEqual(summary.byType, { decision: 1, operation: 1 });
+  assert.equal(summary.empty, false);
+});
+
 test('coalesces an event delivery with its later persisted row after reconnect', () => {
   const eventState = chatState.seedCollaborationState([{
     id: 'delivery-event', sequence: 3, name: 'message_delivery.created',
