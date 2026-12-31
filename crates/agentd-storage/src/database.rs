@@ -200,8 +200,9 @@ impl Database {
                 message_id TEXT REFERENCES messages(id) ON DELETE SET NULL, bot_id TEXT REFERENCES bots(id) ON DELETE SET NULL,
                 task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL, run_id TEXT REFERENCES bot_runs(id) ON DELETE SET NULL,
                 question TEXT NOT NULL, options TEXT NOT NULL, default_option TEXT, status TEXT NOT NULL DEFAULT 'pending',
-                answer TEXT, version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                answer TEXT, request_id TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
             );
+            CREATE UNIQUE INDEX IF NOT EXISTS human_decisions_request_idx ON human_decisions(request_id);
             CREATE INDEX IF NOT EXISTS human_decisions_project_idx ON human_decisions(project_id);
             CREATE INDEX IF NOT EXISTS human_decisions_task_idx ON human_decisions(task_id);
 

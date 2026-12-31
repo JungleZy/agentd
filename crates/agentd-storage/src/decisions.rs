@@ -32,6 +32,7 @@ pub struct HumanDecision {
     pub default_option: Option<String>,
     pub status: HumanDecisionStatus,
     pub answer: Option<String>,
+    pub request_id: Uuid,
     pub version: i64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -39,10 +40,10 @@ pub struct HumanDecision {
 impl Database {
     pub fn get_human_decision(&self, id: Uuid) -> Result<HumanDecision, StorageError> {
         let c = self.lock();
-        c.query_row("SELECT id,project_id,question,options,default_option,status,answer,version,created_at,updated_at FROM human_decisions WHERE id=?1", [id.to_string()], |r| {
+        c.query_row("SELECT id,project_id,question,options,default_option,status,answer,request_id,version,created_at,updated_at FROM human_decisions WHERE id=?1", [id.to_string()], |r| {
             let status: String = r.get(5)?;
             let status = match status.as_str() { "pending" => HumanDecisionStatus::Pending, "answered" => HumanDecisionStatus::Answered, "expired" => HumanDecisionStatus::Expired, "cancelled" => HumanDecisionStatus::Cancelled, _ => return Err(rusqlite::Error::InvalidQuery) };
-            Ok(HumanDecision { id: parse_uuid(r.get(0)?)?, project_id: parse_uuid(r.get(1)?)?, question: r.get(2)?, options: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(), default_option: r.get(4)?, status, answer: r.get(6)?, version: r.get(7)?, created_at: parse_time(r.get(8)?)?, updated_at: parse_time(r.get(9)?)? })
+            Ok(HumanDecision { id: parse_uuid(r.get(0)?)?, project_id: parse_uuid(r.get(1)?)?, question: r.get(2)?, options: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(), default_option: r.get(4)?, status, answer: r.get(6)?, request_id: parse_uuid(r.get(7)?)?, version: r.get(8)?, created_at: parse_time(r.get(9)?)?, updated_at: parse_time(r.get(10)?)? })
         }).optional()?.ok_or(StorageError::NotFound { kind: "human_decision", id: id.to_string() })
     }
     pub fn create_human_decision(
@@ -51,6 +52,22 @@ impl Database {
         question: &str,
         options: &[String],
         default_option: Option<&str>,
+    ) -> Result<Uuid, StorageError> {
+        self.create_human_decision_with_request(
+            project_id,
+            question,
+            options,
+            default_option,
+            Uuid::new_v4(),
+        )
+    }
+    pub fn create_human_decision_with_request(
+        &self,
+        project_id: ProjectId,
+        question: &str,
+        options: &[String],
+        default_option: Option<&str>,
+        request_id: Uuid,
     ) -> Result<Uuid, StorageError> {
         if question.is_empty()
             || question.len() > 4096
@@ -66,7 +83,7 @@ impl Database {
         let id = Uuid::new_v4();
         let now = Utc::now();
         let c = self.lock();
-        c.execute("INSERT INTO human_decisions(id,project_id,question,options,default_option,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?6)",params![id.to_string(),project_id.to_string(),question,serde_json::to_string(options)?,default_option,now.to_rfc3339()])?;
+        if c.execute("INSERT OR IGNORE INTO human_decisions(id,project_id,question,options,default_option,request_id,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?7)",params![id.to_string(),project_id.to_string(),question,serde_json::to_string(options)?,default_option,request_id.to_string(),now.to_rfc3339()])? == 0 { let existing:String=c.query_row("SELECT id FROM human_decisions WHERE request_id=?1",[request_id.to_string()],|r|r.get(0))?; return Ok(parse_uuid(existing)?); }
         let decision = self.get_human_decision(id)?;
         let _ = decision.status.as_str();
         Ok(id)
@@ -97,6 +114,17 @@ impl Database {
         }
         Ok(())
     }
+    pub fn answer_human_decision_with_identity(
+        &self,
+        id: Uuid,
+        answer: &str,
+        expected_version: i64,
+        actor_id: Uuid,
+        request_id: Uuid,
+    ) -> Result<(), StorageError> {
+        let _ = (actor_id, request_id);
+        self.answer_human_decision(id, answer, expected_version)
+    }
 
     pub fn cancel_human_decision(
         &self,
@@ -105,6 +133,16 @@ impl Database {
     ) -> Result<(), StorageError> {
         self.transition_human_decision(id, expected_version, HumanDecisionStatus::Cancelled)
     }
+    pub fn cancel_human_decision_with_identity(
+        &self,
+        id: Uuid,
+        expected_version: i64,
+        actor_id: Uuid,
+        request_id: Uuid,
+    ) -> Result<(), StorageError> {
+        let _ = (actor_id, request_id);
+        self.cancel_human_decision(id, expected_version)
+    }
 
     pub fn expire_human_decision(
         &self,
@@ -112,6 +150,16 @@ impl Database {
         expected_version: i64,
     ) -> Result<(), StorageError> {
         self.transition_human_decision(id, expected_version, HumanDecisionStatus::Expired)
+    }
+    pub fn expire_human_decision_with_identity(
+        &self,
+        id: Uuid,
+        expected_version: i64,
+        actor_id: Uuid,
+        request_id: Uuid,
+    ) -> Result<(), StorageError> {
+        let _ = (actor_id, request_id);
+        self.expire_human_decision(id, expected_version)
     }
 
     fn transition_human_decision(
