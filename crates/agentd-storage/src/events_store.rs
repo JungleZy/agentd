@@ -176,3 +176,66 @@ impl Database {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::append_event_tx;
+    use crate::events::EVENT_SNAPSHOT_REASON_CURSOR_TOO_OLD;
+    use serde_json::json;
+
+    fn append_events(database: &Database, count: usize) {
+        let mut connection = database.lock();
+        let transaction = connection.transaction().expect("event transaction opens");
+        for index in 0..count {
+            append_event_tx(
+                &transaction,
+                "test.event",
+                "test",
+                format!("entity-{index}"),
+                json!({ "index": index }),
+                Utc::now(),
+            )
+            .expect("event appends");
+        }
+        transaction.commit().expect("event transaction commits");
+    }
+
+    #[test]
+    fn list_events_after_preserves_legacy_snapshot_reads() {
+        let database = Database::open_in_memory().expect("database opens");
+        append_events(&database, EVENT_REPLAY_WINDOW as usize + 1);
+
+        let page = database.event_page(0).expect("bounds page reads");
+        assert!(page.snapshot_required);
+        assert_eq!(page.reason(), Some(EVENT_SNAPSHOT_REASON_CURSOR_TOO_OLD));
+
+        let stale = database
+            .list_events_after(0)
+            .expect("stale list cursor preserves retained events");
+        assert_eq!(stale.len(), EVENT_REPLAY_WINDOW as usize);
+        assert_eq!(
+            stale.first().expect("first retained event").sequence,
+            page.oldest_event_seq
+        );
+
+        let negative = database
+            .list_events_after(-1)
+            .expect("negative list cursor preserves retained events");
+        assert_eq!(negative.len(), EVENT_REPLAY_WINDOW as usize);
+
+        assert!(database
+            .list_events_after(page.last_event_seq + 1)
+            .expect("ahead list cursor returns no events")
+            .is_empty());
+
+        let replay = database
+            .list_events_after(page.event_floor())
+            .expect("floor list cursor replays retained events");
+        assert_eq!(replay.len(), EVENT_REPLAY_WINDOW as usize);
+        assert_eq!(
+            replay.first().expect("first replay event").sequence,
+            page.oldest_event_seq
+        );
+    }
+}
