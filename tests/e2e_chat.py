@@ -19,6 +19,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -378,6 +379,16 @@ def main():
         policy_task = http_json(f"{base}/api/v1/tasks/{policy_task['id']}/delivery", "POST", {
             "expected_version": policy_task["version"], "status": "proposed",
         }, token)[1]["task"]
+        decision_conflict = http_json(f"{base}/api/v1/projects/{project_id}/decisions", "POST", {
+            "request_id": str(uuid.uuid4()),
+            "question": "Choose the browser action for token=secret-e2e in /tmp/private-e2e",
+            "options": ["approve", "reject"],
+        }, token)[1]["decision"]
+        decision_answer = http_json(f"{base}/api/v1/projects/{project_id}/decisions", "POST", {
+            "request_id": str(uuid.uuid4()),
+            "question": "Choose the safe browser action",
+            "options": ["approve", "reject"],
+        }, token)[1]["decision"]
         command = "for i in $(seq 1 60); do printf 'needle-%s\\n' \"$i\"; sleep .04; done"
         http_json(f"{base}/api/v1/runs/{run_id}/start", "POST", {
             "command": "sh", "args": ["-c", command],
@@ -419,6 +430,57 @@ def main():
             lambda: "待交付审批" in (devtools.evaluate("document.querySelector('#project-collaboration-cards')?.textContent || ''") or ""),
             description="delivery status card rendered in project group chat",
         )
+        wait_for(
+            lambda: "Choose the browser action" in (devtools.evaluate("document.querySelector('#needs-you-list')?.textContent || ''") or "")
+            and "Choose the browser action for" in (devtools.evaluate("document.querySelector('#needs-you-list')?.textContent || ''") or ""),
+            description="Needs You decision cards rendered in project view",
+        )
+        needs_you_text = devtools.evaluate("document.querySelector('#needs-you-list').textContent || ''") or ""
+        assert "secret-e2e" not in needs_you_text
+        assert "/tmp/private-e2e" not in needs_you_text
+        assert "[已隐藏]" in needs_you_text or "[路径已隐藏]" in needs_you_text
+        # An external answer advances the version while the browser is open.
+        # The event/reload path must replace the pending card with authoritative
+        # state without exposing the server's raw response.
+        http_json(f"{base}/api/v1/decisions/{decision_conflict['id']}/answer", "POST", {
+            "request_id": str(uuid.uuid4()),
+            "expected_version": decision_conflict["version"],
+            "answer": "approve",
+            "actor_id": exchanged["client_id"],
+        }, token)
+        wait_for(
+            lambda: devtools.evaluate(
+                f"document.querySelector('[data-decision-id=\\\"{decision_conflict['id']}\\\"]')?.dataset.decisionStatus"
+            ) == "answered",
+            description="Needs You conflict refresh shows authoritative answer",
+        )
+        devtools.evaluate("window.__agentdDecisionFetches = []; window.__agentdDecisionOriginalFetch = window.fetch; window.fetch = (input, init = {}) => { const url = String(input); if (url.includes('/api/v1/decisions/')) { window.__agentdDecisionFetches.push({url, body: init.body || ''}); } return window.__agentdDecisionOriginalFetch(input, init); }")
+        wait_for(
+            lambda: devtools.evaluate(
+                f"[...document.querySelectorAll('#needs-you-list [data-decision-id]')].some(item => item.dataset.decisionId === {json.dumps(decision_answer['id'])} && item.dataset.decisionStatus === 'pending')"
+            ),
+            description="pending Needs You answer card is interactive",
+        )
+        devtools.evaluate(f"(() => {{ const card = [...document.querySelectorAll('#needs-you-list [data-decision-id]')].find(item => item.dataset.decisionId === {json.dumps(decision_answer['id'])}); card?.querySelector('[data-action=\\\"decision-answer\\\"][data-decision-option=\\\"approve\\\"]')?.click(); }})()")
+        wait_for(
+            lambda: next(
+                (item for item in http_json(f"{base}/api/v1/projects/{project_id}/decisions", token=token)[1]["decisions"] if item["id"] == decision_answer["id"]),
+                {},
+            ).get("status") == "answered",
+            description="Needs You answer submitted through Chrome",
+        )
+        decision_requests = json.loads(devtools.evaluate("JSON.stringify(window.__agentdDecisionFetches)") or "[]")
+        answer_requests = [item for item in decision_requests if "/answer" in item.get("url", "")]
+        assert answer_requests, decision_requests
+        answer_body = json.loads(answer_requests[-1]["body"])
+        assert answer_body["expected_version"] == decision_answer["version"]
+        assert answer_body["request_id"]
+        duplicate = devtools.evaluate(
+            f"fetch('/api/v1/decisions/{decision_answer['id']}/answer', {{method: 'POST', headers: {{'content-type': 'application/json', 'authorization': 'Bearer ' + JSON.parse(localStorage.getItem('agentd.web.hosts.v1') || '[]').find(item => item.id === 'local').token}}, body: {json.dumps(json.dumps({**answer_body, 'answer': 'approve'}))}}}).then(async response => ({{status: response.status, body: await response.json()}}))"
+        )
+        assert duplicate["status"] == 200, duplicate
+        assert duplicate["body"]["decision"]["status"] == "answered"
+        assert duplicate["body"]["decision"]["answer"] == "approve"
         devtools.evaluate("window.__agentdWorktreeFetches = []; window.__agentdOriginalFetch = window.fetch; window.fetch = (input, init = {}) => { const url = String(input); if (url.includes('/api/v1/projects/') && url.includes('/worktrees')) { window.__agentdWorktreeFetches.push({url, body: init.body || ''}); } return window.__agentdOriginalFetch(input, init); }")
         devtools.evaluate("(() => { const form = document.querySelector('#worktree-form'); document.querySelector('#new-worktree-button').click(); form.querySelector('input[name=branch]').value = 'e2e-operation-retry'; form.querySelector('input[name=base_ref]').value = 'missing-e2e-ref'; form.dispatchEvent(new SubmitEvent('submit', {bubbles: true, cancelable: true, submitter: form.querySelector('button[type=submit]')})); })()")
         wait_for(

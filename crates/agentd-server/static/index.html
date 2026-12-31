@@ -134,6 +134,13 @@
                 <div id="tasks-list" class="task-list"></div>
               </section>
             </div>
+            <section id="needs-you-panel" class="panel needs-you-panel" aria-live="polite">
+              <div class="section-heading">
+                <div><span class="eyebrow">Needs you</span><h2>需要你决定</h2></div>
+                <div class="needs-you-toolbar"><span id="needs-you-count" class="status-pill">未加载</span><span id="needs-you-state" class="status-pill">未加载</span><button id="needs-you-refresh-button" class="button ghost small" type="button">刷新</button></div>
+              </div>
+              <div id="needs-you-list" class="needs-you-list"><p class="no-data">选择项目后加载 Needs You 决策。</p></div>
+            </section>
             <section class="panel project-messages-panel" aria-live="polite">
               <div class="section-heading"><div><span class="eyebrow">项目群协作</span><h2>项目群聊</h2></div><span id="project-messages-state" class="status-pill">加载中…</span></div>
               <div class="project-messages-toolbar">
