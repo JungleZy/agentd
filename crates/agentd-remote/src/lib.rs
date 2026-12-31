@@ -12,7 +12,7 @@ pub(crate) use helpers::{
 };
 pub use types::{
     AgentLaunchRequest, ArtifactUploadOptions, EventReplayPage, EventReplayReason, FileTransfer,
-    RemoteClient, RemoteClientMetadata, RemoteError, RemoteWebSocket, SecretEnvBinding,
+    RemoteClient, RemoteClientMetadata, RemoteError, ConnectResponseDto, SnapshotResponseDto, HostCapabilityDto, RemoteWebSocket, SecretEnvBinding,
     StartAgentRequest,
 };
 pub(crate) use types::{

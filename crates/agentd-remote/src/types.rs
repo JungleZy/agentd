@@ -400,3 +400,30 @@ pub(crate) struct CreateArtifactUploadRequest<'a> {
     pub(crate) size_bytes: u64,
     pub(crate) sha256: Option<&'a str>,
 }
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ConnectResponseDto {
+    pub protocol: u32,
+    pub accepted: bool,
+    pub host_id: Uuid,
+    pub last_event_seq: i64,
+    pub oldest_event_seq: Option<i64>,
+    pub event_floor: Option<i64>,
+    pub capabilities: Vec<String>,
+    pub capability_details: Option<Vec<HostCapabilityDto>>,
+    pub granted_scopes: Vec<String>,
+    pub event_replay: String,
+    pub projection_flags: Option<Vec<String>>,
+}
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct HostCapabilityDto { pub host_id: Uuid, pub capabilities: Vec<String> }
+impl Default for ConnectResponseDto { fn default()->Self { Self { protocol: PROTOCOL_VERSION, accepted:false, host_id:Uuid::nil(), last_event_seq:0, oldest_event_seq:None, event_floor:None, capabilities:Vec::new(), capability_details:None, granted_scopes:Vec::new(), event_replay:String::new(), projection_flags:None } } }
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct SnapshotResponseDto {
+ pub protocol:u32, pub snapshot_seq:Option<i64>, pub last_event_seq:i64, pub oldest_event_seq:Option<i64>, pub event_floor:Option<i64>, pub projection_flags:Option<Vec<String>>, pub snapshot_required:bool,
+ #[serde(flatten)] pub extra: Map<String,Value>,
+}
+impl Default for SnapshotResponseDto { fn default()->Self { Self { protocol:PROTOCOL_VERSION,snapshot_seq:None,last_event_seq:0,oldest_event_seq:None,event_floor:None,projection_flags:None,snapshot_required:false,extra:Map::new() } } }
