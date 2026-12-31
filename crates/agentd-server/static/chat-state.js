@@ -103,6 +103,89 @@
   // Short alias for callers that render a compact Tools & Scope summary.
   const formatToolsSummary = formatProjectToolsSummary;
 
+  function normalizeRunMcpConfig(response = {}) {
+    const value = response && typeof response === 'object' ? response : {};
+    return {
+      protocol: Number.isFinite(Number(value.protocol)) ? Number(value.protocol) : 1,
+      runId: String(value.run_id || value.runId || ''),
+      projectId: String(value.project_id || value.projectId || ''),
+      botId: String(value.bot_id || value.botId || ''),
+      role: String(value.role || '').trim(),
+      command: String(value.command || 'agentd').trim() || 'agentd',
+      args: Array.isArray(value.args) ? value.args.map((arg) => String(arg)) : [],
+    };
+  }
+
+  function shellQuote(value) {
+    const text = String(value ?? '');
+    return /^[A-Za-z0-9_./:=+@%-]+$/.test(text) ? text : `'${text.replace(/'/g, "'\\''")}'`;
+  }
+
+  function formatRunMcpCommand(response = {}) {
+    const config = normalizeRunMcpConfig(response);
+    return [config.command, ...config.args].map(shellQuote).join(' ');
+  }
+
+  function runMcpScopes(response = {}) {
+    const config = normalizeRunMcpConfig(response);
+    const scopes = [];
+    for (let index = 0; index < config.args.length; index += 1) {
+      if (config.args[index] !== '--scope') continue;
+      for (let next = index + 1; next < config.args.length && !config.args[next].startsWith('--'); next += 1) {
+        scopes.push(config.args[next]);
+      }
+      break;
+    }
+    return [...new Set(scopes)];
+  }
+
+  function formatRunMcpScopeSummary(response = {}) {
+    const scopes = runMcpScopes(response);
+    return scopes.length ? scopes.join(', ') : '无项目 scope';
+  }
+
+  function formatRunMcpJson(response = {}) {
+    const config = normalizeRunMcpConfig(response);
+    return JSON.stringify({
+      protocol: config.protocol,
+      run_id: config.runId,
+      project_id: config.projectId,
+      bot_id: config.botId,
+      role: config.role,
+      command: config.command,
+      args: config.args,
+    }, null, 2);
+  }
+
+  function commandPaletteScore(item, query) {
+    const value = String(query || '').trim().toLowerCase();
+    if (!value) return 0;
+    const haystack = String(item?.searchText || item?.label || '').toLowerCase();
+    if (!haystack) return Infinity;
+    if (haystack === value) return 0;
+    const exactIndex = haystack.indexOf(value);
+    if (exactIndex >= 0) return 10 + exactIndex;
+    let cursor = 0;
+    let firstMatch = -1;
+    let gaps = 0;
+    for (const character of value) {
+      const index = haystack.indexOf(character, cursor);
+      if (index < 0) return Infinity;
+      if (firstMatch < 0) firstMatch = index;
+      gaps += index - cursor;
+      cursor = index + 1;
+    }
+    return 100 + firstMatch + gaps;
+  }
+
+  function filterCommandPaletteItems(items, query = '') {
+    const values = Array.isArray(items) ? items : [];
+    return values.map((item, index) => ({ item, index, score: commandPaletteScore(item, query) }))
+      .filter((entry) => Number.isFinite(entry.score))
+      .sort((left, right) => left.score - right.score || left.index - right.index)
+      .map((entry) => ({ ...entry.item, score: entry.score }));
+  }
+
   function clampLimit(value) {
     const number = Number(value);
     return Number.isFinite(number) ? Math.max(1, Math.min(MAX_LIMIT, Math.floor(number))) : DEFAULT_LIMIT;
@@ -419,6 +502,19 @@
       mergeEvaluationLoading: {},
       mergePolicySelections: {},
       mergeEvaluationRequest: nonNegativeInteger(previous.mergeEvaluationRequest) + 1,
+      mcpConfig: null,
+      mcpConfigHostId: null,
+      mcpConfigProjectId: null,
+      mcpConfigRunId: null,
+      mcpConfigLoading: false,
+      mcpConfigError: '',
+      mcpConfigRequest: nonNegativeInteger(previous.mcpConfigRequest) + 1,
+      commandPaletteOpen: false,
+      commandPaletteQuery: '',
+      commandPaletteSelected: 0,
+      commandPaletteItems: [],
+      taskRetryPending: false,
+      noticeLockUntil: 0,
     };
   }
 
@@ -456,6 +552,15 @@
     formatMergeEvaluation,
     formatProjectToolsSummary,
     formatToolsSummary,
+    normalizeRunMcpConfig,
+    formatRunMcpCommand,
+    formatMcpCommand: formatRunMcpCommand,
+    runMcpScopes,
+    formatRunMcpScopeSummary,
+    formatRunMcpJson,
+    commandPaletteScore,
+    filterCommandPaletteItems,
+    filterCommandPalette: filterCommandPaletteItems,
     formatAdapterProbe,
     filterProjectMessages,
     formatProjectMessageTime,

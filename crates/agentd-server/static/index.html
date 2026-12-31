@@ -229,7 +229,7 @@
               <div id="worktree-diff-empty" class="worktree-diff-empty" hidden></div>
               <pre id="worktree-diff-patch" class="worktree-diff-patch" aria-label="Worktree patch"></pre>
             </section>
-            <section class="panel files-panel">
+            <section id="files-panel" class="panel files-panel">
               <div class="section-heading"><div><span class="eyebrow">项目文件</span><h2>文件浏览器</h2></div><div class="file-toolbar"><input id="files-path" placeholder="当前目录，例如 src" aria-label="文件目录" /><button id="directory-new-button" class="button ghost small" type="button">新建目录</button><button id="file-new-button" class="button ghost small" type="button">新建文件</button><button id="files-batch-delete-button" class="button ghost small" type="button" disabled>批量删除</button><button id="files-batch-copy-button" class="button ghost small" type="button" disabled>批量复制</button><button id="files-batch-move-button" class="button ghost small" type="button" disabled>批量移动</button><button id="files-refresh-button" class="button ghost small" type="button">刷新</button></div></div>
               <div class="file-browser">
                 <div id="files-list" class="files-list"><p class="no-data">加载项目文件中。</p></div>
@@ -237,7 +237,7 @@
               </div>
             </section>
             <section class="panel chat-panel">
-              <div class="section-heading"><div><span class="eyebrow">Agent 协作</span><h2>对话</h2></div><div class="chat-toolbar"><select id="terminal-run-select" aria-label="选择对话 Run"><option value="">选择一个 Run</option></select><button id="terminal-connect-button" class="button small" type="button">连接对话</button><span id="terminal-state" class="status-pill">未连接</span></div></div>
+              <div class="section-heading"><div><span class="eyebrow">Agent 协作</span><h2>对话</h2></div><div class="chat-toolbar"><select id="terminal-run-select" aria-label="选择对话 Run"><option value="">选择一个 Run</option></select><button id="terminal-connect-button" class="button small" type="button">连接对话</button><button id="terminal-mcp-button" class="button ghost small" type="button" disabled>MCP 配置</button><span id="terminal-state" class="status-pill">未连接</span></div></div>
               <div id="run-launch-warnings" class="launch-warning" hidden aria-live="polite"></div>
               <div class="chat-history-toolbar"><div class="chat-search"><input id="chat-search-input" placeholder="搜索聊天记录" aria-label="搜索聊天记录" /><button id="chat-search-button" class="button ghost small" type="button">搜索</button></div><button id="chat-load-more" class="button ghost small" type="button" hidden>加载更早消息</button><span id="chat-unread" class="status-pill" hidden></span><button id="chat-mark-read" class="button ghost small" type="button" hidden>标记已读</button></div>
               <div id="chat-messages" class="chat-messages"><div class="chat-empty">选择一个正在运行的 Run，开始和 Agent 对话。</div></div>
@@ -260,6 +260,30 @@
         <label>项目根目录<input name="root_path" placeholder="/home/me/src/project" required /></label>
         <div class="dialog-actions"><button id="cancel-project-button" class="button ghost" type="button">取消</button><button class="button primary" type="submit">创建项目</button></div>
       </form>
+    </dialog>
+
+    <dialog id="mcp-config-dialog" aria-labelledby="mcp-config-title">
+      <form method="dialog" class="dialog-form mcp-config-dialog-form">
+        <div class="section-heading"><div><span class="eyebrow">Run context</span><h2 id="mcp-config-title">MCP 配置</h2></div><button id="mcp-config-close-button" class="icon-button" type="submit" aria-label="关闭 MCP 配置">×</button></div>
+        <p id="mcp-config-state" class="mcp-config-state" aria-live="polite">选择 Run 后加载配置。</p>
+        <div id="mcp-config-details" class="mcp-config-details" hidden>
+          <div class="mcp-config-field"><span class="muted">Run</span><strong id="mcp-config-run"></strong></div>
+          <div class="mcp-config-field"><span class="muted">角色</span><strong id="mcp-config-role"></strong></div>
+          <div class="mcp-config-field"><span class="muted">项目 scope</span><strong id="mcp-config-scopes"></strong></div>
+          <label>复制命令<code id="mcp-config-command" class="mcp-config-command"></code></label>
+          <label>参数<pre id="mcp-config-args" class="mcp-config-args"></pre></label>
+          <div class="dialog-actions mcp-config-actions"><button id="mcp-config-copy-json" class="button ghost" type="button">复制 JSON</button><button id="mcp-config-copy-command" class="button primary" type="button">复制命令</button></div>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="command-palette-dialog" class="command-palette-dialog" aria-labelledby="command-palette-title">
+      <div class="command-palette-shell">
+        <div class="command-palette-heading"><div><span class="eyebrow">Quick actions</span><h2 id="command-palette-title">命令面板</h2></div><button id="command-palette-close-button" class="icon-button" type="button" aria-label="关闭命令面板">×</button></div>
+        <input id="command-palette-input" type="search" autocomplete="off" placeholder="搜索项目、Bot、任务或面板" aria-label="搜索命令面板" />
+        <div id="command-palette-list" class="command-palette-list" role="listbox" aria-label="命令候选"></div>
+        <p id="command-palette-hint" class="command-palette-hint">↑↓ 选择 · Enter 执行 · Esc 关闭</p>
+      </div>
     </dialog>
 
     <script src="/assets/chat-state.js" defer></script>

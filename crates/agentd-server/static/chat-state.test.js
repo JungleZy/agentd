@@ -184,6 +184,45 @@ test('formats a project tools directory summary with unique scopes', () => {
   );
 });
 
+test('formats a Run MCP config command, scope summary, and portable JSON', () => {
+  const config = {
+    protocol: 1,
+    run_id: 'run-1',
+    project_id: 'project-1',
+    bot_id: 'bot-1',
+    role: 'worker',
+    command: 'agentd',
+    args: ['mcp', '--project-id', 'project-1', '--role', 'worker', '--bot-id', 'bot-1', '--scope', 'project:read', 'task:write'],
+  };
+  assert.equal(
+    chatState.formatRunMcpCommand(config),
+    'agentd mcp --project-id project-1 --role worker --bot-id bot-1 --scope project:read task:write',
+  );
+  assert.equal(chatState.formatRunMcpScopeSummary(config), 'project:read, task:write');
+  assert.match(chatState.formatRunMcpJson(config), /"command": "agentd"/);
+  assert.match(chatState.formatRunMcpJson(config), /"run_id": "run-1"/);
+});
+
+test('fuzzy matches and sorts command palette entries by relevance', () => {
+  const items = [
+    { label: '文件浏览器', searchText: '文件浏览器 files' },
+    { label: 'Worktree Diff', searchText: 'worktree diff' },
+    { label: '项目 · 文件测试', searchText: '项目 文件测试' },
+  ];
+  assert.deepEqual(
+    chatState.filterCommandPaletteItems(items, 'file').map((item) => item.label),
+    ['文件浏览器'],
+  );
+  assert.deepEqual(
+    chatState.filterCommandPaletteItems(items, 'work').map((item) => item.label),
+    ['Worktree Diff'],
+  );
+  assert.deepEqual(
+    chatState.filterCommandPaletteItems(items, '文测').map((item) => item.label),
+    ['项目 · 文件测试'],
+  );
+});
+
 test('clears project tools and delivery evaluation state when changing host', () => {
   const cleared = chatState.clearHostScopedState({
     activeHostId: 'local',
@@ -209,6 +248,27 @@ test('clears project tools and delivery evaluation state when changing host', ()
   assert.deepEqual(cleared.mergeEvaluationLoading, {});
   assert.deepEqual(cleared.mergePolicySelections, {});
   assert.equal(cleared.mergeEvaluationRequest, 8);
+});
+
+test('clears Run MCP config state when changing host', () => {
+  const cleared = chatState.clearHostScopedState({
+    activeHostId: 'local',
+    mcpConfig: { command: 'agentd' },
+    mcpConfigHostId: 'local',
+    mcpConfigProjectId: 'project-1',
+    mcpConfigRunId: 'run-1',
+    mcpConfigLoading: true,
+    mcpConfigError: 'stale error',
+    mcpConfigRequest: 6,
+  }, 'remote');
+  assert.equal(cleared.activeHostId, 'remote');
+  assert.equal(cleared.mcpConfig, null);
+  assert.equal(cleared.mcpConfigHostId, null);
+  assert.equal(cleared.mcpConfigProjectId, null);
+  assert.equal(cleared.mcpConfigRunId, null);
+  assert.equal(cleared.mcpConfigLoading, false);
+  assert.equal(cleared.mcpConfigError, '');
+  assert.equal(cleared.mcpConfigRequest, 7);
 });
 
 test('formats Bot memory search hits with source, topic, line, and snippet', () => {
