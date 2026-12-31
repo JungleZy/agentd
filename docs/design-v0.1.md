@@ -434,6 +434,7 @@ POST /api/v1/commands
 GET  /api/v1/events?after=0
 GET  /api/v1/agents/probe?check_version=true
 GET  /api/v1/worktrees/{worktree_id}/diff?max_bytes=262144
+GET  /api/v1/runs/{run_id}/mcp-config
 POST /api/v1/tasks/{task_id}/delivery/evaluate
 GET  /api/v1/bots/{bot_id}/soul
 PUT  /api/v1/bots/{bot_id}/soul
@@ -459,6 +460,7 @@ POST /api/v1/projects/{project_id}/messages
 PATCH /api/v1/tasks/{task_id}/assignee
 GET  /api/v1/tasks/{task_id}/dependencies
 POST /api/v1/tasks/{task_id}/dependencies
+POST /api/v1/tasks/{task_id}/retry
 WS   /api/v1/events/ws?after=0
 WS   /api/v1/runs/{run_id}/terminal
 ```
@@ -474,6 +476,7 @@ Worktree diff 接口需要 `project:read`，返回分支、dirty 状态、相对
 项目工具目录和调用接口分别需要 `project:read` 及工具声明的 scope。工具调用必须使用
 服务端认证得到的真实 scope，并再次校验 actor role、bot 和 project 归属。
 `hello` 和 `connect` 的能力集合增量声明 `merge_policy`、`project_tools` 与 `bot_memory`。
+同时声明 `run_mcp_config`，表示 Host 支持读取 Run 级便携 MCP 启动配置。
 
 `pair/create` 只接受 loopback 连接，生成默认 5 分钟有效、单次使用的邀请链接。链接中的
 bootstrap token 只在 fragment 中返回。Host 只保存 token 的 SHA-256 哈希。可用
@@ -854,6 +857,27 @@ waiting_user 或 cancel_requested Run 的 worktree。清理动作还需要确认
 `truncated`。响应和错误不得泄露 Host 绝对路径。已移除的 Worktree 不提供 Diff，客户端应
 重新读取 Worktree 状态。
 
+## 10.2 Run 级 MCP 配置和 Agent 上下文
+
+`GET /api/v1/runs/{run_id}/mcp-config` 需要 `run:control`。服务根据 Run 关联的 Project 和
+Bot 生成 `RunMcpConfigResponse`，其中 `command` 固定为 `agentd`，`args` 只包含
+`mcp`、Project ID、`coordinator` 或 `worker` 角色、Bot ID 和当前客户端已经授予的项目工具
+scope 交集。响应不得包含 `--data-dir`、Bearer token、refresh token、secret 或 Host 绝对路径，
+因此可以安全地交给外部 Agent CLI 作为 stdio MCP 启动配置。
+
+`start-agent` 启动子进程时会注入以下非敏感环境变量：
+
+```text
+AGENTD_PROJECT_ID
+AGENTD_TASK_ID
+AGENTD_BOT_ID
+AGENTD_RUN_ID
+AGENTD_BOT_ROLE
+```
+
+显式 `env_secret_refs` 在同名键上拥有更高优先级。环境变量值只描述当前 Run 的实体 ID 和
+Bot 角色，不包含凭据。
+
 ## 11. 项目控制工具
 
 协调 Bot 和 Worker Bot 通过 MCP 获得项目范围内的工具。
@@ -895,6 +919,10 @@ Coordinator 调度都再次检查依赖，只有所有依赖处于 `completed` �
 `task.assign` 使用任务版本号设置或清除 Worker Bot。调度器要求任务已经分配 Worker Bot，原子地把任务推进到 `dispatching` 并创建一个 queued Run。已有
 active Run、没有 assignee 或依赖未完成的任务进入 `blocked`，不会创建第二个 Run。Run 启动时
 任务进入 `running`，进程正常结束进入 `review`，失败进入 `failed`。
+
+`POST /api/v1/tasks/{task_id}/retry` 需要 `task:write` 和 `expected_version`，只接受 `failed`
+任务并按状态机原子推进到 `ready`。`cancelled` 不允许直接重试到 `ready`，必须先经过合法的
+取消后续流程。
 
 ## 12. Rust workspace 规划
 

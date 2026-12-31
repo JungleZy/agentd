@@ -10,7 +10,16 @@ async fn control_plane_methods_build_delivery_and_tool_requests() {
 
     let task_id = Uuid::new_v4();
     let project_id = Uuid::new_v4();
+    let run_id = Uuid::new_v4();
     let app = Router::new()
+        .route(
+            "/api/v1/runs/{run_id}/mcp-config",
+            get(|| async { Json(json!({"protocol": 1, "command": "agentd"})) }),
+        )
+        .route(
+            "/api/v1/tasks/{task_id}/retry",
+            post(|| async { Json(json!({"task": {"status": "ready"}})) }),
+        )
         .route(
             "/api/v1/tasks/{task_id}/delivery/evaluate",
             post(|| async { Json(json!({"protocol": 1, "applied": false})) }),
@@ -43,6 +52,16 @@ async fn control_plane_methods_build_delivery_and_tool_requests() {
         .await
         .expect("delivery evaluation request succeeds");
     assert_eq!(evaluated["protocol"], 1);
+    let mcp_config = client
+        .run_mcp_config(run_id)
+        .await
+        .expect("run MCP config request succeeds");
+    assert_eq!(mcp_config["command"], "agentd");
+    let retried = client
+        .retry_task(task_id, 3)
+        .await
+        .expect("task retry request succeeds");
+    assert_eq!(retried["task"]["status"], "ready");
     let tools = client
         .list_project_tools(project_id, Some("coordinator"), None)
         .await

@@ -30,6 +30,58 @@ pub(crate) async fn start_agent_run(
     launch_agent_run(state, run_id, request).await
 }
 
+pub(crate) async fn run_mcp_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<RunId>,
+) -> Result<Json<agentd_protocol::RunMcpConfigResponse>, ApiError> {
+    let client = authenticate(&headers, &state, "run:control")?;
+    let run = state.database.get_run(run_id)?;
+    let bot = state.database.get_bot(run.bot_id)?;
+    let project = state.database.get_project(run.project_id)?;
+    if bot.project_id != project.id {
+        return Err(ApiError::BadRequest(
+            "run bot does not belong to the run project".to_string(),
+        ));
+    }
+
+    // MCP only needs project-tool scopes. Preserve the client's grant order so
+    // generated arguments remain stable while excluding unrelated host scopes.
+    const MCP_SCOPES: &[&str] = &["project:read", "project:write", "task:write", "run:control"];
+    let scopes = client
+        .granted_scopes
+        .into_iter()
+        .filter(|scope| MCP_SCOPES.contains(&scope.as_str()))
+        .collect::<Vec<_>>();
+    let role = if bot.role.eq_ignore_ascii_case("coordinator") {
+        "coordinator"
+    } else {
+        "worker"
+    };
+    let mut args = vec![
+        "mcp".to_string(),
+        "--project-id".to_string(),
+        project.id.to_string(),
+        "--role".to_string(),
+        role.to_string(),
+        "--bot-id".to_string(),
+        bot.id.to_string(),
+    ];
+    if !scopes.is_empty() {
+        args.push("--scope".to_string());
+        args.extend(scopes);
+    }
+    Ok(Json(agentd_protocol::RunMcpConfigResponse {
+        protocol: PROTOCOL_VERSION,
+        run_id,
+        project_id: project.id,
+        bot_id: bot.id,
+        role: role.to_string(),
+        command: "agentd".to_string(),
+        args,
+    }))
+}
+
 pub(crate) async fn restart_run(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -99,6 +151,13 @@ async fn launch_agent_run(
         .map(|(_, value)| value.clone())
         .collect::<Vec<_>>();
     let mut env = launch_plan.env;
+    env.extend([
+        ("AGENTD_PROJECT_ID".to_string(), project.id.to_string()),
+        ("AGENTD_TASK_ID".to_string(), task.id.to_string()),
+        ("AGENTD_BOT_ID".to_string(), bot.id.to_string()),
+        ("AGENTD_RUN_ID".to_string(), run.id.to_string()),
+        ("AGENTD_BOT_ROLE".to_string(), bot.role.clone()),
+    ]);
     env.extend(secret_env);
     let (status, Json(response)) = launch_run_with_diagnostics(
         state,

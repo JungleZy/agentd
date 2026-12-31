@@ -1,6 +1,6 @@
 use super::*;
 
-const MAX_WORKTREE_DIFF_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_WORKTREE_DIFF_BYTES: usize = 256 * 1024;
 
 pub(crate) async fn list_worktrees(
     State(state): State<AppState>,
@@ -364,6 +364,16 @@ pub(crate) async fn worktree_diff(
         .max_bytes
         .unwrap_or(MAX_WORKTREE_DIFF_BYTES)
         .min(MAX_WORKTREE_DIFF_BYTES);
+    Ok(Json(
+        build_worktree_diff_response(&state, &worktree, max_bytes).await?,
+    ))
+}
+
+pub(crate) async fn build_worktree_diff_response(
+    state: &AppState,
+    worktree: &agentd_domain::Worktree,
+    max_bytes: usize,
+) -> Result<WorktreeDiffResponse, ApiError> {
     let diff = state
         .worktrees
         .diff(&worktree.path)
@@ -389,7 +399,7 @@ pub(crate) async fn worktree_diff(
             deletions: file.deletions,
         })
         .collect();
-    Ok(Json(WorktreeDiffResponse {
+    Ok(WorktreeDiffResponse {
         protocol: PROTOCOL_VERSION,
         worktree_id: worktree.id,
         project_id: worktree.project_id,
@@ -401,5 +411,5 @@ pub(crate) async fn worktree_diff(
         bytes,
         max_bytes,
         truncated,
-    }))
+    })
 }

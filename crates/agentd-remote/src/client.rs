@@ -120,6 +120,41 @@ impl RemoteClient {
         Ok(value)
     }
 
+    pub async fn run_mcp_config(&self, run_id: Uuid) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.get(api_url(
+                &self.base_url,
+                &format!("/runs/{run_id}/mcp-config"),
+            )?))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn retry_task(
+        &self,
+        task_id: Uuid,
+        expected_version: i64,
+    ) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(
+                self.client
+                    .post(api_url(&self.base_url, &format!("/tasks/{task_id}/retry"))?),
+            )
+            .json(&json!({ "expected_version": expected_version }))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
     pub async fn get_bot_soul(&self, bot_id: Uuid) -> Result<Value, RemoteError> {
         let response = self
             .authorized(

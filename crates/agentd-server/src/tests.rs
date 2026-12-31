@@ -1132,6 +1132,7 @@ async fn hello_endpoint_returns_host_capabilities() {
     let capabilities = body["capabilities"].as_array().expect("capabilities array");
     assert!(capabilities.iter().any(|value| value == "merge_policy"));
     assert!(capabilities.iter().any(|value| value == "project_tools"));
+    assert!(capabilities.iter().any(|value| value == "run_mcp_config"));
 }
 
 #[tokio::test]
@@ -3808,6 +3809,174 @@ async fn worktree_diff_requires_auth_and_returns_safe_summary() {
     assert!(body["branch"].is_string());
     assert!(body["files"].is_array());
     assert!(!body.to_string().contains(root.to_string_lossy().as_ref()));
+}
+
+#[tokio::test]
+async fn project_tool_bridge_returns_diff_human_questions_and_mcp_config() {
+    let root = std::env::current_dir().expect("current directory reads");
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project(
+            "tool-bridge".to_string(),
+            root.to_string_lossy().to_string(),
+        )
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot creates");
+    let task = database
+        .create_task(
+            project.id,
+            "tool task".to_string(),
+            String::new(),
+            Some(bot.id),
+        )
+        .expect("task creates");
+    let ready = database
+        .transition_task(task.id, task.version, TaskStatus::Ready)
+        .expect("task ready");
+    let (dispatching, run) = database
+        .dispatch_task(project.id, ready.id, bot.id, None)
+        .expect("task dispatches");
+    let worktree = database
+        .create_worktree_record(
+            project.id,
+            Some(task.id),
+            root.to_string_lossy().to_string(),
+            "main".to_string(),
+            WorktreeStatus::Ready,
+        )
+        .expect("worktree creates");
+    let (_, token) = issue_test_client(&database);
+    let app = router(database.clone());
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/tools/call", project.id))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "actor_role": "worker",
+                        "bot_id": bot.id,
+                        "request": {
+                            "tool": "worktree.diff",
+                            "project_id": project.id,
+                            "worktree_id": worktree.id
+                        }
+                    })
+                    .to_string(),
+                ))
+                .expect("diff tool request builds"),
+        )
+        .await
+        .expect("diff tool response arrives");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("diff tool body reads"),
+    )
+    .expect("diff tool body parses");
+    assert_eq!(body["result"]["worktree_id"], worktree.id.to_string());
+    assert!(body["result"]["files"].is_array());
+    assert!(!body.to_string().contains(root.to_string_lossy().as_ref()));
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/tools/call", project.id))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "actor_role": "worker",
+                        "bot_id": bot.id,
+                        "request": {
+                            "tool": "human.ask",
+                            "project_id": project.id,
+                            "task_id": task.id,
+                            "question": "Need a decision"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .expect("human ask request builds"),
+        )
+        .await
+        .expect("human ask response arrives");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("human ask body reads"),
+    )
+    .expect("human ask body parses");
+    assert_eq!(body["result"]["response"], "message");
+    assert_eq!(body["result"]["data"]["message"]["body"], "Need a decision");
+
+    let mcp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/runs/{}/mcp-config", run.id))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("mcp config request builds"),
+        )
+        .await
+        .expect("mcp config response arrives");
+    assert_eq!(mcp.status(), StatusCode::OK);
+    let mcp_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(mcp.into_body(), usize::MAX)
+            .await
+            .expect("mcp config body reads"),
+    )
+    .expect("mcp config body parses");
+    assert_eq!(mcp_body["command"], "agentd");
+    assert_eq!(mcp_body["role"], "worker");
+    assert!(!mcp_body.to_string().contains("data-dir"));
+    assert!(!mcp_body.to_string().contains("token"));
+    assert!(!mcp_body
+        .to_string()
+        .contains(root.to_string_lossy().as_ref()));
+
+    let failed = database
+        .transition_task(dispatching.id, dispatching.version, TaskStatus::Failed)
+        .expect("task fails");
+    let retry = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/tasks/{}/retry", failed.id))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"expected_version": failed.version}).to_string(),
+                ))
+                .expect("retry request builds"),
+        )
+        .await
+        .expect("retry response arrives");
+    assert_eq!(retry.status(), StatusCode::OK);
+    let retry_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(retry.into_body(), usize::MAX)
+            .await
+            .expect("retry body reads"),
+    )
+    .expect("retry body parses");
+    assert_eq!(retry_body["task"]["status"], "ready");
 }
 
 fn create_proposed_delivery_fixture(database: &Database, name: &str) -> (ProjectId, BotId, Task) {

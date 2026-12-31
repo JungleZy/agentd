@@ -179,6 +179,7 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/api/v1/worktrees/{worktree_id}/diff", get(worktree_diff))
         .route("/api/v1/runs/{run_id}/start", post(start_run))
         .route("/api/v1/runs/{run_id}/start-agent", post(start_agent_run))
+        .route("/api/v1/runs/{run_id}/mcp-config", get(run_mcp_config))
         .route("/api/v1/runs/{run_id}/restart", post(restart_run))
         .route("/api/v1/runs/{run_id}/stop", post(stop_run))
         .route("/api/v1/runs/{run_id}/input", post(send_run_input))
@@ -186,6 +187,7 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/api/v1/runs/{run_id}/output", get(read_run_output))
         .route("/api/v1/runs/{run_id}/terminal", get(terminal_socket))
         .route("/api/v1/tasks/{task_id}/transition", post(transition_task))
+        .route("/api/v1/tasks/{task_id}/retry", post(retry_task))
         .route(
             "/api/v1/tasks/{task_id}/delivery",
             post(transition_delivery),

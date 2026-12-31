@@ -92,6 +92,74 @@ pub(crate) async fn call_project_tool(
     Path(project_id): Path<ProjectId>,
     Json(request): Json<ProjectToolCallRequest>,
 ) -> Result<Json<ProjectToolCallResponseDto>, ApiError> {
+    match &request.request {
+        ProjectToolRequest::WorktreeDiff {
+            project_id: request_project_id,
+            worktree_id,
+        } => {
+            if *request_project_id != project_id {
+                return Err(ApiError::Forbidden);
+            }
+            authenticate(&headers, &state, "project:read")?;
+            state.database.get_project(project_id)?;
+            validate_tool_bot(&state, project_id, request.bot_id)?;
+            let worktree = state.database.get_worktree(*worktree_id)?;
+            if worktree.project_id != project_id {
+                return Err(ApiError::Forbidden);
+            }
+            if worktree.status == WorktreeStatus::Removed {
+                return Err(ApiError::BadRequest(
+                    "worktree has been removed".to_string(),
+                ));
+            }
+            let diff =
+                build_worktree_diff_response(&state, &worktree, MAX_WORKTREE_DIFF_BYTES).await?;
+            return Ok(Json(ProjectToolCallResponseDto {
+                protocol: PROTOCOL_VERSION,
+                project_id,
+                result: serde_json::to_value(diff)
+                    .map_err(|_| ApiError::BadRequest("worktree diff response failed".into()))?,
+            }));
+        }
+        ProjectToolRequest::HumanAsk {
+            project_id: request_project_id,
+            task_id,
+            question,
+        } => {
+            if *request_project_id != project_id {
+                return Err(ApiError::Forbidden);
+            }
+            authenticate(&headers, &state, "task:write")?;
+            state.database.get_project(project_id)?;
+            validate_tool_bot(&state, project_id, request.bot_id)?;
+            if question.trim().is_empty() {
+                return Err(ApiError::BadRequest("question is required".to_string()));
+            }
+            if let Some(task_id) = task_id {
+                let task = state.database.get_task(*task_id)?;
+                if task.project_id != project_id {
+                    return Err(ApiError::Forbidden);
+                }
+            }
+            let message = state.database.create_message(
+                project_id,
+                *task_id,
+                request.bot_id,
+                None,
+                question.clone(),
+            )?;
+            let result = serde_json::to_value(agentd_orchestration::ProjectToolResponse::Message {
+                message,
+            })
+            .map_err(|_| ApiError::BadRequest("human ask response failed".into()))?;
+            return Ok(Json(ProjectToolCallResponseDto {
+                protocol: PROTOCOL_VERSION,
+                project_id,
+                result,
+            }));
+        }
+        _ => {}
+    }
     let client = authenticate_any(
         &headers,
         &state,
