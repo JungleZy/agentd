@@ -560,3 +560,90 @@ test('clears project collaboration state when switching Host', () => {
   assert.equal(cleared.scheduleResult, null);
   assert.equal(cleared.scheduleRequest, 5);
 });
+
+test('reduces delivery, decision, and operation events idempotently', () => {
+  const events = [
+    {
+      id: 'event-1', sequence: 1, name: 'task.delivery_status_changed', entity_kind: 'task', entity_id: 'task-1',
+      payload: { from: 'none', to: 'proposed', version: 2 },
+    },
+    {
+      id: 'event-2', sequence: 2, name: 'human_decision.created', entity_kind: 'human_decision', entity_id: 'decision-1',
+      payload: { status: 'pending', version: 1, question: 'Choose a delivery', options: ['approve', 'reject'] },
+    },
+    {
+      id: 'event-3', sequence: 3, name: 'operation.created', entity_kind: 'operation', entity_id: 'operation-1',
+      payload: { operation_id: 'operation-1', request_id: 'request-1', status: 'pending', version: 1 },
+    },
+    {
+      id: 'event-4', sequence: 4, name: 'operation.failed', entity_kind: 'operation', entity_id: 'operation-1',
+      payload: { operation_id: 'operation-1', request_id: 'request-1', status: 'failed', version: 2, error_code: 'git_push_failed' },
+    },
+    {
+      id: 'event-5', sequence: 5, name: 'human_decision.answered', entity_kind: 'human_decision', entity_id: 'decision-1',
+      payload: { status: 'answered', version: 2, answer: 'approve' },
+    },
+  ];
+  const tasks = [{ id: 'task-1', project_id: 'project-1', title: 'Ship UI', delivery_status: 'proposed', version: 2 }];
+  const state = chatState.seedCollaborationState(events, tasks);
+  const replayed = chatState.mergeCollaborationEvents(state, events.concat(events));
+  assert.deepEqual(replayed, state);
+  assert.equal(state.taskDeliveries['task-1'].status, 'proposed');
+  assert.equal(state.decisions['decision-1'].status, 'answered');
+  assert.equal(state.operations['operation-1'].status, 'failed');
+  assert.equal(state.operations['operation-1'].errorCode, 'git_push_failed');
+  const cards = chatState.buildCollaborationCards(state, { projectId: 'project-1', tasks });
+  assert.deepEqual(cards.map((card) => card.type), ['delivery', 'operation', 'decision']);
+  assert.equal(cards[0].statusLabel, '待交付审批');
+  assert.equal(cards[1].statusLabel, '执行失败');
+  assert.equal(cards[2].statusLabel, '已回答');
+});
+
+test('keeps retained delivery transition history while honoring the latest task snapshot', () => {
+  const state = chatState.seedCollaborationState([
+    {
+      id: 'delivery-proposed', sequence: 10, name: 'task.delivery_status_changed', entity_kind: 'task', entity_id: 'task-1',
+      payload: { from: 'none', to: 'proposed', version: 6 },
+    },
+    {
+      id: 'delivery-approved', sequence: 11, name: 'task.delivery_status_changed', entity_kind: 'task', entity_id: 'task-1',
+      payload: { from: 'proposed', to: 'approved', version: 7 },
+    },
+  ], [{ id: 'task-1', project_id: 'project-1', title: 'Ship UI', delivery_status: 'approved', version: 9 }]);
+  assert.equal(state.taskDeliveries['task-1'].status, 'approved');
+  assert.deepEqual(state.taskDeliveries['task-1'].transitions.map((transition) => transition.to), ['proposed', 'approved']);
+});
+
+test('redacts sensitive decision text and never projects operation intent fields', () => {
+  const state = chatState.seedCollaborationState([
+    {
+      id: 'sensitive', sequence: 1, name: 'human_decision.created', entity_kind: 'human_decision', entity_id: 'decision-1',
+      payload: {
+        status: 'pending', version: 1, question: 'Use token=super-secret in /home/private/project?',
+        options: ['safe', 'Bearer hidden-token'],
+      },
+    },
+    {
+      id: 'operation', sequence: 2, name: 'operation.failed', entity_kind: 'operation', entity_id: 'operation-1',
+      payload: {
+        status: 'failed', version: 2, request_id: 'request-1', intent_json: '{"token":"secret"}',
+        external_ref: '/home/private/project', error_code: 'safe_code',
+      },
+    },
+  ]);
+  const decision = state.decisions['decision-1'];
+  assert.equal(decision.question.includes('super-secret'), false);
+  assert.equal(decision.options[1].includes('hidden-token'), false);
+  assert.equal(JSON.stringify(state.operations['operation-1']).includes('intent_json'), false);
+  assert.equal(JSON.stringify(state.operations['operation-1']).includes('/home/private'), false);
+});
+
+test('builds a retry request with the original request_id', () => {
+  const retry = chatState.buildRetryRequest({
+    method: 'post', path: '/projects/project-1/worktrees', body: { task_id: 'task-1' },
+  }, 'request-1');
+  assert.deepEqual(retry, {
+    method: 'POST', path: '/projects/project-1/worktrees', body: { task_id: 'task-1', request_id: 'request-1' }, requestId: 'request-1',
+  });
+  assert.equal(chatState.buildRetryRequest({ path: '/commands' }, ''), null);
+});
