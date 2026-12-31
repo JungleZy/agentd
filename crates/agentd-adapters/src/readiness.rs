@@ -11,7 +11,9 @@ use std::fmt;
 use agentd_domain::AgentKind;
 
 use crate::adapter::{AgentCommand, AgentLaunchOptions, LaunchMode, PromptDelivery};
-use crate::capabilities::{AgentCapabilities, McpInjectionMode, PromptDeliveryMode};
+use crate::capabilities::{
+    launch_profile_for, AgentCapabilities, AgentLaunchProfile, McpInjectionMode, PromptDeliveryMode,
+};
 
 /// The minimum useful timeout for waiting for a provider's PTY to become ready.
 ///
@@ -162,6 +164,14 @@ impl LaunchReadiness {
         self.diagnostics.iter().any(LaunchDiagnostic::is_error)
     }
 
+    pub fn is_launchable(&self) -> bool {
+        self.is_ready()
+    }
+
+    pub fn profile(&self) -> AgentLaunchProfile {
+        launch_profile_for(self.kind)
+    }
+
     pub fn warnings(&self) -> impl Iterator<Item = &LaunchDiagnostic> {
         self.diagnostics
             .iter()
@@ -227,6 +237,9 @@ pub type AgentLaunchReadiness = LaunchReadiness;
 /// A type alias for callers that refer to these records as diagnostics.
 pub type LaunchReadinessReport = LaunchReadiness;
 
+/// Alias used by launch callers that treat readiness as a plan result.
+pub type LaunchReadinessPlan = LaunchReadiness;
+
 /// Assess the readiness of an already-built launch command.
 ///
 /// The function is pure.  `prompt_present` should be the result of composing the
@@ -256,6 +269,24 @@ pub fn diagnose_launch_readiness_with_timeout(
     command: &AgentCommand,
     prompt_present: bool,
     ready_timeout_ms: Option<u64>,
+) -> LaunchReadiness {
+    diagnose_launch_readiness_with_timeout_and_minimum(
+        capabilities,
+        options,
+        command,
+        prompt_present,
+        ready_timeout_ms,
+        capabilities.pty_profile().min_ready_timeout_ms,
+    )
+}
+
+fn diagnose_launch_readiness_with_timeout_and_minimum(
+    capabilities: &AgentCapabilities,
+    options: &AgentLaunchOptions,
+    command: &AgentCommand,
+    prompt_present: bool,
+    ready_timeout_ms: Option<u64>,
+    min_ready_timeout_ms: u64,
 ) -> LaunchReadiness {
     let command_digest = stable_command_digest(command);
     let mut diagnostics = Vec::new();
@@ -313,7 +344,7 @@ pub fn diagnose_launch_readiness_with_timeout(
                     LaunchDiagnosticSeverity::Warning,
                     &command_digest,
                 )),
-                Some(timeout_ms) if timeout_ms < MIN_SAFE_READY_TIMEOUT_MS => {
+                Some(timeout_ms) if timeout_ms < min_ready_timeout_ms => {
                     diagnostics.push(LaunchDiagnostic::new(
                         LaunchDiagnosticCode::ReadyTimeoutTooShort,
                         if timeout_ms == 0 {
@@ -388,6 +419,56 @@ pub fn evaluate_launch_readiness(
     prompt_present: bool,
 ) -> LaunchReadiness {
     assess_launch_readiness(kind, options, command, prompt_present)
+}
+
+/// Assess readiness using a declarative profile rather than a hand-built
+/// capability record.  The resulting diagnostics stay safe because the
+/// function accepts only prompt presence, not prompt text.
+pub fn diagnose_profile_readiness(
+    profile: &AgentLaunchProfile,
+    options: &AgentLaunchOptions,
+    command: &AgentCommand,
+    prompt_present: bool,
+) -> LaunchReadiness {
+    let capabilities = profile.capabilities();
+    diagnose_launch_readiness_with_timeout_and_minimum(
+        &capabilities,
+        options,
+        command,
+        prompt_present,
+        options.ready_timeout_ms,
+        profile.pty.min_ready_timeout_ms,
+    )
+}
+
+/// Alias for callers that use the launch-plan terminology.
+pub fn build_readiness_plan(
+    profile: &AgentLaunchProfile,
+    options: &AgentLaunchOptions,
+    command: &AgentCommand,
+    prompt_present: bool,
+) -> LaunchReadiness {
+    diagnose_profile_readiness(profile, options, command, prompt_present)
+}
+
+pub fn readiness_for_profile(
+    profile: &AgentLaunchProfile,
+    options: &AgentLaunchOptions,
+    command: &AgentCommand,
+    prompt_present: bool,
+) -> LaunchReadiness {
+    diagnose_profile_readiness(profile, options, command, prompt_present)
+}
+
+/// Build a readiness report directly from an agent kind and launch inputs.
+pub fn readiness_plan_for(
+    kind: AgentKind,
+    options: &AgentLaunchOptions,
+    command: &AgentCommand,
+    prompt_present: bool,
+) -> LaunchReadiness {
+    let profile = launch_profile_for(kind);
+    diagnose_profile_readiness(&profile, options, command, prompt_present)
 }
 
 /// Return a deterministic digest of a command's executable and arguments.
@@ -591,13 +672,32 @@ pub fn ready_plan(
         PromptDelivery::Disabled => ReadyPlanMode::Disabled,
         _ => ReadyPlanMode::PtyStdin,
     };
+    let min_timeout = capabilities.pty_profile().min_ready_timeout_ms;
     let missing = matches!(mode, ReadyPlanMode::PtyStdin) && timeout_ms.is_none();
     ReadyPlan {
         mode,
         timeout_ms,
-        blocked: matches!(mode, ReadyPlanMode::PtyStdin) && timeout_ms == Some(0),
-        warning: missing,
+        blocked: matches!(mode, ReadyPlanMode::PtyStdin)
+            && timeout_ms.is_some_and(|value| value < min_timeout),
+        warning: missing || timeout_ms.is_some_and(|value| value < min_timeout),
     }
+}
+
+/// Readiness plan helper backed by a provider profile.
+pub fn ready_plan_for_profile(
+    profile: &AgentLaunchProfile,
+    delivery: &PromptDelivery,
+    launch_mode: LaunchMode,
+    timeout_ms: Option<u64>,
+) -> ReadyPlan {
+    let capabilities = profile.capabilities();
+    let mut plan = ready_plan(&capabilities, delivery, timeout_ms);
+    if matches!(launch_mode, LaunchMode::NonInteractivePipe)
+        && matches!(plan.mode, ReadyPlanMode::PtyStdin)
+    {
+        plan.blocked = true;
+    }
+    plan
 }
 
 fn bounded_digest(value: &str) -> String {

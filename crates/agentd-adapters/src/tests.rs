@@ -1180,3 +1180,166 @@ fn launch_readiness_digest_is_stable_and_excludes_prompt_input() {
     assert_eq!(stable_command_digest(&first).len(), 22);
     assert!(!stable_command_digest(&first).contains("/private/bin/agent"));
 }
+
+#[test]
+fn launch_profiles_are_declarative_and_safe_to_print() {
+    let profiles = launch_profiles();
+    assert_eq!(profiles.len(), 5);
+    assert_eq!(
+        profiles
+            .iter()
+            .map(|profile| profile.kind)
+            .collect::<Vec<_>>(),
+        supported_agent_kinds()
+    );
+
+    for profile in profiles {
+        let printed = format!("{profile:?}");
+        assert!(printed.contains("AgentLaunchProfile"));
+        assert!(profile.to_json().contains("\"kind\":"));
+        assert!(!printed.contains("private/path"));
+        assert!(!printed.contains("prompt text"));
+        assert!(!printed.contains("secret-token"));
+        assert!(!printed.contains("AGENTD_MCP_SERVERS_JSON"));
+        assert_eq!(profile.capabilities(), capabilities_for(profile.kind));
+    }
+
+    assert_eq!(
+        launch_profile_for(AgentKind::Custom).model_injection_mode(),
+        ModelInjectionMode::Environment("AGENTD_MODEL")
+    );
+    assert_eq!(
+        launch_profile_for(AgentKind::Claude).mcp_injection_mode(),
+        McpInjectionMode::ClaudeMcpConfigJson
+    );
+}
+
+#[test]
+fn profile_launch_golden_model_and_mcp_matrix_covers_all_providers() {
+    let mcp = McpStdioServerConfig::new(
+        "search",
+        "mcp-search",
+        vec!["--scope".to_string(), "repo".to_string()],
+    )
+    .expect("valid MCP config");
+    let prompt = "Task:\ninspect";
+
+    let cases = [
+        (
+            AgentKind::Codex,
+            None,
+            vec![
+                "--model",
+                "o4-mini",
+                "-c",
+                "mcp_servers.search.command=\"mcp-search\"",
+                "-c",
+                "mcp_servers.search.args=[\"--scope\",\"repo\"]",
+                prompt,
+            ],
+            Vec::<(&str, &str)>::new(),
+        ),
+        (
+            AgentKind::Claude,
+            None,
+            vec![
+                "--model",
+                "o4-mini",
+                "--mcp-config",
+                r#"{"mcpServers":{"search":{"command":"mcp-search","args":["--scope","repo"]}}}"#,
+                prompt,
+            ],
+            Vec::<(&str, &str)>::new(),
+        ),
+        (
+            AgentKind::OpenCode,
+            None,
+            vec!["--model", "o4-mini", "--prompt", prompt],
+            vec![(
+                "AGENTD_MCP_SERVERS_JSON",
+                r#"{"mcpServers":{"search":{"command":"mcp-search","args":["--scope","repo"]}}}"#,
+            )],
+        ),
+        (
+            AgentKind::Agy,
+            None,
+            vec!["--model", "o4-mini", "--prompt-interactive", prompt],
+            vec![(
+                "AGENTD_MCP_SERVERS_JSON",
+                r#"{"mcpServers":{"search":{"command":"mcp-search","args":["--scope","repo"]}}}"#,
+            )],
+        ),
+        (
+            AgentKind::Custom,
+            Some("custom-agent"),
+            Vec::new(),
+            vec![
+                ("AGENTD_MODEL", "o4-mini"),
+                (
+                    "AGENTD_MCP_SERVERS_JSON",
+                    r#"{"mcpServers":{"search":{"command":"mcp-search","args":["--scope","repo"]}}}"#,
+                ),
+            ],
+        ),
+    ];
+
+    for (kind, command_override, expected_args, expected_env) in cases {
+        let request = AgentLaunchRequest {
+            kind,
+            command_override: command_override.map(str::to_string),
+            args: Vec::new(),
+            system_prompt: None,
+            task_prompt: Some("inspect".to_string()),
+        };
+        let options = AgentLaunchOptions::default()
+            .with_model("o4-mini")
+            .with_mcp_server(mcp.clone())
+            .with_prompt_delivery(PromptDelivery::ProviderCli)
+            .with_ready_timeout_ms(1_000);
+        let plan = build_launch_plan_with_profile(&request, launch_profile_for(kind), &options)
+            .expect("strict profile plan");
+        assert_eq!(plan.command.args, expected_args);
+        for (key, value) in expected_env {
+            assert!(plan
+                .env
+                .iter()
+                .any(|(actual_key, actual_value)| actual_key == key && actual_value == value));
+        }
+        assert!(plan.readiness.is_ready());
+    }
+}
+
+#[test]
+fn strict_profile_launch_rejects_invalid_prompt_pty_and_timeout_combinations() {
+    let request = AgentLaunchRequest {
+        kind: AgentKind::Codex,
+        command_override: None,
+        args: Vec::new(),
+        system_prompt: None,
+        task_prompt: Some("inspect".to_string()),
+    };
+
+    let pipe_stdin = AgentLaunchOptions::default()
+        .with_launch_mode(LaunchMode::NonInteractivePipe)
+        .with_prompt_delivery(PromptDelivery::PtyStdin)
+        .with_ready_timeout_ms(1_000);
+    assert!(matches!(
+        build_launch_plan_strict(&request, &pipe_stdin),
+        Err(AdapterError::InvalidLaunchCombination { .. })
+    ));
+
+    let missing_timeout =
+        AgentLaunchOptions::default().with_prompt_delivery(PromptDelivery::PtyStdin);
+    assert!(matches!(
+        build_launch_plan_strict(&request, &missing_timeout),
+        Err(AdapterError::InvalidLaunchCombination { .. })
+    ));
+
+    let too_short = AgentLaunchOptions::default()
+        .with_prompt_delivery(PromptDelivery::PtyStdin)
+        .with_ready_timeout_ms(MIN_SAFE_READY_TIMEOUT_MS - 1);
+    assert!(matches!(
+        build_launch_plan_strict(&request, &too_short),
+        Err(AdapterError::InvalidLaunchCombination { .. })
+    ));
+}

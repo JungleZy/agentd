@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 
 use agentd_domain::AgentKind;
 
-use crate::capabilities::{capabilities_for, supported_agent_kinds, AgentCapabilities};
+use crate::capabilities::{
+    capabilities_for, launch_profile_for, supported_agent_kinds, AgentCapabilities,
+    AgentLaunchProfile,
+};
 
 const DEFAULT_VERSION_TIMEOUT: Duration = Duration::from_secs(3);
 const VERSION_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -126,10 +129,19 @@ impl AgentProbeReport {
     pub fn is_available(&self) -> bool {
         self.status == ProbeStatus::Available
     }
+
+    pub fn profile(&self) -> AgentLaunchProfile {
+        launch_profile_for(self.kind)
+    }
 }
 
 pub fn probe_agent(kind: AgentKind) -> AgentProbeReport {
     probe_agent_with_options(kind, &AgentProbeOptions::default())
+}
+
+/// Probe the executable selected by a declarative provider profile.
+pub fn probe_profile(profile: AgentLaunchProfile, options: &AgentProbeOptions) -> AgentProbeReport {
+    probe_agent_with_options(profile.kind, options)
 }
 
 pub fn probe_agent_with_options(kind: AgentKind, options: &AgentProbeOptions) -> AgentProbeReport {
