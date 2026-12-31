@@ -5,7 +5,10 @@ pub(crate) async fn stop_process(process: &Arc<ManagedProcess>) -> Result<(), Pr
         return Ok(());
     }
     if !process.stop_requested.swap(true, Ordering::AcqRel) {
-        request_stop(process).await?;
+        if let Err(error) = request_stop(process).await {
+            process.stop_requested.store(false, Ordering::Release);
+            return Err(error);
+        }
     }
     if timeout(STOP_TIMEOUT, process.child_reaped.wait())
         .await
@@ -16,6 +19,7 @@ pub(crate) async fn stop_process(process: &Arc<ManagedProcess>) -> Result<(), Pr
         // manager or its shutdown path blocked forever. Drop the readers and
         // publish the terminal state after the bounded kill attempt. The
         // waiter is aborted below because it still owns the child handle.
+        process.close_pty_handles();
         process.abort_readers().await;
         process.finalize(ProcessStatus::Stopped).await;
         if let Some(task) = process.waiter_task.lock().await.take() {
@@ -27,6 +31,7 @@ pub(crate) async fn stop_process(process: &Arc<ManagedProcess>) -> Result<(), Pr
         .await
         .is_err()
     {
+        process.close_pty_handles();
         process.abort_readers().await;
         if timeout(OUTPUT_DRAIN_TIMEOUT, process.finished.wait())
             .await
@@ -127,12 +132,11 @@ pub(crate) fn spawn_reader(
                 Ok(read) => read,
                 Err(_) => break,
             };
-            let sequence = process.next_sequence.fetch_add(1, Ordering::AcqRel);
             let chunk = OutputChunk {
                 process_id: process.process_id,
                 run_id: process.run_id,
                 stream,
-                sequence,
+                sequence: 0,
                 data: buffer[..read].to_vec(),
                 occurred_at: Utc::now(),
             };
@@ -155,12 +159,11 @@ pub(crate) fn spawn_blocking_reader(
                 Ok(read) => read,
                 Err(_) => break,
             };
-            let sequence = process.next_sequence.fetch_add(1, Ordering::AcqRel);
             let chunk = OutputChunk {
                 process_id: process.process_id,
                 run_id: process.run_id,
                 stream: OutputStream::Pty,
-                sequence,
+                sequence: 0,
                 data: buffer[..read].to_vec(),
                 occurred_at: Utc::now(),
             };
@@ -181,20 +184,55 @@ pub(crate) async fn record_output(process: Arc<ManagedProcess>, chunk: OutputChu
 }
 
 async fn record_output_raw(process: Arc<ManagedProcess>, chunk: OutputChunk) {
-    if process.completion_reported.load(Ordering::Acquire) {
+    if chunk.data.is_empty() {
         return;
     }
     let mut output = process.output.lock().await;
+    if process.completion_reported.load(Ordering::Acquire) {
+        return;
+    }
+    let mut chunk = chunk;
+    if chunk.data.len() > OUTPUT_LIMIT_BYTES {
+        let start = chunk.data.len() - OUTPUT_LIMIT_BYTES;
+        chunk.data = chunk.data[start..].to_vec();
+        process.output_truncated.store(true, Ordering::Release);
+    }
+    let sequence = loop {
+        let current = process.next_sequence.load(Ordering::Acquire);
+        let Some(next) = current.checked_add(1) else {
+            break None;
+        };
+        match process.next_sequence.compare_exchange(
+            current,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break Some(current),
+            Err(_) => continue,
+        }
+    };
+    let Some(sequence) = sequence else {
+        // Sequence IDs are monotonic and never wrap. Once the ID space is
+        // exhausted, retaining another chunk would make replay boundaries
+        // ambiguous, so drop it while keeping the terminal diagnostics valid.
+        process.output_truncated.store(true, Ordering::Release);
+        return;
+    };
+    chunk.sequence = sequence;
+    process.last_sequence.store(sequence, Ordering::Release);
     output.push_back(chunk.clone());
     let mut size: usize = output.iter().map(|item| item.data.len()).sum();
     while size > OUTPUT_LIMIT_BYTES {
         if let Some(oldest) = output.pop_front() {
             size = size.saturating_sub(oldest.data.len());
+            process.output_truncated.store(true, Ordering::Release);
         } else {
             break;
         }
     }
-    drop(output);
+    // Keep output and exit events ordered for subscribers. The lock also
+    // serializes sequence assignment across stdout and stderr readers.
     let _ = process.events.send(ProcessEvent::Output(chunk));
 }
 
@@ -213,28 +251,26 @@ async fn flush_redacted_output(process: Arc<ManagedProcess>) {
     let Some(redactor) = &process.output_redactor else {
         return;
     };
-    let (data, stream) = {
+    let outputs = {
         let Ok(mut redactor) = redactor.lock() else {
             return;
         };
         redactor.finish()
     };
-    if data.is_empty() {
-        return;
+    for (data, stream) in outputs {
+        record_output_raw(
+            process.clone(),
+            OutputChunk {
+                process_id: process.process_id,
+                run_id: process.run_id,
+                stream,
+                sequence: 0,
+                data,
+                occurred_at: Utc::now(),
+            },
+        )
+        .await;
     }
-    let sequence = process.next_sequence.fetch_add(1, Ordering::AcqRel);
-    record_output_raw(
-        process.clone(),
-        OutputChunk {
-            process_id: process.process_id,
-            run_id: process.run_id,
-            stream,
-            sequence,
-            data,
-            occurred_at: Utc::now(),
-        },
-    )
-    .await;
 }
 
 pub(crate) async fn wait_pipe_child(
@@ -279,6 +315,7 @@ pub(crate) fn spawn_waiter(process: Arc<ManagedProcess>, child: WaitableChild) -
             .await
             .is_err()
         {
+            process.close_pty_handles();
             process.abort_readers().await;
         }
         flush_redacted_output(process.clone()).await;
@@ -292,7 +329,6 @@ pub(crate) fn spawn_waiter(process: Arc<ManagedProcess>, child: WaitableChild) -
 }
 
 impl ManagedProcess {
-    #[cfg(windows)]
     pub(crate) fn close_pty_handles(&self) {
         if let ProcessInput::Pty(writer) = &self.input {
             if let Ok(mut writer) = writer.lock() {
@@ -315,6 +351,7 @@ impl ManagedProcess {
     }
 
     pub(crate) async fn abort_background_tasks(&self) {
+        self.close_pty_handles();
         self.abort_readers().await;
         if let Some(task) = self.waiter_task.lock().await.take() {
             task.abort();
@@ -322,6 +359,9 @@ impl ManagedProcess {
     }
 
     pub(crate) async fn finalize(&self, status: ProcessStatus) {
+        // Serialize finalization with output insertion. This prevents a late
+        // reader from publishing an output event after the terminal event.
+        let _output = self.output.lock().await;
         if self.completion_reported.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -331,7 +371,17 @@ impl ManagedProcess {
             run_id: self.run_id,
             status,
         });
+        loop {
+            let count = self.active_counter.load(Ordering::Acquire);
+            let next = count.saturating_sub(1);
+            if self
+                .active_counter
+                .compare_exchange(count, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
         self.finished.finish_one();
-        self.active_counter.fetch_sub(1, Ordering::AcqRel);
     }
 }

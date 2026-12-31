@@ -28,7 +28,17 @@ pub struct ProcessSnapshot {
     pub is_pty: bool,
     pub os_pid: Option<u32>,
     pub buffered_bytes: usize,
+    /// Whether bytes have been evicted from the bounded output window.
+    pub output_truncated: bool,
+    /// The first sequence still available in the bounded output window.
+    pub first_sequence: Option<u64>,
     pub last_sequence: u64,
+    /// Whether a stop request has been recorded, independent of the terminal
+    /// status published to observers.
+    pub stop_requested: bool,
+    /// Lifecycle checkpoints useful while diagnosing a bounded shutdown.
+    pub child_reaped: bool,
+    pub readers_done: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -203,13 +213,16 @@ pub(crate) struct ManagedProcess {
     pub(crate) waiter_task: Mutex<Option<JoinHandle<()>>>,
     pub(crate) active_counter: Arc<AtomicUsize>,
     pub(crate) completion_reported: AtomicBool,
+    pub(crate) output_truncated: AtomicBool,
+    pub(crate) last_sequence: AtomicU64,
 }
 
 pub(crate) struct OutputRedactor {
     values: Vec<Vec<u8>>,
-    pending: Vec<u8>,
     max_value_len: usize,
-    pending_stream: Option<OutputStream>,
+    pending_stdout: Vec<u8>,
+    pending_stderr: Vec<u8>,
+    pending_pty: Vec<u8>,
 }
 
 impl OutputRedactor {
@@ -225,50 +238,64 @@ impl OutputRedactor {
         let max_value_len = values.iter().map(Vec::len).max().unwrap_or_default();
         Some(Arc::new(StdMutex::new(Self {
             values,
-            pending: Vec::new(),
             max_value_len,
-            pending_stream: None,
+            pending_stdout: Vec::new(),
+            pending_stderr: Vec::new(),
+            pending_pty: Vec::new(),
         })))
     }
 
     pub(crate) fn redact(&mut self, input: &[u8], stream: OutputStream) -> Vec<u8> {
-        if !input.is_empty() {
-            self.pending_stream = Some(stream);
-        }
-        self.pending.extend_from_slice(input);
-        let mut output = Vec::new();
-        loop {
-            let match_position = self
-                .values
-                .iter()
-                .filter_map(|value| {
-                    self.pending
-                        .windows(value.len())
-                        .position(|window| window == value.as_slice())
-                        .map(|position| (position, value.len()))
-                })
-                .min_by_key(|(position, _)| *position);
-            let Some((position, value_len)) = match_position else {
-                let keep = self.max_value_len.saturating_sub(1);
-                if self.pending.len() > keep {
-                    let split = self.pending.len() - keep;
-                    output.extend(self.pending.drain(..split));
-                }
-                break;
-            };
-            output.extend(self.pending.drain(..position));
-            output.extend_from_slice(b"[REDACTED]");
-            self.pending.drain(..value_len);
-        }
-        output
+        let pending = match stream {
+            OutputStream::Stdout => &mut self.pending_stdout,
+            OutputStream::Stderr => &mut self.pending_stderr,
+            OutputStream::Pty => &mut self.pending_pty,
+        };
+        pending.extend_from_slice(input);
+        redact_pending(&self.values, self.max_value_len, pending)
     }
 
-    pub(crate) fn finish(&mut self) -> (Vec<u8>, OutputStream) {
-        let mut output = self.redact(&[], self.pending_stream.unwrap_or(OutputStream::Pty));
-        output.append(&mut self.pending);
-        let stream = self.pending_stream.take().unwrap_or(OutputStream::Pty);
-        (output, stream)
+    pub(crate) fn finish(&mut self) -> Vec<(Vec<u8>, OutputStream)> {
+        [
+            (OutputStream::Stdout, &mut self.pending_stdout),
+            (OutputStream::Stderr, &mut self.pending_stderr),
+            (OutputStream::Pty, &mut self.pending_pty),
+        ]
+        .into_iter()
+        .filter_map(|(stream, pending)| {
+            let mut output = redact_pending(&self.values, self.max_value_len, pending);
+            output.append(pending);
+            (!output.is_empty()).then_some((output, stream))
+        })
+        .collect()
     }
+}
+
+fn redact_pending(values: &[Vec<u8>], max_value_len: usize, pending: &mut Vec<u8>) -> Vec<u8> {
+    let mut output = Vec::new();
+    loop {
+        let match_position = values
+            .iter()
+            .filter_map(|value| {
+                pending
+                    .windows(value.len())
+                    .position(|window| window == value.as_slice())
+                    .map(|position| (position, value.len()))
+            })
+            .min_by_key(|(position, _)| *position);
+        let Some((position, value_len)) = match_position else {
+            let keep = max_value_len.saturating_sub(1);
+            if pending.len() > keep {
+                let split = pending.len() - keep;
+                output.extend(pending.drain(..split));
+            }
+            break;
+        };
+        output.extend(pending.drain(..position));
+        output.extend_from_slice(b"[REDACTED]");
+        pending.drain(..value_len);
+    }
+    output
 }
 
 #[derive(Clone)]
