@@ -6,6 +6,132 @@ pub(crate) const OUTPUT_LIMIT_BYTES: usize = 256 * 1024;
 pub(crate) const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Resource limits applied to a managed process.
+///
+/// The default keeps the behaviour of the original process manager. Retained
+/// output is bounded to [`OUTPUT_LIMIT_BYTES`], while the optional hard output,
+/// idle, and total wait guards remain disabled until configured explicitly.
+/// Durations are represented as integer milliseconds when this value is
+/// serialized. Unknown fields are ignored by serde so older configuration
+/// files remain usable when newer guards are added.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ExecutionGuards {
+    /// Maximum number of bytes retained in the replay window.
+    pub output_limit_bytes: usize,
+    /// Optional hard cap on bytes read from all output streams. Reaching this
+    /// cap requests an idempotent process stop.
+    #[serde(alias = "output_guard_bytes")]
+    pub max_output_bytes: Option<usize>,
+    /// Stop a process after this much time without output activity.
+    #[serde(with = "optional_duration_millis")]
+    pub idle_timeout: Option<Duration>,
+    /// Stop a process after this much total runtime. This also bounds a caller
+    /// waiting on a process that never exits.
+    #[serde(
+        alias = "total_timeout",
+        alias = "wait_timeout",
+        with = "optional_duration_millis"
+    )]
+    pub total_wait_timeout: Option<Duration>,
+    /// Maximum time spent waiting for a child to be reaped during stop.
+    #[serde(with = "duration_millis")]
+    pub stop_timeout: Duration,
+    /// Maximum time spent draining readers after the child exits or is stopped.
+    #[serde(with = "duration_millis")]
+    pub output_drain_timeout: Duration,
+}
+
+impl Default for ExecutionGuards {
+    fn default() -> Self {
+        Self {
+            output_limit_bytes: OUTPUT_LIMIT_BYTES,
+            max_output_bytes: None,
+            idle_timeout: None,
+            total_wait_timeout: None,
+            stop_timeout: STOP_TIMEOUT,
+            output_drain_timeout: OUTPUT_DRAIN_TIMEOUT,
+        }
+    }
+}
+
+impl ExecutionGuards {
+    pub fn with_output_limit_bytes(mut self, output_limit_bytes: usize) -> Self {
+        self.output_limit_bytes = output_limit_bytes;
+        self
+    }
+
+    pub fn with_max_output_bytes(mut self, max_output_bytes: usize) -> Self {
+        self.max_output_bytes = Some(max_output_bytes);
+        self
+    }
+
+    pub fn with_idle_timeout(mut self, idle_timeout: Duration) -> Self {
+        self.idle_timeout = Some(idle_timeout);
+        self
+    }
+
+    pub fn with_total_wait_timeout(mut self, total_wait_timeout: Duration) -> Self {
+        self.total_wait_timeout = Some(total_wait_timeout);
+        self
+    }
+
+    pub fn with_total_timeout(self, total_timeout: Duration) -> Self {
+        self.with_total_wait_timeout(total_timeout)
+    }
+
+    pub(crate) fn effective_output_limit_bytes(&self) -> usize {
+        self.output_limit_bytes.min(OUTPUT_LIMIT_BYTES)
+    }
+
+    pub(crate) fn effective_max_output_bytes(&self) -> Option<usize> {
+        self.max_output_bytes
+    }
+
+    pub(crate) fn effective_total_wait_timeout(&self) -> Option<Duration> {
+        self.total_wait_timeout
+    }
+}
+
+mod duration_millis {
+    use super::*;
+
+    pub(super) fn serialize<S>(value: &Duration, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_u64(value.as_millis().min(u128::from(u64::MAX)) as u64)
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Duration, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let millis = u64::deserialize(deserializer)?;
+        Ok(Duration::from_millis(millis))
+    }
+}
+
+mod optional_duration_millis {
+    use super::*;
+
+    pub(super) fn serialize<S>(value: &Option<Duration>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        value
+            .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+            .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Option<Duration>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Option::<u64>::deserialize(deserializer).map(|millis| millis.map(Duration::from_millis))
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 pub enum ProcessStatus {
     Starting,
@@ -13,6 +139,13 @@ pub enum ProcessStatus {
     Exited(Option<i32>),
     Failed,
     Stopped,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum GuardTrigger {
+    OutputLimit,
+    IdleTimeout,
+    TotalWaitTimeout,
 }
 
 /// A read-only diagnostic view of a managed process.
@@ -36,6 +169,9 @@ pub struct ProcessSnapshot {
     pub os_pid: Option<u32>,
     pub process_tree: ProcessTreeIdentity,
     pub buffered_bytes: usize,
+    /// Total bytes observed from all output streams before redaction. This is
+    /// a count only and never contains process output or secrets.
+    pub total_output_bytes: usize,
     /// Whether bytes have been evicted from the bounded output window.
     pub output_truncated: bool,
     /// The first sequence still available in the bounded output window.
@@ -47,6 +183,9 @@ pub struct ProcessSnapshot {
     /// Lifecycle checkpoints useful while diagnosing a bounded shutdown.
     pub child_reaped: bool,
     pub readers_done: bool,
+    /// A resource guard that requested the terminal stop, if any. This value
+    /// intentionally contains no command, path, environment, or output data.
+    pub guard_triggered: Option<GuardTrigger>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -223,6 +362,14 @@ pub(crate) struct ManagedProcess {
     pub(crate) completion_reported: AtomicBool,
     pub(crate) output_truncated: AtomicBool,
     pub(crate) last_sequence: AtomicU64,
+    pub(crate) guards: ExecutionGuards,
+    pub(crate) total_output_bytes: AtomicUsize,
+    pub(crate) started_at: Instant,
+    pub(crate) activity_at: StdMutex<Instant>,
+    pub(crate) activity_notify: Notify,
+    pub(crate) guard_signal: watch::Sender<Option<GuardTrigger>>,
+    pub(crate) guard_triggered: StdMutex<Option<GuardTrigger>>,
+    pub(crate) guard_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 pub(crate) struct OutputRedactor {

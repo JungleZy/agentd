@@ -1,13 +1,43 @@
 use super::*;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ProcessManager {
     processes: Arc<Mutex<HashMap<ProcessId, Arc<ManagedProcess>>>>,
     active_processes: Arc<AtomicUsize>,
     shutdown_lock: Arc<Mutex<()>>,
+    default_guards: ExecutionGuards,
+}
+
+impl Default for ProcessManager {
+    fn default() -> Self {
+        Self {
+            processes: Arc::new(Mutex::new(HashMap::new())),
+            active_processes: Arc::new(AtomicUsize::new(0)),
+            shutdown_lock: Arc::new(Mutex::new(())),
+            default_guards: ExecutionGuards::default(),
+        }
+    }
 }
 
 impl ProcessManager {
+    /// Create a process manager whose legacy spawn methods use `guards`.
+    pub fn with_guards(guards: ExecutionGuards) -> Self {
+        Self {
+            default_guards: guards,
+            ..Self::default()
+        }
+    }
+
+    /// Return the guards used by legacy spawn methods.
+    pub fn guards(&self) -> ExecutionGuards {
+        self.default_guards.clone()
+    }
+
+    /// Replace the guards used by future legacy spawn methods.
+    pub fn set_guards(&mut self, guards: ExecutionGuards) {
+        self.default_guards = guards;
+    }
+
     pub async fn spawn(
         &self,
         run_id: Option<RunId>,
@@ -45,6 +75,75 @@ impl ProcessManager {
         working_directory: impl AsRef<Path>,
         env: &[(String, String)],
         redacted_values: &[String],
+    ) -> Result<ProcessId, ProcessError> {
+        self.spawn_with_env_redacted_and_guards(
+            run_id,
+            command,
+            args,
+            working_directory,
+            env,
+            redacted_values,
+            self.default_guards.clone(),
+        )
+        .await
+    }
+
+    /// Spawn a pipe-backed process with explicit resource guards.
+    pub async fn spawn_with_guards(
+        &self,
+        run_id: Option<RunId>,
+        command: &str,
+        args: &[String],
+        working_directory: impl AsRef<Path>,
+        guards: ExecutionGuards,
+    ) -> Result<ProcessId, ProcessError> {
+        self.spawn_with_env_redacted_and_guards(
+            run_id,
+            command,
+            args,
+            working_directory,
+            &[],
+            &[],
+            guards,
+        )
+        .await
+    }
+
+    /// Spawn a pipe-backed process with environment and explicit resource
+    /// guards, without output redaction.
+    pub async fn spawn_with_env_and_guards(
+        &self,
+        run_id: Option<RunId>,
+        command: &str,
+        args: &[String],
+        working_directory: impl AsRef<Path>,
+        env: &[(String, String)],
+        guards: ExecutionGuards,
+    ) -> Result<ProcessId, ProcessError> {
+        self.spawn_with_env_redacted_and_guards(
+            run_id,
+            command,
+            args,
+            working_directory,
+            env,
+            &[],
+            guards,
+        )
+        .await
+    }
+
+    /// Spawn a pipe-backed process with environment, redaction, and explicit
+    /// resource guards.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_with_env_redacted_and_guards(
+        &self,
+        run_id: Option<RunId>,
+        command: &str,
+        args: &[String],
+        working_directory: impl AsRef<Path>,
+        env: &[(String, String)],
+        redacted_values: &[String],
+        guards: ExecutionGuards,
     ) -> Result<ProcessId, ProcessError> {
         let _shutdown_guard = self.shutdown_lock.lock().await;
         if command.trim().is_empty() {
@@ -97,9 +196,19 @@ impl ProcessManager {
             completion_reported: AtomicBool::new(false),
             output_truncated: AtomicBool::new(false),
             last_sequence: AtomicU64::new(0),
+            guards,
+            total_output_bytes: AtomicUsize::new(0),
+            started_at: Instant::now(),
+            activity_at: StdMutex::new(Instant::now()),
+            activity_notify: Notify::new(),
+            guard_signal: watch::channel(None).0,
+            guard_triggered: StdMutex::new(None),
+            guard_task: Mutex::new(None),
         });
 
         self.register_process(managed.clone()).await;
+        let guard = spawn_guard(managed.clone());
+        *managed.guard_task.lock().await = Some(guard);
         let mut readers = Vec::new();
         if let Some(stdout) = stdout {
             readers.push(spawn_reader(managed.clone(), stdout, OutputStream::Stdout));
@@ -160,6 +269,82 @@ impl ProcessManager {
         size: TerminalSize,
         env: &[(String, String)],
         redacted_values: &[String],
+    ) -> Result<ProcessId, ProcessError> {
+        self.spawn_pty_with_env_redacted_and_guards(
+            run_id,
+            command,
+            args,
+            working_directory,
+            size,
+            env,
+            redacted_values,
+            self.default_guards.clone(),
+        )
+        .await
+    }
+
+    /// Spawn a PTY-backed process with explicit resource guards.
+    pub async fn spawn_pty_with_guards(
+        &self,
+        run_id: Option<RunId>,
+        command: &str,
+        args: &[String],
+        working_directory: impl AsRef<Path>,
+        size: TerminalSize,
+        guards: ExecutionGuards,
+    ) -> Result<ProcessId, ProcessError> {
+        self.spawn_pty_with_env_redacted_and_guards(
+            run_id,
+            command,
+            args,
+            working_directory,
+            size,
+            &[],
+            &[],
+            guards,
+        )
+        .await
+    }
+
+    /// Spawn a PTY-backed process with environment and explicit resource
+    /// guards, without output redaction.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_pty_with_env_and_guards(
+        &self,
+        run_id: Option<RunId>,
+        command: &str,
+        args: &[String],
+        working_directory: impl AsRef<Path>,
+        size: TerminalSize,
+        env: &[(String, String)],
+        guards: ExecutionGuards,
+    ) -> Result<ProcessId, ProcessError> {
+        self.spawn_pty_with_env_redacted_and_guards(
+            run_id,
+            command,
+            args,
+            working_directory,
+            size,
+            env,
+            &[],
+            guards,
+        )
+        .await
+    }
+
+    /// Spawn a PTY-backed process with environment, redaction, and explicit
+    /// resource guards.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_pty_with_env_redacted_and_guards(
+        &self,
+        run_id: Option<RunId>,
+        command: &str,
+        args: &[String],
+        working_directory: impl AsRef<Path>,
+        size: TerminalSize,
+        env: &[(String, String)],
+        redacted_values: &[String],
+        guards: ExecutionGuards,
     ) -> Result<ProcessId, ProcessError> {
         let _shutdown_guard = self.shutdown_lock.lock().await;
         if command.trim().is_empty() {
@@ -234,9 +419,19 @@ impl ProcessManager {
             completion_reported: AtomicBool::new(false),
             output_truncated: AtomicBool::new(false),
             last_sequence: AtomicU64::new(0),
+            guards,
+            total_output_bytes: AtomicUsize::new(0),
+            started_at: Instant::now(),
+            activity_at: StdMutex::new(Instant::now()),
+            activity_notify: Notify::new(),
+            guard_signal: watch::channel(None).0,
+            guard_triggered: StdMutex::new(None),
+            guard_task: Mutex::new(None),
         });
 
         self.register_process(managed.clone()).await;
+        let guard = spawn_guard(managed.clone());
+        *managed.guard_task.lock().await = Some(guard);
         *managed.reader_tasks.lock().await = vec![spawn_blocking_reader(managed.clone(), reader)];
         let waiter = spawn_waiter(managed.clone(), WaitableChild::Pty { child });
         *managed.waiter_task.lock().await = Some(waiter);
@@ -352,12 +547,14 @@ impl ProcessManager {
             os_pid,
             process_tree,
             buffered_bytes,
+            total_output_bytes: process.total_output_bytes.load(Ordering::Acquire),
             output_truncated: process.output_truncated.load(Ordering::Acquire),
             first_sequence,
             last_sequence: process.last_sequence.load(Ordering::Acquire),
             stop_requested: process.stop_requested.load(Ordering::Acquire),
             child_reaped: process.child_reaped.is_done(),
             readers_done: process.readers_done.is_done(),
+            guard_triggered: process.guard_triggered.lock().ok().and_then(|value| *value),
         })
     }
 
@@ -429,6 +626,56 @@ impl ProcessManager {
         process.finished.wait().await;
         let status = *process.status.lock().await;
         Ok(status)
+    }
+
+    /// Wait for a process for at most `wait_timeout`. A timeout only cancels
+    /// this caller's wait and leaves the process running. Configure
+    /// [`ExecutionGuards::total_wait_timeout`] when the process itself should
+    /// be stopped after a total deadline.
+    pub async fn wait_timeout(
+        &self,
+        process_id: ProcessId,
+        wait_timeout: Duration,
+    ) -> Result<Option<ProcessStatus>, ProcessError> {
+        let process = self.get(process_id).await?;
+        if process.finished.is_done() {
+            let status = *process.status.lock().await;
+            return Ok(Some(status));
+        }
+        if timeout(wait_timeout, process.finished.wait())
+            .await
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let status = *process.status.lock().await;
+        Ok(Some(status))
+    }
+
+    /// Wait until a process exits or a caller-provided watch cancellation is
+    /// set to `true`. Cancellation does not stop the process.
+    pub async fn wait_with_cancel(
+        &self,
+        process_id: ProcessId,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<Option<ProcessStatus>, ProcessError> {
+        let process = self.get(process_id).await?;
+        loop {
+            if *cancel.borrow() {
+                return Ok(None);
+            }
+            tokio::select! {
+                _ = process.finished.wait() => {
+                    let status = *process.status.lock().await;
+                    return Ok(Some(status));
+                }
+                changed = cancel.changed() => {
+                    if changed.is_err() {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
     }
 
     pub async fn shutdown(&self) {
