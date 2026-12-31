@@ -361,12 +361,38 @@ def main():
         schedule_task = http_json(f"{base}/api/v1/tasks/{schedule_task['id']}/transition", "POST", {
             "expected_version": schedule_task["version"], "status": "ready",
         }, token)[1]["task"]
-        http_json(f"{base}/api/v1/projects/{project_id}/messages", "POST", {
+        seeded_message = http_json(f"{base}/api/v1/projects/{project_id}/messages", "POST", {
             "task_id": task["id"],
             "sender_bot_id": bot_id,
             "recipient_bot_id": coordinator_bot_id,
-            "body": "seed project group message",
-        }, token)
+            "body": "seed project group message @E2E worker",
+        }, token)[1]["message"]
+        delivery_request_id = str(uuid.uuid4())
+        first_delivery = http_json(f"{base}/api/v1/projects/{project_id}/deliveries", "POST", {
+            "request_id": delivery_request_id,
+            "message_id": seeded_message["id"],
+            "bot_id": bot_id,
+            "task_id": task["id"],
+            "actor_role": "authorized_user",
+        }, token)[1]["delivery"]
+        # A second persisted row for the same message target exercises the
+        # frontend's duplicate_target receipt projection without creating any
+        # additional task, Run, or provider process.
+        second_delivery_request_id = str(uuid.uuid4())
+        second_delivery = http_json(f"{base}/api/v1/projects/{project_id}/deliveries", "POST", {
+            "request_id": second_delivery_request_id,
+            "message_id": seeded_message["id"],
+            "bot_id": bot_id,
+            "task_id": task["id"],
+            "actor_role": "authorized_user",
+        }, token)[1]["delivery"]
+        for delivery in (first_delivery, second_delivery):
+            http_json(f"{base}/api/v1/deliveries/{delivery['id']}/transition", "POST", {
+                "request_id": str(uuid.uuid4()),
+                "expected_version": delivery["version"],
+                "status": "accepted",
+                "actor_role": "authorized_user",
+            }, token)
         policy_task = http_json(f"{base}/api/v1/projects/{project_id}/tasks", "POST", {
             "title": "Delivery policy browser test",
             "description": "exercise delivery policy evaluation from the Web UI",
@@ -429,6 +455,41 @@ def main():
         wait_for(
             lambda: "待交付审批" in (devtools.evaluate("document.querySelector('#project-collaboration-cards')?.textContent || ''") or ""),
             description="delivery status card rendered in project group chat",
+        )
+        wait_for(
+            lambda: "accepted" in (devtools.evaluate("document.querySelector('#project-collaboration-cards')?.textContent || ''") or "")
+            and "duplicate_target" in (devtools.evaluate("document.querySelector('#project-collaboration-cards')?.textContent || ''") or "")
+            and "persisted" in (devtools.evaluate("document.querySelector('#project-collaboration-cards')?.textContent || ''") or ""),
+            description="mention delivery planner receipts rendered with stable codes",
+        )
+        receipt_card_count = devtools.evaluate("document.querySelectorAll('#project-collaboration-cards .collaboration-card-message_delivery').length")
+        assert receipt_card_count >= 2, receipt_card_count
+        devtools.evaluate("window.__agentdDeliveryFetches = []; window.__agentdDeliveryOriginalFetch = window.fetch; window.fetch = (input, init = {}) => { const url = String(input); if (url.includes('/deliveries')) { window.__agentdDeliveryFetches.push({url, body: init.body || ''}); } return window.__agentdDeliveryOriginalFetch(input, init); }")
+        devtools.evaluate("document.querySelector('[data-action=\"retry-mention-delivery\"]')?.click()")
+        wait_for(
+            lambda: len(devtools.evaluate("window.__agentdDeliveryFetches || []")) >= 1,
+            description="same request_id delivery retry sent",
+        )
+        retry_delivery_requests = devtools.evaluate("JSON.stringify((window.__agentdDeliveryFetches || []).filter(item => item.body).map(item => { try { return JSON.parse(item.body).request_id || ''; } catch (_) { return ''; } }))")
+        retry_delivery_requests = json.loads(retry_delivery_requests)
+        assert retry_delivery_requests and retry_delivery_requests[-1] in {delivery_request_id, second_delivery_request_id}, retry_delivery_requests
+        wait_for(
+            lambda: devtools.evaluate("Boolean(document.querySelector('[data-action=\"retry-mention-delivery\"]')) && !document.querySelector('[data-action=\"retry-mention-delivery\"]').disabled"),
+            description="delivery retry settles",
+        )
+        devtools.evaluate("document.querySelector('[data-action=\"retry-mention-delivery\"]')?.click()")
+        wait_for(
+            lambda: len([item for item in devtools.evaluate("window.__agentdDeliveryFetches || []") if item.get("body")]) >= 2,
+            description="same request_id delivery retry can be repeated",
+        )
+        retry_delivery_requests = devtools.evaluate("JSON.stringify((window.__agentdDeliveryFetches || []).filter(item => item.body).map(item => { try { return JSON.parse(item.body).request_id || ''; } catch (_) { return ''; } }))")
+        retry_delivery_requests = json.loads(retry_delivery_requests)
+        assert retry_delivery_requests[-1] == retry_delivery_requests[-2], retry_delivery_requests
+        devtools.command("Page.reload", {"ignoreCache": True})
+        wait_for(lambda: devtools.evaluate("document.readyState") == "complete", description="Web UI reconnect reload")
+        wait_for(
+            lambda: int(devtools.evaluate("document.querySelectorAll('#project-collaboration-cards .collaboration-card-message_delivery').length") or 0) == receipt_card_count,
+            description="reconnect does not duplicate delivery cards",
         )
         wait_for(
             lambda: "Choose the browser action" in (devtools.evaluate("document.querySelector('#needs-you-list')?.textContent || ''") or "")

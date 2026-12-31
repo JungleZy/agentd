@@ -64,6 +64,13 @@
     projectMessagesLoading: false,
     projectMessagesError: '',
     projectMessagesRequest: 0,
+    projectDeliveries: [],
+    projectDeliveriesHostId: null,
+    projectDeliveriesProjectId: null,
+    projectDeliveriesLoading: false,
+    projectDeliveriesError: '',
+    projectDeliveriesRequest: 0,
+    deliveryRetryPending: {},
     collaborationState: {
       deliveries: {},
       decisions: {},
@@ -365,7 +372,12 @@
       ? Math.max(0, Math.floor(snapshotLast), cursor)
       : cursor;
     if (typeof formatter.seedCollaborationState === 'function') {
-      state.collaborationState = formatter.seedCollaborationState(state.data.events, state.data.tasks || []);
+      state.collaborationState = formatter.seedCollaborationState(
+        state.data.events,
+        state.data.tasks || [],
+        state.projectDeliveries || [],
+        Object.values(state.collaborationState?.deliveryReceipts || {}),
+      );
     }
     return state.data;
   }
@@ -577,6 +589,13 @@
       state.projectMessagesLoading = false;
       state.projectMessagesError = '';
       state.projectMessagesRequest = Number(state.projectMessagesRequest || 0) + 1;
+      state.projectDeliveries = [];
+      state.projectDeliveriesHostId = null;
+      state.projectDeliveriesProjectId = null;
+      state.projectDeliveriesLoading = false;
+      state.projectDeliveriesError = '';
+      state.projectDeliveriesRequest = Number(state.projectDeliveriesRequest || 0) + 1;
+      state.deliveryRetryPending = {};
       state.decisionRecords = [];
       state.decisionHostId = null;
       state.decisionProjectId = null;
@@ -1699,7 +1718,9 @@
       const title = document.createElement('strong');
       title.textContent = card.type === 'delivery'
         ? '交付状态'
-        : card.type === 'decision' ? '人工决策' : card.type === 'operation' ? '操作进度' : '消息投递';
+        : card.type === 'decision' ? '人工决策'
+          : card.type === 'operation' ? '操作进度'
+            : card.type === 'delivery_receipt' ? '提及投递回执' : '消息投递';
       const status = document.createElement('span');
       status.className = `collaboration-card-status ${collaborationCardStatusClass(card.status)}`;
       status.textContent = card.statusLabel || card.status || '未知状态';
@@ -1726,11 +1747,33 @@
           history.textContent = `已记录 ${transitions.length} 次交付状态变化`;
           article.appendChild(history);
         }
-      } else if (card.type === 'message_delivery') {
+      } else if (card.type === 'message_delivery' || card.type === 'delivery_receipt') {
         const detail = document.createElement('p');
         detail.className = 'collaboration-card-detail';
-        detail.textContent = `投递尝试 ${Number(card.attempt || 0)} 次`;
+        const details = [];
+        if (card.receiptCode) details.push(`code ${card.receiptCode}`);
+        if (card.receiptCodeLabel && card.receiptCodeLabel !== card.receiptCode) details.push(card.receiptCodeLabel);
+        if (card.type === 'message_delivery') details.push(`投递尝试 ${Number(card.attempt || 0)} 次`);
+        if (card.persisted) details.push('persisted');
+        else details.push('未持久化');
+        if (card.reused) details.push('reused');
+        if (card.requestIdSummary) details.push(card.requestIdSummary);
+        detail.textContent = details.join(' · ');
         article.appendChild(detail);
+        if (card.receiptKey && card.persisted && card.requestId) {
+          const actions = document.createElement('div');
+          actions.className = 'collaboration-card-actions';
+          const retry = document.createElement('button');
+          retry.type = 'button';
+          retry.className = 'button ghost small';
+          retry.dataset.action = 'retry-mention-delivery';
+          retry.dataset.receiptKey = String(card.receiptKey);
+          retry.disabled = Boolean(state.deliveryRetryPending?.[card.receiptKey]);
+          retry.textContent = retry.disabled ? '重试中…' : '同 request_id 重试';
+          retry.title = '沿用原 request_id，重复点击不会创建第二个投递意图';
+          actions.appendChild(retry);
+          article.appendChild(actions);
+        }
       } else if (card.type === 'decision') {
         if (card.question) {
           const question = document.createElement('p');
@@ -1845,13 +1888,13 @@
     });
     recipient.value = bots.some((bot) => bot.id === selectedRecipient) ? selectedRecipient : '';
     const scoped = Boolean(project && host && state.projectMessagesHostId === host.id && state.projectMessagesProjectId === project.id);
-    status.className = `status-pill${state.projectMessagesError ? ' error' : state.projectMessagesLoading ? '' : ' ok'}`;
+    status.className = `status-pill${state.projectMessagesError || state.projectDeliveriesError ? ' error' : state.projectMessagesLoading ? '' : ' ok'}`;
     status.textContent = state.projectMessagesLoading
       ? '加载中…'
       : state.projectMessagesError
         ? '加载失败'
         : scoped
-          ? `${state.projectMessages.length} 条消息`
+          ? `${state.projectMessages.length} 条消息${state.projectDeliveriesError ? ' · 回执不可用' : ''}`
           : '未加载';
     clearElement(list);
     if (state.projectMessagesError) {
@@ -1911,6 +1954,66 @@
     if (sendButton) sendButton.disabled = !project || !host || !writable || !String(body?.value || '').trim();
   }
 
+  function projectDeliveriesAreCurrent(host, project, requestId = state.projectDeliveriesRequest) {
+    return state.projectDeliveriesRequest === requestId
+      && state.projectDeliveriesHostId === host?.id
+      && state.projectDeliveriesProjectId === project?.id
+      && activeHost()?.id === host?.id
+      && selectedProject()?.id === project?.id;
+  }
+
+  function mergeProjectDeliveryProjection(deliveries = [], receipts = []) {
+    const formatter = chatStateApi();
+    const rows = Array.isArray(deliveries) ? deliveries : [];
+    const safeReceipts = Array.isArray(receipts) ? receipts : [];
+    state.projectDeliveries = rows;
+    if (typeof formatter.mergeCollaborationDeliveries === 'function') {
+      state.collaborationState = formatter.mergeCollaborationDeliveries(
+        state.collaborationState,
+        rows,
+        safeReceipts,
+      );
+    }
+  }
+
+  async function loadProjectDeliveries(force = false) {
+    const project = selectedProject();
+    const host = activeHost();
+    if (!project || !host) {
+      renderProjectMessages();
+      return;
+    }
+    if (!force && state.projectDeliveriesHostId === host.id
+      && state.projectDeliveriesProjectId === project.id && !state.projectDeliveriesLoading) {
+      renderCollaborationCards(project, projectTasks(project));
+      return;
+    }
+    const requestId = Number(state.projectDeliveriesRequest || 0) + 1;
+    state.projectDeliveriesRequest = requestId;
+    state.projectDeliveriesHostId = host.id;
+    state.projectDeliveriesProjectId = project.id;
+    state.projectDeliveriesLoading = true;
+    state.projectDeliveriesError = '';
+    renderCollaborationCards(project, projectTasks(project));
+    try {
+      const response = await request(host, `/projects/${encodeURIComponent(project.id)}/deliveries`);
+      if (!projectDeliveriesAreCurrent(host, project, requestId)) return;
+      mergeProjectDeliveryProjection(response?.deliveries, response?.receipts || response?.dispatch_receipts);
+      state.projectDeliveriesError = '';
+    } catch (error) {
+      if (!projectDeliveriesAreCurrent(host, project, requestId)) return;
+      // Delivery reads are additive to the existing message view. Keep
+      // already-replayed event cards visible when a Host briefly rejects a
+      // delivery projection read.
+      state.projectDeliveriesError = error?.status === 403 ? '当前凭据无法读取投递回执。' : '投递回执暂时无法加载。';
+    } finally {
+      if (projectDeliveriesAreCurrent(host, project, requestId)) {
+        state.projectDeliveriesLoading = false;
+        renderProjectMessages();
+      }
+    }
+  }
+
   async function loadProjectMessages(taskId = state.projectMessagesFilterTaskId, force = false) {
     const project = selectedProject();
     const host = activeHost();
@@ -1937,6 +2040,10 @@
       const response = await request(host, `/projects/${encodeURIComponent(project.id)}/messages${query}`);
       if (!projectMessagesAreCurrent(host, project, filter, requestId)) return;
       state.projectMessages = Array.isArray(response?.messages) ? response.messages : [];
+      // Message delivery rows are a separate scoped read. Fetch them after
+      // the message list so reconnects rebuild cards from the authoritative
+      // persisted projection instead of making assumptions from local timers.
+      loadProjectDeliveries(force).catch(() => {});
     } catch (error) {
       if (!projectMessagesAreCurrent(host, project, filter, requestId)) return;
       state.projectMessages = [];
@@ -2253,15 +2360,39 @@
     try {
       const response = await request(host, `/projects/${encodeURIComponent(project.id)}/messages`, {
         method: 'POST',
-        body: JSON.stringify({ task_id: taskId, sender_bot_id: senderBotId, recipient_bot_id: recipientBotId, body }),
+        body: JSON.stringify({
+          task_id: taskId,
+          sender_bot_id: senderBotId,
+          recipient_bot_id: recipientBotId,
+          body,
+        }),
       });
       if (activeHost()?.id !== host.id || selectedProject()?.id !== project.id) return;
-      if (response?.message) state.projectMessages = [...state.projectMessages, response.message];
+      if (response?.message) {
+        state.projectMessages = [...state.projectMessages, response.message];
+      }
+      const formatter = chatStateApi();
+      const receipts = formatter.normalizeDispatchReceipts
+        ? formatter.normalizeDispatchReceipts(response, {
+          projectId: project.id,
+          messageId: response?.message?.id,
+        })
+        : [];
+      if (receipts.length) {
+        mergeProjectDeliveryProjection(state.projectDeliveries, receipts, receipts);
+      }
       bodyElement.value = '';
       state.projectMessagesError = '';
       renderProjectMessages();
+      await loadProjectDeliveries(true);
     } catch (error) {
-      showNotice(`项目群消息发送失败：${error.message}`, true);
+      if (error?.status === 409) {
+        await loadProjectMessages(state.projectMessagesFilterTaskId, true);
+        await loadProjectDeliveries(true);
+        showNotice('项目群消息或投递版本已变化，已刷新权威状态。', true);
+      } else {
+        showNotice(`项目群消息发送失败：${error.message}`, true);
+      }
       renderProjectMessages();
     }
   }
@@ -2429,6 +2560,56 @@
     } finally {
       delete state.operationRetryLoading[operationId];
       if (activeHost()?.id === host?.id && selectedProject()?.id === project?.id) renderProjectMessages();
+    }
+  }
+
+  async function retryMentionDelivery(receiptKey) {
+    const project = selectedProject();
+    const host = activeHost();
+    const formatter = chatStateApi();
+    const receipt = state.collaborationState?.deliveryReceipts?.[receiptKey];
+    if (!project || !host || !receipt) return;
+    if (state.deliveryRetryPending?.[receiptKey]) return;
+    const delivery = receipt.deliveryId ? state.collaborationState?.deliveries?.[receipt.deliveryId] : null;
+    const retry = formatter.buildDeliveryRetryRequest
+      ? formatter.buildDeliveryRetryRequest(receipt, project.id, delivery)
+      : null;
+    if (!retry?.path) {
+      showNotice('这个回执缺少可安全复用的 request_id 或目标 ID。', true);
+      return;
+    }
+    state.deliveryRetryPending[receiptKey] = true;
+    renderProjectMessages();
+    try {
+      const response = await request(host, retry.path, {
+        method: retry.method,
+        body: JSON.stringify(retry.body),
+      });
+      if (activeHost()?.id !== host.id || selectedProject()?.id !== project.id) return;
+      const returned = response?.delivery || response?.receipt || response;
+      // The create-or-reuse API intentionally returns only the safe delivery
+      // identity. Mark the local receipt as reused after a successful retry so
+      // the operator can see the idempotency outcome without another field
+      // carrying provider or filesystem details.
+      receipt.reused = true;
+      if (returned && formatter.mergeCollaborationDeliveries) {
+        mergeProjectDeliveryProjection(state.projectDeliveries, [returned], [returned]);
+      }
+      await loadProjectDeliveries(true);
+      showNotice('已使用原 request_id 重试投递回执');
+    } catch (error) {
+      if (activeHost()?.id !== host.id || selectedProject()?.id !== project.id) return;
+      if (error?.status === 409) {
+        // Keep the original request identity and refresh the authoritative
+        // version before the operator decides whether to retry again.
+        await loadProjectDeliveries(true);
+        showNotice('投递版本已变化，已刷新权威回执。请确认后重试。', true);
+      } else {
+        showNotice('投递重试失败，回执仍保留在当前视图。', true);
+      }
+    } finally {
+      delete state.deliveryRetryPending[receiptKey];
+      if (activeHost()?.id === host.id && selectedProject()?.id === project.id) renderProjectMessages();
     }
   }
 
@@ -2631,7 +2812,12 @@
     const tasks = projectTasks(project);
     const formatter = chatStateApi();
     if (formatter.seedCollaborationState) {
-      state.collaborationState = formatter.seedCollaborationState(state.data?.events || [], state.data?.tasks || []);
+      state.collaborationState = formatter.seedCollaborationState(
+        state.data?.events || [],
+        state.data?.tasks || [],
+        state.projectDeliveries || [],
+        Object.values(state.collaborationState?.deliveryReceipts || {}),
+      );
     }
     if (state.botMemoryProjectId && (state.botMemoryProjectId !== project.id
       || !bots.some((bot) => bot.id === state.selectedBotId))) clearBotMemoryState();
@@ -2648,6 +2834,7 @@
       loadProjectMessages(state.projectMessagesFilterTaskId, false);
     } else {
       renderProjectMessages();
+      loadProjectDeliveries(false);
     }
     tasks.forEach((task) => loadTaskDependencies(task.id));
     renderWorktrees(project, tasks);
@@ -4520,6 +4707,11 @@
       const retry = event.target.closest('[data-action="retry-collaboration-operation"]');
       if (retry) {
         retryCollaborationOperation(retry.dataset.operationId);
+        return;
+      }
+      const deliveryRetry = event.target.closest('[data-action="retry-mention-delivery"]');
+      if (deliveryRetry) {
+        retryMentionDelivery(deliveryRetry.dataset.receiptKey);
         return;
       }
       const taskLink = event.target.closest('[data-task-id]');

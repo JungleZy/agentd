@@ -665,6 +665,96 @@ test('keeps retained delivery transition history while honoring the latest task 
   assert.deepEqual(state.taskDeliveries['task-1'].transitions.map((transition) => transition.to), ['proposed', 'approved']);
 });
 
+test('normalizes mention planner receipts with stable codes and safe request summaries', () => {
+  const codes = [
+    'unknown_mention', 'duplicate_target', 'policy_never', 'active_run',
+    'dependencies_blocked', 'permission_denied', 'accepted',
+  ];
+  const receipts = codes.map((code, ordinal) => chatState.normalizeDispatchReceipt({
+    ordinal,
+    project_id: 'project-1',
+    message_id: 'message-1',
+    bot_id: `bot-${ordinal}`,
+    code,
+    persisted: code !== 'unknown_mention',
+    reused: code === 'duplicate_target',
+    request_id: `request-${ordinal}-123456789`,
+  }));
+  assert.deepEqual(receipts.map((receipt) => receipt.code), codes);
+  assert.equal(receipts[0].persisted, false);
+  assert.equal(receipts[1].reused, true);
+  assert.equal(chatState.formatRequestIdSummary(receipts[6].requestId), 'request_id …23456789');
+  assert.equal(chatState.formatRequestIdSummary('/home/private/project'), '');
+  assert.equal(chatState.formatDispatchReceiptSummary(receipts[1]), 'duplicate_target · 重复目标 · persisted · reused · request_id …23456789');
+});
+
+test('merges persisted delivery rows and duplicate targets without duplicating cards', () => {
+  const rows = [
+    { id: 'delivery-1', project_id: 'project-1', message_id: 'message-1', bot_id: 'bot-1', task_id: 'task-1', status: 'accepted', request_id: 'request-1', version: 2 },
+    { id: 'delivery-2', project_id: 'project-1', message_id: 'message-1', bot_id: 'bot-1', task_id: 'task-1', status: 'accepted', request_id: 'request-2', version: 2 },
+  ];
+  const state = chatState.seedCollaborationState([], [{ id: 'task-1', project_id: 'project-1', title: 'Ship UI' }], rows);
+  const cards = chatState.buildCollaborationCards(state, {
+    projectId: 'project-1',
+    tasks: [{ id: 'task-1', project_id: 'project-1', title: 'Ship UI' }],
+  });
+  const deliveryCards = cards.filter((card) => card.type === 'message_delivery');
+  assert.equal(deliveryCards.length, 2);
+  assert.equal(deliveryCards[0].receiptCode, 'accepted');
+  assert.equal(deliveryCards[1].receiptCode, 'duplicate_target');
+  assert.equal(deliveryCards[1].reused, true);
+  const replayed = chatState.mergeCollaborationDeliveries(state, rows);
+  assert.equal(chatState.buildCollaborationCards(replayed, { projectId: 'project-1', tasks: [{ id: 'task-1', project_id: 'project-1', title: 'Ship UI' }] }).length, cards.length);
+});
+
+test('coalesces an event delivery with its later persisted row after reconnect', () => {
+  const eventState = chatState.seedCollaborationState([{
+    id: 'delivery-event', sequence: 3, name: 'message_delivery.created',
+    entity_kind: 'message_delivery', entity_id: 'delivery-1',
+    payload: { status: 'pending', version: 1, project_id: 'project-1', request_id: 'request-1' },
+  }], []);
+  const merged = chatState.mergeCollaborationDeliveries(eventState, [{
+    id: 'delivery-1', project_id: 'project-1', message_id: 'message-1', bot_id: 'bot-1',
+    task_id: 'task-1', status: 'pending', request_id: 'request-1', version: 1,
+  }]);
+  const cards = chatState.buildCollaborationCards(merged, {
+    projectId: 'project-1',
+    tasks: [{ id: 'task-1', project_id: 'project-1', title: 'Ship UI' }],
+  });
+  assert.equal(cards.filter((card) => card.type === 'message_delivery').length, 1);
+  assert.equal(cards.filter((card) => card.type === 'delivery_receipt').length, 0);
+});
+
+test('does not label a non-accepted persisted delivery as accepted', () => {
+  const state = chatState.seedCollaborationState([], [], [{
+    id: 'delivery-failed', project_id: 'project-1', message_id: 'message-1', bot_id: 'bot-1',
+    status: 'failed', request_id: 'request-1', version: 3,
+  }]);
+  assert.equal(state.deliveries['delivery-failed'].code, 'unknown');
+  const card = chatState.buildCollaborationCards(state, { projectId: 'project-1', tasks: [] })[0];
+  assert.equal(card.receiptCode, 'unknown');
+  assert.equal(card.status, 'failed');
+});
+
+test('builds same-request-id delivery retries and refreshes failed deliveries through transition', () => {
+  const receipt = chatState.normalizeDispatchReceipt({
+    project_id: 'project-1', message_id: 'message-1', bot_id: 'bot-1', task_id: 'task-1',
+    delivery_id: 'delivery-1', request_id: 'request-1', code: 'accepted', persisted: true,
+  });
+  const createRetry = chatState.buildDeliveryRetryRequest(receipt, 'project-1', { status: 'pending', version: 1, id: 'delivery-1' });
+  assert.deepEqual(createRetry, {
+    method: 'POST', path: '/projects/project-1/deliveries',
+    body: {
+      request_id: 'request-1', message_id: 'message-1', bot_id: 'bot-1', task_id: 'task-1', actor_role: 'authorized_user',
+    }, requestId: 'request-1',
+  });
+  const failedRetry = chatState.buildDeliveryRetryRequest(receipt, 'project-1', { status: 'failed', version: 3, id: 'delivery-1' });
+  assert.equal(failedRetry.path, '/deliveries/delivery-1/transition');
+  assert.equal(failedRetry.body.request_id, 'request-1');
+  assert.equal(failedRetry.body.expected_version, 3);
+  assert.equal(failedRetry.body.status, 'running');
+});
+
 test('redacts sensitive decision text and never projects operation intent fields', () => {
   const state = chatState.seedCollaborationState([
     {

@@ -358,12 +358,14 @@ body.compact-mode .launch-wizard-dialog-form > label, body.compact-mode .launch-
 .collaboration-card-decision { border-color: #dec995; background: #fffaf0; }
 .collaboration-card-operation { border-color: #c6c6e8; background: #f8f8ff; }
 .collaboration-card-message_delivery { border-color: #b8d9d1; background: #f5fcfa; }
+.collaboration-card-delivery_receipt { border-color: #c4d8f3; background: #f8fbff; }
 .collaboration-card-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .collaboration-card-heading strong { font-size: 11px; }
 .collaboration-card-status { border: 1px solid var(--border); border-radius: 999px; padding: 3px 7px; color: var(--muted); background: var(--surface); font-size: 10px; white-space: nowrap; }
 .collaboration-card-status.pending, .collaboration-card-status.proposed { color: #936a12; border-color: #d9bf72; }
 .collaboration-card-status.answered, .collaboration-card-status.succeeded, .collaboration-card-status.done, .collaboration-card-status.merged { color: #21815f; border-color: #9bceb9; }
 .collaboration-card-status.failed, .collaboration-card-status.needs_reconcile, .collaboration-card-status.merge_failed { color: var(--danger); border-color: #e1a4ad; }
+.collaboration-card-status.unknown_mention, .collaboration-card-status.duplicate_target, .collaboration-card-status.policy_never, .collaboration-card-status.active_run, .collaboration-card-status.dependencies_blocked, .collaboration-card-status.permission_denied { color: #8a651d; border-color: #ead39c; background: #fff9e9; }
 .collaboration-card-subject { color: var(--text); font-size: 11px; font-weight: 700; overflow-wrap: anywhere; }
 .collaboration-task-link { border: 0; padding: 0; color: inherit; background: transparent; font: inherit; text-align: left; text-decoration: underline; text-decoration-style: dotted; cursor: pointer; }
 .collaboration-task-link:hover, .collaboration-task-link:focus-visible { color: var(--accent); }
