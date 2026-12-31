@@ -41,11 +41,11 @@ impl McpStdioServerConfig {
 /// token, credential reference, or secret.
 #[derive(Clone, PartialEq, Eq)]
 pub struct McpMountDescriptor {
-    pub name: String,
-    pub project_id: String,
-    pub run_id: String,
-    pub bot_id: String,
-    pub scopes: Vec<String>,
+    name: String,
+    project_id: String,
+    run_id: String,
+    bot_id: String,
+    scopes: Vec<String>,
 }
 
 pub type McpLaunchDescriptor = McpMountDescriptor;
@@ -72,6 +72,26 @@ impl McpMountDescriptor {
 
     pub fn validate(&self) -> Result<(), AdapterError> {
         validate_mcp_descriptor(self)
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn project_id(&self) -> &str {
+        &self.project_id
+    }
+
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    pub fn bot_id(&self) -> &str {
+        &self.bot_id
+    }
+
+    pub fn scopes(&self) -> &[String] {
+        &self.scopes
     }
 
     /// Convert the portable descriptor to the fixed `agentd mcp` stdio
@@ -103,6 +123,9 @@ impl McpMountDescriptor {
 
     /// Stable JSON containing only portable IDs and scopes.
     pub fn to_json(&self) -> String {
+        if self.validate().is_err() {
+            return r#"{"redacted":true,"reason":"invalid_mcp_descriptor"}"#.to_string();
+        }
         let scopes = self
             .scopes
             .iter()

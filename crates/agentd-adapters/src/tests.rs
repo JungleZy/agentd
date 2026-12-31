@@ -1360,6 +1360,21 @@ fn portable_mcp_descriptor_contains_only_ids_and_scopes_for_all_profiles() {
     assert!(!json.contains("/private"));
     assert!(!json.contains("secret"));
     assert!(!json.contains("token"));
+    assert_eq!(descriptor.name(), "project-tools");
+    assert_eq!(descriptor.project_id(), "project-123");
+    assert_eq!(descriptor.run_id(), "run-456");
+    assert_eq!(descriptor.bot_id(), "bot-789");
+    assert_eq!(descriptor.scopes(), ["project:read", "task:write"]);
+
+    let invalid = McpMountDescriptor::new(
+        "project-tools",
+        "/private/project",
+        "run-456",
+        "bot-789",
+        vec!["project:read".to_string()],
+    )
+    .expect_err("absolute paths are not portable descriptor IDs");
+    assert_eq!(invalid, AdapterError::InvalidMcpDescriptorIdentifier);
 
     let config = descriptor.to_stdio_config().expect("fixed MCP launcher");
     assert_eq!(config.command, "agentd");
