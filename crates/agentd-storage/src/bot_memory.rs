@@ -6,6 +6,7 @@ pub(crate) const MAX_BOT_MEMORY_BYTES: i64 = 256 * 1024;
 const MAX_SEARCH_SNIPPET_BYTES: usize = 256;
 const MAX_JOURNAL_SUMMARY_BYTES: usize = 1_024;
 const MAX_JOURNAL_TASK_TITLE_BYTES: usize = 256;
+const MAX_JOURNAL_QUERY_LIMIT: usize = 200;
 
 pub(crate) fn ensure_memory_size(kind: &'static str, content: &str) -> Result<(), StorageError> {
     let size_bytes = content.len() as i64;
@@ -50,6 +51,91 @@ fn normalize_journal_text(value: &str, max_bytes: usize) -> String {
 }
 
 impl Database {
+    /// Read journal rows without exposing note content or other sensitive fields.
+    pub fn query_run_journal(
+        &self,
+        query: RunJournalQuery,
+    ) -> Result<Vec<RunJournalEntry>, StorageError> {
+        let limit = query.limit.min(MAX_JOURNAL_QUERY_LIMIT);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some(host_id) = query.host_id {
+            let local = self.host()?.id;
+            if host_id != local {
+                return Err(StorageError::InvalidIdentifier(
+                    "host does not match storage host".into(),
+                ));
+            }
+        }
+        let connection = self.lock();
+        let mut sql = String::from("SELECT n.topic,n.content,n.updated_at,r.id,r.status,e.sequence FROM bot_memory_notes n JOIN bot_runs r ON instr(n.content, '[run:' || r.id || ']') > 0 LEFT JOIN events e ON e.name='bot.memory_note_saved' AND json_extract(e.payload,'$.run_id')=r.id WHERE n.topic LIKE 'journal/%'");
+        let mut args: Vec<String> = Vec::new();
+        for (column, value) in [
+            ("r.project_id", query.project_id.map(|v| v.to_string())),
+            ("r.task_id", query.task_id.map(|v| v.to_string())),
+            ("r.id", query.run_id.map(|v| v.to_string())),
+            ("r.bot_id", query.bot_id.map(|v| v.to_string())),
+        ] {
+            if let Some(value) = value {
+                sql.push_str(" AND ");
+                sql.push_str(column);
+                sql.push_str(" = ?");
+                args.push(value);
+            }
+        }
+        sql.push_str(" ORDER BY n.updated_at DESC, COALESCE(e.sequence,0) DESC, r.id ASC LIMIT ?");
+        let mut statement = connection.prepare(&sql)?;
+        let mut values: Vec<&dyn rusqlite::ToSql> =
+            args.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let limit_i64 = limit as i64;
+        values.push(&limit_i64);
+        let mut rows = statement.query(&*values)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let topic: String = row.get(0)?;
+            let content: String = row.get(1)?;
+            let updated: String = row.get(2)?;
+            let run_id: RunId = Uuid::parse_str(&row.get::<_, String>(3)?)
+                .map_err(|_| StorageError::InvalidIdentifier("malformed journal run id".into()))?;
+            let status: String = row.get(4)?;
+            let sequence: Option<i64> = row.get(5)?;
+            let marker = format!("[run:{run_id}]");
+            let line = content.lines().find(|line| line.contains(&marker));
+            let timestamp = DateTime::parse_from_rfc3339(&updated)
+                .map(|v| v.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            let (result, failure, reconcile) = match line {
+                Some(line) if line.starts_with("- [") => {
+                    let value = line
+                        .splitn(4, "] ")
+                        .nth(3)
+                        .unwrap_or("")
+                        .split(&marker)
+                        .next()
+                        .unwrap_or("");
+                    let value = normalize_journal_text(value, MAX_JOURNAL_SUMMARY_BYTES);
+                    if value.is_empty() {
+                        (None, Some("malformed_legacy_note".into()), true)
+                    } else {
+                        (Some(value), None, false)
+                    }
+                }
+                _ => (None, Some("malformed_legacy_note".into()), true),
+            };
+            out.push(RunJournalEntry {
+                run_id,
+                topic,
+                timestamp,
+                status,
+                result,
+                source_sequence: sequence.and_then(|v| u64::try_from(v).ok()),
+                failure,
+                needs_reconcile: reconcile,
+            });
+        }
+        Ok(out)
+    }
     pub fn update_bot_soul(
         &self,
         bot_id: BotId,
