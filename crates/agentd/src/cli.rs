@@ -42,6 +42,18 @@ pub(crate) enum Command {
         #[arg(long)]
         skip_version: bool,
     },
+    Doctor {
+        /// Host state directory containing agentd.sqlite3 and secrets/.
+        #[arg(long, env = "AGENTD_DATA_DIR")]
+        data_dir: Option<PathBuf>,
+        /// User configuration directory containing hosts.toml.
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        skip_version: bool,
+        #[arg(long)]
+        json: bool,
+    },
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
@@ -210,6 +222,43 @@ pub(crate) enum RemoteCommand {
         host_alias: String,
         #[arg(long)]
         skip_version: bool,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Connect {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        /// Replay events after this sequence number.
+        #[arg(long, default_value_t = 0)]
+        after: i64,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Projects {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Schedule {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        project_id: Uuid,
+        #[arg(long)]
+        coordinator_bot_id: Uuid,
         #[arg(long)]
         config_dir: Option<PathBuf>,
         #[arg(long)]

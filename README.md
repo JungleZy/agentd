@@ -105,6 +105,7 @@ agentd-x86_64-pc-windows-msvc.exe.sha256
 | --- | --- |
 | `agentd serve [--bind HOST:PORT] [--data-dir DIR]` | 启动本机 Host、HTTP API、Web UI 和 WebSocket。默认监听 `127.0.0.1:8732`。 |
 | `agentd probe [--json] [--skip-version]` | 探测 Codex、Claude Code、OpenCode、Agy 和 Custom adapter。`--skip-version` 只检查可执行文件和能力。 |
+| `agentd doctor [--data-dir DIR] [--config-dir DIR] [--skip-version] [--json]` | 检查数据目录、SQLite、hosts.toml、secrets 权限、Git 和五类 Agent CLI。存在 fail 时返回非零退出码。 |
 | `agentd status [--url URL] [--json]` | 读取 Host 的 health 和 hello 信息。默认 URL 为 `http://127.0.0.1:8732`。 |
 | `agentd config validate PROJECT_ROOT [--json]` | 校验 `.agentd/project.toml` 和 `.agentd/bots/` 中的配置、Soul 与主 Memory。 |
 | `agentd hosts list [--json] [--config-dir DIR]` | 列出本机 `hosts.toml` 中的远程 Host 别名。 |
@@ -116,12 +117,16 @@ agentd-x86_64-pc-windows-msvc.exe.sha256
 | `agentd pair create --client-name NAME [--url URL] [--scope SCOPE ...] [--json]` | 通过本机 loopback Host 生成一次性配对邀请。 |
 | `agentd pair exchange INVITATION_URL --name HOST_ALIAS [--client-name NAME] [--scope SCOPE ...] [--credential-ref REF] [--config-dir DIR] [--data-dir DIR] [--json]` | 消费邀请，把 refresh token 保存到私有 secrets，并把远程 Host 元数据写入 `hosts.toml`。 |
 | `agentd remote probe HOST_ALIAS [--skip-version] [--config-dir DIR] [--data-dir DIR] [--json]` | 使用已保存的 Host 凭据探测远程 Host 上的五类 Agent adapter。 |
+| `agentd remote connect HOST_ALIAS [--after SEQ] [--config-dir DIR] [--data-dir DIR] [--json]` | 验证远程 Host 连接，并显示 host ID、授权 scope、能力和事件重放状态。 |
+| `agentd remote projects HOST_ALIAS [--config-dir DIR] [--data-dir DIR] [--json]` | 列出远程项目以及每个项目的 Bot、Task 数量。 |
+| `agentd remote schedule HOST_ALIAS --project-id UUID --coordinator-bot-id UUID [--config-dir DIR] [--data-dir DIR] [--json]` | 在远程 Host 原子调度 Coordinator，显示已 dispatch 和 blocked 的任务。 |
 | `agentd mcp --project-id UUID --role worker\|coordinator\|user [--bot-id UUID] [--scope SCOPE ...] [--data-dir DIR]` | 通过 stdio 提供 newline-delimited JSON-RPC MCP 项目工具。每次工具调用都会重新检查项目、角色、Bot 归属和 scope。 |
 
 示例：
 
 ```bash
 agentd probe --json
+agentd doctor --skip-version --json
 agentd config validate .
 agentd hosts add --name build-host --url https://build.example.test --credential-ref build_token
 agentd secrets set build_token --from-stdin < ./build-token.txt
@@ -129,13 +134,56 @@ agentd pair create --client-name laptop --scope host:read --scope project:read
 agentd pair exchange 'http://127.0.0.1:8732#ONE_TIME_TOKEN' --name build-host \
   --config-dir ~/.config/agentd --data-dir ~/.local/state/agentd
 agentd remote probe build-host --skip-version
+agentd remote connect build-host --json
+agentd remote projects build-host
+agentd remote schedule build-host \
+  --project-id 00000000-0000-0000-0000-000000000001 \
+  --coordinator-bot-id 00000000-0000-0000-0000-000000000002
 agentd mcp --project-id 00000000-0000-0000-0000-000000000000 \
   --role coordinator --scope project:read --scope task:write
 ```
 
-`hosts.toml` 只允许保存别名、`http`/`https` URL、可选 Host ID、标签和 secret 引用，不能保存
+`hosts.toml` 只允许保存别名、`http`/`https` URL、可选 Host ID、Client ID、标签和 secret 引用，不能保存
 Bearer token、refresh token 或其他敏感值。secret 值只保存在状态目录的 `secrets/` 文件中，
 Unix 文件权限必须为用户私有。Windows 同样不会把 secret 放进 Host 配置、事件或日志。
+
+### v0.2 跨平台运维速查
+
+Linux `x86_64` 可以先用显式目录完成一次体检，再使用配对得到的别名进行远程运维：
+
+```bash
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/agentd"
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/agentd"
+agentd doctor --data-dir "$state_dir" --config-dir "$config_dir" --skip-version --json
+agentd pair create --client-name linux-admin --scope host:read --scope project:read --scope task:write
+# 在目标主机消费上一步生成的邀请
+agentd pair exchange 'http://127.0.0.1:8732#ONE_TIME_TOKEN' --name build-host \
+  --config-dir "$config_dir" --data-dir "$state_dir"
+agentd remote connect build-host --config-dir "$config_dir" --data-dir "$state_dir"
+agentd remote projects build-host --config-dir "$config_dir" --data-dir "$state_dir"
+agentd remote schedule build-host --project-id PROJECT_UUID \
+  --coordinator-bot-id COORDINATOR_BOT_UUID --config-dir "$config_dir" --data-dir "$state_dir"
+```
+
+Windows `x86_64` 使用 PowerShell 时，可以显式指定配置和状态目录：
+
+```powershell
+$stateDir = Join-Path $env:LOCALAPPDATA "agentd"
+$configDir = Join-Path $env:APPDATA "agentd"
+agentd.exe doctor --data-dir $stateDir --config-dir $configDir --skip-version --json
+agentd.exe pair create --client-name windows-admin --scope host:read --scope project:read --scope task:write
+# 在目标主机消费上一步生成的邀请
+agentd.exe pair exchange "http://127.0.0.1:8732#ONE_TIME_TOKEN" --name build-host `
+  --config-dir $configDir --data-dir $stateDir
+agentd.exe remote connect build-host --config-dir $configDir --data-dir $stateDir
+agentd.exe remote projects build-host --config-dir $configDir --data-dir $stateDir
+agentd.exe remote schedule build-host --project-id PROJECT_UUID `
+  --coordinator-bot-id COORDINATOR_BOT_UUID --config-dir $configDir --data-dir $stateDir
+```
+
+`doctor --json` 适合 CI 或开机检查。`fail` 会返回非零退出码，只有 `ok` 和 `warn` 时返回 0。
+`remote connect` 的 `--after` 参数可以带上客户端最后观察到的事件序号，输出会报告
+`event_replay` 是 `available` 还是需要重新获取 snapshot。远程运维命令都不会打印 refresh token。
 
 ## Bot Soul 和 Memory
 
