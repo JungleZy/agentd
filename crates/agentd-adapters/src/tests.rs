@@ -976,3 +976,207 @@ fn opt_in_probes_local_host_agent_clis() {
     let reports = probe_all_agents();
     assert_eq!(reports.len(), 5);
 }
+
+#[test]
+fn launch_readiness_covers_native_prompt_modes_for_all_providers() {
+    let prompt = Some("private prompt with token=do-not-emit".to_string());
+    let cases = [
+        (AgentKind::Codex, None),
+        (AgentKind::Claude, None),
+        (AgentKind::OpenCode, None),
+        (AgentKind::Agy, None),
+        (AgentKind::Custom, Some("custom-provider")),
+    ];
+
+    for (kind, command_override) in cases {
+        let request = AgentLaunchRequest {
+            kind,
+            command_override: command_override.map(str::to_string),
+            args: vec!["--safe".to_string()],
+            system_prompt: None,
+            task_prompt: prompt.clone(),
+        };
+        let options = AgentLaunchOptions::default()
+            .with_prompt_delivery(PromptDelivery::ProviderCli)
+            .with_ready_timeout_ms(1_000);
+        let plan = build_launch_plan(&request, &options).expect("launch plan");
+        let report = &plan.readiness;
+
+        assert_eq!(report.kind, kind);
+        assert!(!report.command_digest.is_empty());
+        assert_eq!(report.ready_timeout_ms, Some(1_000));
+        if kind == AgentKind::Custom {
+            assert_eq!(report.status, LaunchReadinessStatus::ReadyWithWarnings);
+            assert!(report.diagnostics.iter().any(|diagnostic| diagnostic.code
+                == LaunchDiagnosticCode::ProviderNativePromptUnavailable));
+        } else {
+            assert_eq!(report.status, LaunchReadinessStatus::Ready);
+            assert!(report.diagnostics.is_empty());
+        }
+    }
+}
+
+#[test]
+fn launch_readiness_flags_pty_stdin_pipe_and_timeout_combinations() {
+    let request = AgentLaunchRequest {
+        kind: AgentKind::Codex,
+        command_override: None,
+        args: Vec::new(),
+        system_prompt: None,
+        task_prompt: Some("do not include this text in diagnostics".to_string()),
+    };
+
+    let stdin = build_launch_plan(
+        &request,
+        &AgentLaunchOptions::default().with_prompt_delivery(PromptDelivery::PtyStdin),
+    )
+    .expect("PTY plan");
+    assert_eq!(
+        stdin.readiness.status,
+        LaunchReadinessStatus::ReadyWithWarnings
+    );
+    assert!(stdin
+        .readiness
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.code == LaunchDiagnosticCode::PromptUsesPtyStdin));
+    assert!(stdin
+        .readiness
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.code == LaunchDiagnosticCode::ReadyTimeoutNotConfigured));
+
+    let too_short = build_launch_plan(
+        &request,
+        &AgentLaunchOptions::default()
+            .with_prompt_delivery(PromptDelivery::PtyStdin)
+            .with_ready_timeout_ms(100),
+    )
+    .expect("short-timeout plan");
+    assert_eq!(
+        too_short.readiness.status,
+        LaunchReadinessStatus::ReadyWithWarnings
+    );
+    assert!(too_short
+        .readiness
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.code == LaunchDiagnosticCode::ReadyTimeoutTooShort));
+
+    let pipe = build_launch_plan(
+        &request,
+        &AgentLaunchOptions::default()
+            .with_launch_mode(LaunchMode::NonInteractivePipe)
+            .with_prompt_delivery(PromptDelivery::PtyStdin)
+            .with_ready_timeout_ms(1_000),
+    )
+    .expect("pipe plan is built for diagnostics");
+    assert_eq!(pipe.readiness.status, LaunchReadinessStatus::Blocked);
+    assert!(pipe
+        .readiness
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.code == LaunchDiagnosticCode::PtyStdinRequiresPty));
+}
+
+#[test]
+fn launch_readiness_reports_mcp_fallback_without_mount_data() {
+    let server = McpStdioServerConfig::new(
+        "private-server",
+        "/absolute/private/mcp",
+        vec!["--token".to_string(), "super-secret".to_string()],
+    )
+    .expect("valid MCP server");
+    let request = AgentLaunchRequest {
+        kind: AgentKind::OpenCode,
+        command_override: None,
+        args: Vec::new(),
+        system_prompt: None,
+        task_prompt: None,
+    };
+    let plan = build_launch_plan(
+        &request,
+        &AgentLaunchOptions::default().with_mcp_server(server),
+    )
+    .expect("MCP plan");
+    assert_eq!(
+        plan.readiness.status,
+        LaunchReadinessStatus::ReadyWithWarnings
+    );
+    assert!(plan
+        .readiness
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.code == LaunchDiagnosticCode::McpMountFallback));
+    let json = plan.readiness.to_json();
+    assert!(json.contains("mcp_mount_fallback"));
+    assert!(!json.contains("private-server"));
+    assert!(!json.contains("/absolute/private/mcp"));
+    assert!(!json.contains("super-secret"));
+}
+
+#[test]
+fn launch_readiness_keeps_invalid_mcp_and_disabled_prompt_safe() {
+    let invalid_mcp = McpStdioServerConfig {
+        name: "bad.name".to_string(),
+        command: "/private/path".to_string(),
+        args: vec!["secret".to_string()],
+    };
+    let request = AgentLaunchRequest {
+        kind: AgentKind::Custom,
+        command_override: Some("/private/custom-agent".to_string()),
+        args: vec!["--api-key".to_string(), "secret-token".to_string()],
+        system_prompt: None,
+        task_prompt: Some("hidden prompt".to_string()),
+    };
+    let plan = build_launch_plan(
+        &request,
+        &AgentLaunchOptions::default()
+            .with_prompt_delivery(PromptDelivery::Disabled)
+            .with_mcp_server(invalid_mcp),
+    )
+    .expect_err("invalid MCP should fail normal launch validation");
+    assert_eq!(plan, AdapterError::InvalidMcpServerName);
+
+    let command = AgentCommand {
+        program: "/private/custom-agent".to_string(),
+        args: vec!["--api-key".to_string(), "secret-token".to_string()],
+        initial_input: None,
+        requires_pty: true,
+    };
+    let report = assess_launch_readiness(
+        AgentKind::Custom,
+        &AgentLaunchOptions::default().with_prompt_delivery(PromptDelivery::Disabled),
+        &command,
+        true,
+    );
+    assert_eq!(report.status, LaunchReadinessStatus::Blocked);
+    assert!(report
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.code == LaunchDiagnosticCode::PromptDeliveryDisabled));
+    let json = report.to_json();
+    assert!(!json.contains("/private/custom-agent"));
+    assert!(!json.contains("secret-token"));
+    assert!(!json.contains("hidden prompt"));
+}
+
+#[test]
+fn launch_readiness_digest_is_stable_and_excludes_prompt_input() {
+    let first = AgentCommand {
+        program: "/private/bin/agent".to_string(),
+        args: vec!["--mode".to_string(), "safe".to_string()],
+        initial_input: Some("first prompt".to_string()),
+        requires_pty: true,
+    };
+    let second = AgentCommand {
+        initial_input: Some("second prompt containing a secret".to_string()),
+        ..first.clone()
+    };
+    assert_eq!(
+        stable_command_digest(&first),
+        stable_command_digest(&second)
+    );
+    assert_eq!(stable_command_digest(&first).len(), 22);
+    assert!(!stable_command_digest(&first).contains("/private/bin/agent"));
+}

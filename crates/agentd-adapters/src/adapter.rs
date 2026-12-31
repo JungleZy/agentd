@@ -1,8 +1,10 @@
 use agentd_domain::AgentKind;
+use std::time::Duration;
 use thiserror::Error;
 
 use crate::capabilities::{capabilities_for, AgentCapabilities, PromptDeliveryMode};
 use crate::probe::{probe_agent_with_options, AgentProbeOptions, AgentProbeReport, ProbeStatus};
+use crate::readiness::{diagnose_launch_readiness, LaunchReadiness};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpStdioServerConfig {
@@ -76,6 +78,10 @@ pub struct AgentLaunchOptions {
     pub preflight_probe: bool,
     pub resolve_program_path: bool,
     pub probe_options: Option<AgentProbeOptions>,
+    /// Optional bounded timeout for a PTY readiness handshake, in milliseconds.
+    /// A missing timeout is surfaced as a safe launch diagnostic when prompt
+    /// delivery falls back to PTY stdin.
+    pub ready_timeout_ms: Option<u64>,
 }
 
 impl AgentLaunchOptions {
@@ -134,6 +140,21 @@ impl AgentLaunchOptions {
         self.probe_options = Some(options);
         self
     }
+
+    pub fn with_ready_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.ready_timeout_ms = Some(timeout_ms);
+        self
+    }
+
+    pub fn with_ready_timeout(self, timeout: Duration) -> Self {
+        let timeout_ms = timeout.as_millis().min(u128::from(u64::MAX)) as u64;
+        self.with_ready_timeout_ms(timeout_ms)
+    }
+
+    pub fn without_ready_timeout(mut self) -> Self {
+        self.ready_timeout_ms = None;
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +164,8 @@ pub struct AgentLaunchPlan {
     pub capabilities: AgentCapabilities,
     pub env: Vec<(String, String)>,
     pub probe: Option<AgentProbeReport>,
+    /// Pure, safe diagnostics for prompt, PTY, MCP, and ready-timeout choices.
+    pub readiness: LaunchReadiness,
     pub warnings: Vec<String>,
 }
 
@@ -302,6 +325,7 @@ impl AgentAdapter for DefaultAgentAdapter {
             request.system_prompt.as_deref(),
             request.task_prompt.as_deref(),
         );
+        let prompt_present = prompt.is_some();
         let initial_input = apply_prompt_delivery(
             &capabilities,
             options.launch_mode,
@@ -313,18 +337,21 @@ impl AgentAdapter for DefaultAgentAdapter {
 
         generated_env.extend(options.extra_env.iter().cloned());
         let env = build_launch_env(&capabilities, requires_pty, &generated_env)?;
+        let command = AgentCommand {
+            program,
+            args,
+            initial_input,
+            requires_pty,
+        };
+        let readiness = diagnose_launch_readiness(&capabilities, options, &command, prompt_present);
 
         Ok(AgentLaunchPlan {
             kind: request.kind,
-            command: AgentCommand {
-                program,
-                args,
-                initial_input,
-                requires_pty,
-            },
+            command,
             capabilities,
             env,
             probe,
+            readiness,
             warnings,
         })
     }
