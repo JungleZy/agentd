@@ -13,6 +13,33 @@ pub type WorktreeId = Uuid;
 pub type ArtifactId = Uuid;
 pub type ArtifactUploadId = Uuid;
 pub type MessageId = Uuid;
+pub type OutboxEffectId = Uuid;
+
+/// Lifecycle state for a durable effect that is executed after its enclosing
+/// state transaction commits.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxStatus {
+    #[default]
+    Pending,
+    Processing,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OutboxEffect {
+    pub id: OutboxEffectId,
+    pub kind: String,
+    pub entity_kind: String,
+    pub entity_id: String,
+    pub payload_json: String,
+    pub status: OutboxStatus,
+    pub attempts: i64,
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
 
 /// The policy used when deciding whether a proposed delivery may be approved.
 ///
@@ -53,6 +80,8 @@ pub struct Project {
     pub version: i64,
     #[serde(default)]
     pub merge_policy: MergePolicy,
+    #[serde(default)]
+    pub worktree_root: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

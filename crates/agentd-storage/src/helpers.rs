@@ -115,6 +115,22 @@ pub(crate) fn map_project(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> 
         updated_at: parse_time(row.get::<_, String>(4)?)?,
         version: row.get(5)?,
         merge_policy: decode_merge_policy(row.get::<_, String>(6)?)?,
+        worktree_root: row.get(7)?,
+    })
+}
+
+pub(crate) fn map_outbox_effect(row: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxEffect> {
+    Ok(OutboxEffect {
+        id: parse_uuid(row.get::<_, String>(0)?)?,
+        kind: row.get(1)?,
+        entity_kind: row.get(2)?,
+        entity_id: row.get(3)?,
+        payload_json: row.get(4)?,
+        status: decode_outbox_status(row.get::<_, String>(5)?)?,
+        attempts: row.get(6)?,
+        last_error: row.get(7)?,
+        created_at: parse_time(row.get::<_, String>(8)?)?,
+        updated_at: parse_time(row.get::<_, String>(9)?)?,
     })
 }
 
@@ -412,6 +428,29 @@ pub(crate) fn encode_delivery_status(status: DeliveryStatus) -> &'static str {
         DeliveryStatus::Merged => "merged",
         DeliveryStatus::Rejected => "rejected",
         DeliveryStatus::MergeFailed => "merge_failed",
+    }
+}
+
+pub(crate) fn encode_outbox_status(status: OutboxStatus) -> &'static str {
+    match status {
+        OutboxStatus::Pending => "pending",
+        OutboxStatus::Processing => "processing",
+        OutboxStatus::Completed => "completed",
+        OutboxStatus::Failed => "failed",
+    }
+}
+
+pub(crate) fn decode_outbox_status(value: String) -> rusqlite::Result<OutboxStatus> {
+    match value.as_str() {
+        "pending" => Ok(OutboxStatus::Pending),
+        "processing" => Ok(OutboxStatus::Processing),
+        "completed" => Ok(OutboxStatus::Completed),
+        "failed" => Ok(OutboxStatus::Failed),
+        _ => Err(rusqlite::Error::FromSqlConversionFailure(
+            value.len(),
+            rusqlite::types::Type::Text,
+            format!("unknown outbox status {value}").into(),
+        )),
     }
 }
 

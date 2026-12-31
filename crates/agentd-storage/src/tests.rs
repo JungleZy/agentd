@@ -53,6 +53,157 @@ fn persists_project_bot_task_and_events() {
 }
 
 #[test]
+fn project_worktree_root_is_versioned_without_leaking_the_path() {
+    let database = Database::open_in_memory().expect("database opens");
+    let project = database
+        .create_project("worktree-root".to_string(), "/tmp/project".to_string())
+        .expect("project creates");
+    let configured = "/host/private/worktrees/project".to_string();
+    let updated = database
+        .update_project_worktree_root(project.id, project.version, Some(configured.clone()))
+        .expect("worktree root updates");
+    assert_eq!(updated.worktree_root.as_deref(), Some(configured.as_str()));
+    assert_eq!(updated.version, project.version + 1);
+
+    let event = database
+        .list_events_after(0)
+        .expect("events list")
+        .into_iter()
+        .find(|event| event.name == "project.worktree_root_updated")
+        .expect("worktree root event exists");
+    assert_eq!(
+        event.payload,
+        serde_json::json!({
+            "project_id": project.id,
+            "configured": true,
+            "version": updated.version,
+        })
+    );
+    assert!(!event.payload.to_string().contains(&configured));
+    assert!(matches!(
+        database.update_project_worktree_root(project.id, project.version, None),
+        Err(StorageError::VersionConflict { .. })
+    ));
+}
+
+#[test]
+fn outbox_effects_claim_complete_fail_and_recover() {
+    let database = Database::open_in_memory().expect("database opens");
+    let effect = database
+        .enqueue_outbox_effect(
+            "audit",
+            "task",
+            Uuid::new_v4(),
+            serde_json::json!({"task_id": Uuid::new_v4()}),
+        )
+        .expect("effect enqueues");
+    assert_eq!(effect.status, OutboxStatus::Pending);
+    let claimed = database
+        .claim_pending_outbox_effects(10)
+        .expect("effects claim");
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].id, effect.id);
+    assert_eq!(claimed[0].status, OutboxStatus::Processing);
+    assert_eq!(claimed[0].attempts, 1);
+    let failed = database
+        .fail_outbox_effect(effect.id, "temporary failure")
+        .expect("effect fails");
+    assert_eq!(failed.status, OutboxStatus::Failed);
+    assert_eq!(failed.last_error.as_deref(), Some("temporary failure"));
+
+    let retry = database
+        .enqueue_outbox_effect("audit", "task", Uuid::new_v4(), "{}")
+        .expect("retry effect enqueues");
+    let retry_claim = database
+        .claim_pending_outbox_effects(10)
+        .expect("retry effect claims");
+    assert_eq!(retry_claim[0].id, retry.id);
+    let (_, recovered_effects) = database
+        .recover_unsettled_runs_with_effects()
+        .expect("outbox effects recover");
+    assert_eq!(recovered_effects, 1);
+    assert_eq!(
+        database
+            .list_outbox_effects(Some(OutboxStatus::Pending), 10)
+            .expect("pending effects list")
+            .iter()
+            .filter(|item| item.id == retry.id)
+            .count(),
+        1
+    );
+    let completed = database
+        .complete_outbox_effect(retry.id)
+        .expect("effect completes");
+    assert_eq!(completed.status, OutboxStatus::Completed);
+}
+
+#[test]
+fn dispatch_and_delivery_transactions_enqueue_safe_effects() {
+    let database = Database::open_in_memory().expect("database opens");
+    let project = database
+        .create_project("dispatch-outbox".to_string(), "/tmp/project".to_string())
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "worker".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot creates");
+    let task = database
+        .create_task(
+            project.id,
+            "dispatch".to_string(),
+            String::new(),
+            Some(bot.id),
+        )
+        .expect("task creates");
+    let task = database
+        .transition_task(task.id, task.version, TaskStatus::Ready)
+        .expect("task becomes ready");
+    let (dispatched, run) = database
+        .dispatch_task(
+            project.id,
+            task.id,
+            bot.id,
+            Some("/host/private/worktree".to_string()),
+        )
+        .expect("task dispatches");
+    let effects = database
+        .list_outbox_effects(Some(OutboxStatus::Pending), 20)
+        .expect("effects list");
+    let dispatch_effect = effects
+        .iter()
+        .find(|effect| effect.kind == "task.dispatch")
+        .expect("dispatch effect exists");
+    assert_eq!(dispatch_effect.entity_id, task.id.to_string());
+    assert!(!dispatch_effect
+        .payload_json
+        .contains("/host/private/worktree"));
+    assert!(dispatch_effect.payload_json.contains(&run.id.to_string()));
+
+    let running = database
+        .transition_task(dispatched.id, dispatched.version, TaskStatus::Running)
+        .expect("task starts running");
+    let review = database
+        .transition_task(running.id, running.version, TaskStatus::Review)
+        .expect("task enters review");
+    let proposed = database
+        .transition_delivery(review.id, review.version, DeliveryStatus::Proposed)
+        .expect("delivery proposed");
+    let delivery_effect = database
+        .list_outbox_effects(Some(OutboxStatus::Pending), 20)
+        .expect("delivery effects list")
+        .into_iter()
+        .find(|effect| effect.kind == "task.delivery")
+        .expect("delivery effect exists");
+    assert_eq!(delivery_effect.entity_id, proposed.id.to_string());
+    assert!(!delivery_effect.payload_json.contains("/tmp"));
+}
+
+#[test]
 fn run_messages_are_persistent_and_output_chunks_are_idempotent() {
     let database = Database::open_in_memory().expect("database opens");
     let project = database

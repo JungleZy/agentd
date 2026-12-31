@@ -1,6 +1,6 @@
 use agentd_domain::{
     AgentKind, Artifact, BotId, BotMemoryNote, BotMemorySearchHit, BotRun, DomainEvent, Host,
-    Message, Project, ProjectId, Task, Worktree, WorktreeId,
+    Message, OutboxEffect, Project, ProjectId, Task, Worktree, WorktreeId,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -96,6 +96,19 @@ pub struct WorktreeDiffResponse {
     pub bytes: usize,
     pub max_bytes: usize,
     pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateProjectWorktreeRootRequest {
+    pub protocol: u32,
+    pub expected_version: i64,
+    pub worktree_root: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OutboxListResponse {
+    pub protocol: u32,
+    pub effects: Vec<OutboxEffect>,
 }
 
 #[derive(Debug, Clone, Serialize)]

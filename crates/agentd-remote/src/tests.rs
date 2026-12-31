@@ -29,6 +29,14 @@ async fn control_plane_methods_build_delivery_and_tool_requests() {
             patch(|| async { Json(json!({"project": {"merge_policy": "manual"}})) }),
         )
         .route(
+            "/api/v1/projects/{project_id}/worktree-root",
+            patch(|| async { Json(json!({"project": {"worktree_root": null}})) }),
+        )
+        .route(
+            "/api/v1/outbox",
+            get(|| async { Json(json!({"effects": []})) }),
+        )
+        .route(
             "/api/v1/tasks/{task_id}/policy",
             patch(|| async { Json(json!({"task": {"merge_policy_override": null}})) }),
         )
@@ -79,6 +87,16 @@ async fn control_plane_methods_build_delivery_and_tool_requests() {
         .await
         .expect("project policy update request succeeds");
     assert_eq!(project_policy["project"]["merge_policy"], "manual");
+    let worktree_root = client
+        .update_project_worktree_root(project_id, 1, None)
+        .await
+        .expect("project worktree root update request succeeds");
+    assert!(worktree_root["project"]["worktree_root"].is_null());
+    let outbox = client
+        .list_outbox_effects(Some("pending"), 50)
+        .await
+        .expect("outbox list request succeeds");
+    assert!(outbox["effects"].as_array().is_some_and(Vec::is_empty));
     let task_policy = client
         .update_task_merge_policy(task_id, 1, None)
         .await

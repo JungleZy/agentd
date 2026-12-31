@@ -2,6 +2,13 @@ use super::*;
 
 impl Database {
     pub fn recover_unsettled_runs(&self) -> Result<usize, StorageError> {
+        self.recover_unsettled_runs_with_effects()
+            .map(|(recovered_runs, _)| recovered_runs)
+    }
+
+    /// Recover both interrupted runs and effects that were claimed before a
+    /// host restart. The tuple is `(runs, outbox_effects)` for startup logs.
+    pub fn recover_unsettled_runs_with_effects(&self) -> Result<(usize, usize), StorageError> {
         let mut connection = self.lock();
         let transaction = connection.transaction()?;
         let mut statement = transaction.prepare(
@@ -127,12 +134,13 @@ impl Database {
 
             recovered += 1;
         }
+        let recovered_effects = Database::recover_unsettled_outbox_effects_tx(&transaction)?;
         transaction.commit()?;
         drop(connection);
-        if recovered > 0 {
+        if recovered > 0 || recovered_effects > 0 {
             self.notify_events();
         }
-        Ok(recovered)
+        Ok((recovered, recovered_effects))
     }
 
     pub fn create_run(

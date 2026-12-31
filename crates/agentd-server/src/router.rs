@@ -57,6 +57,10 @@ pub fn router_with_state(state: AppState) -> Router {
             axum::routing::patch(update_project_policy),
         )
         .route(
+            "/api/v1/projects/{project_id}/worktree-root",
+            axum::routing::patch(update_project_worktree_root),
+        )
+        .route(
             "/api/v1/tasks/{task_id}/policy",
             axum::routing::patch(update_task_policy),
         )
@@ -213,6 +217,7 @@ pub fn router_with_state(state: AppState) -> Router {
             get(list_task_dependencies).post(add_task_dependency),
         )
         .route("/api/v1/events", get(list_events))
+        .route("/api/v1/outbox", get(list_outbox_effects))
         .route("/api/v1/events/ws", get(event_socket))
         .layer(web_cors_layer())
         .with_state(state)
