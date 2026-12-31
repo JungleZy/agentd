@@ -16,6 +16,7 @@
           <span id="connection-state" class="status-pill">未连接</span>
           <span id="global-unread" class="status-pill" hidden aria-live="polite"></span>
           <select id="host-select" aria-label="选择主机"></select>
+          <button id="compact-mode-toggle" class="button ghost small" type="button" aria-pressed="false">紧凑视图：关</button>
           <button id="refresh-button" class="button ghost" type="button">刷新</button>
         </div>
       </header>
@@ -126,6 +127,10 @@
                   <button class="button primary small" type="submit">创建任务</button>
                   <button class="button ghost small" id="cancel-task-button" type="button">取消</button>
                 </form>
+                <div id="task-filters" class="task-filters" aria-label="任务筛选">
+                  <div id="task-status-filters" class="task-status-filters" role="group" aria-label="按状态筛选"></div>
+                  <div class="task-filter-inputs"><input id="task-search-input" type="search" placeholder="搜索任务标题、说明或 ID" aria-label="搜索任务" autocomplete="off" /><select id="task-bot-filter" aria-label="按指派 Bot 筛选"><option value="">全部指派 Bot</option></select></div>
+                </div>
                 <div id="tasks-list" class="task-list"></div>
               </section>
             </div>
@@ -136,6 +141,7 @@
                 <label>发送者<select id="project-message-sender"><option value="">用户</option></select></label>
                 <label>接收者<select id="project-message-recipient"><option value="">全体成员</option></select></label>
               </div>
+              <div id="project-message-mentions" class="project-message-mentions" aria-label="快捷 @提及"></div>
               <div id="project-messages-list" class="project-messages-list"><p class="no-data">正在加载项目群消息。</p></div>
               <form id="project-message-form" class="project-message-form">
                 <label class="project-message-body">消息正文<textarea id="project-message-body" rows="2" placeholder="在项目群里发送消息" required></textarea></label>
