@@ -1044,7 +1044,105 @@ fn typed_connect_accepts_legacy_and_unknown_fields() {
 fn typed_snapshot_defaults_optional_fields() {
     let dto: SnapshotResponseDto = serde_json::from_value(serde_json::json!({"protocol":1,"last_event_seq":0,"snapshot_required":true,"new_field":"ok"})).unwrap();
     assert!(dto.snapshot_required);
+    assert!(dto.snapshot_version.is_none());
+    assert!(dto.snapshot_seq.is_none());
     assert!(dto.event_floor.is_none());
+    assert!(dto.oldest_event_seq.is_none());
+    assert!(dto.event_ceiling.is_none());
+    assert!(dto.projection_flags.is_none());
+}
+
+#[test]
+fn typed_snapshot_metadata_accepts_the_complete_projection_contract() {
+    let dto: SnapshotResponseDto = serde_json::from_value(serde_json::json!({
+        "protocol": 1,
+        "snapshot_version": 1,
+        "snapshot_seq": 7,
+        "last_event_seq": 7,
+        "event_floor": 2,
+        "oldest_event_seq": 3,
+        "event_ceiling": 7,
+        "projection_flags": [
+            "projects",
+            "bots",
+            "tasks",
+            "dependencies",
+            "runs",
+            "worktrees",
+            "messages",
+            "artifacts",
+            "events",
+            "unread_counts"
+        ],
+        "projects": [],
+        "bots": [],
+        "tasks": [],
+        "dependencies": [],
+        "runs": [],
+        "worktrees": [],
+        "messages": [],
+        "artifacts": [],
+        "events": [],
+        "unread_counts": {},
+        "refresh_token": "secret-refresh-token",
+        "path": "/absolute/private/path",
+        "prompt": "private prompt"
+    }))
+    .expect("complete snapshot metadata parses");
+    assert_eq!(dto.snapshot_version, Some(1));
+    assert_eq!(dto.snapshot_seq, Some(7));
+    assert_eq!(dto.event_floor, Some(2));
+    assert_eq!(dto.oldest_event_seq, Some(3));
+    assert_eq!(dto.event_ceiling, Some(7));
+    assert_eq!(dto.last_event_seq, 7);
+    assert_eq!(
+        dto.projection_flags.as_deref(),
+        Some(
+            [
+                "projects".to_string(),
+                "bots".to_string(),
+                "tasks".to_string(),
+                "dependencies".to_string(),
+                "runs".to_string(),
+                "worktrees".to_string(),
+                "messages".to_string(),
+                "artifacts".to_string(),
+                "events".to_string(),
+                "unread_counts".to_string(),
+            ]
+            .as_slice()
+        )
+    );
+    let debug = format!("{dto:?}");
+    assert!(!debug.contains("secret-refresh-token"));
+    assert!(!debug.contains("/absolute/private/path"));
+    assert!(!debug.contains("private prompt"));
+}
+
+#[test]
+fn typed_snapshot_legacy_json_remains_a_compatible_baseline() {
+    let dto: SnapshotResponseDto = serde_json::from_value(serde_json::json!({
+        "protocol": 1,
+        "last_event_seq": 9,
+        "projects": [],
+        "bots": [],
+        "tasks": [],
+        "runs": [],
+        "worktrees": [],
+        "messages": [],
+        "artifacts": [],
+        "events": [],
+        "unread_counts": {}
+    }))
+    .expect("legacy snapshot parses");
+    assert_eq!(dto.protocol, PROTOCOL_VERSION);
+    assert_eq!(dto.last_event_seq, 9);
+    assert!(dto.snapshot_version.is_none());
+    assert!(dto.snapshot_seq.is_none());
+    assert!(dto.event_floor.is_none());
+    assert!(dto.oldest_event_seq.is_none());
+    assert!(dto.event_ceiling.is_none());
+    assert!(dto.projection_flags.is_none());
 }
 
 #[test]
@@ -1054,4 +1152,111 @@ fn typed_snapshot_debug_redacts_unknown_values() {
     assert!(!debug.contains("secret"));
     assert!(!debug.contains("/home/user/private"));
     assert!(debug.contains("extra_field_count"));
+}
+
+#[tokio::test]
+async fn snapshot_projection_metadata_covers_empty_stale_and_ahead_cursors() {
+    let database = std::sync::Arc::new(
+        agentd_storage::Database::open_in_memory().expect("snapshot database opens"),
+    );
+    let scopes = vec!["project:read".to_string()];
+    let (_, bootstrap_token) = database
+        .create_pairing_grant(
+            "snapshot-contract".to_string(),
+            &scopes,
+            chrono::Utc::now() + chrono::Duration::minutes(5),
+        )
+        .expect("snapshot pairing grant creates");
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("snapshot listener binds");
+    let address = listener
+        .local_addr()
+        .expect("snapshot listener address reads");
+    let server_database = database.clone();
+    let server =
+        tokio::spawn(
+            async move { axum::serve(listener, agentd_server::router(server_database)).await },
+        );
+    let invitation = format!("http://127.0.0.1:{}#{bootstrap_token}", address.port());
+    let client = RemoteClient::pair_with_scopes(&invitation, "snapshot-contract", &scopes)
+        .await
+        .expect("snapshot pairing succeeds");
+
+    let empty = client
+        .snapshot_typed()
+        .await
+        .expect("empty snapshot dto decodes");
+    assert_eq!(empty.snapshot_version, Some(1));
+    assert_eq!(empty.snapshot_seq, Some(0));
+    assert_eq!(empty.event_floor, Some(0));
+    assert_eq!(empty.oldest_event_seq, Some(0));
+    assert_eq!(empty.event_ceiling, Some(0));
+    assert_eq!(empty.last_event_seq, 0);
+    assert!(!empty.snapshot_required);
+    assert_eq!(
+        empty.projection_flags.as_deref(),
+        Some(
+            [
+                "projects".to_string(),
+                "bots".to_string(),
+                "tasks".to_string(),
+                "dependencies".to_string(),
+                "runs".to_string(),
+                "worktrees".to_string(),
+                "messages".to_string(),
+                "artifacts".to_string(),
+                "events".to_string(),
+                "unread_counts".to_string(),
+            ]
+            .as_slice()
+        )
+    );
+
+    let project = database
+        .create_project(
+            "snapshot-contract".to_string(),
+            "/tmp/snapshot-contract-private-root".to_string(),
+        )
+        .expect("snapshot project creates");
+    let current = client
+        .snapshot_typed_after(0)
+        .await
+        .expect("current snapshot decodes");
+    assert_eq!(current.event_floor, Some(0));
+    assert_eq!(current.oldest_event_seq, Some(1));
+    assert_eq!(current.event_ceiling, Some(current.last_event_seq));
+    assert!(!current.snapshot_required);
+    assert_eq!(current.extra["events"].as_array().map(Vec::len), Some(1));
+
+    let ahead = client
+        .snapshot_typed_after(current.event_ceiling.unwrap() + 1)
+        .await
+        .expect("ahead snapshot decodes");
+    assert!(ahead.snapshot_required);
+    assert_eq!(ahead.event_floor, Some(0));
+    assert_eq!(ahead.event_ceiling, Some(current.last_event_seq));
+    assert!(ahead.extra["events"].as_array().unwrap().is_empty());
+
+    for index in 0..(agentd_storage::EVENT_REPLAY_WINDOW as usize + 2) {
+        database
+            .create_task(
+                project.id,
+                format!("snapshot stale task {index}"),
+                String::new(),
+                None,
+            )
+            .expect("snapshot stale task creates");
+    }
+    let stale = client
+        .snapshot_typed_after(0)
+        .await
+        .expect("stale snapshot decodes");
+    assert!(stale.snapshot_required);
+    assert!(stale.event_floor.unwrap_or_default() > 0);
+    assert!(stale.oldest_event_seq.unwrap_or_default() > 1);
+    assert!(stale.extra["events"].as_array().unwrap().is_empty());
+
+    server.abort();
+    let _ = server.await;
 }

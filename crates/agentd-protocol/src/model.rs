@@ -1,6 +1,6 @@
 use agentd_domain::{
     AgentKind, Artifact, BotId, BotMemoryNote, BotMemorySearchHit, BotRun, DomainEvent, Host,
-    Message, OutboxEffect, Project, ProjectId, Task, TaskId, Worktree, WorktreeId,
+    Message, OutboxEffect, Project, ProjectId, Task, TaskDependency, TaskId, Worktree, WorktreeId,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -589,17 +589,42 @@ pub struct BotSummary {
 #[derive(Debug, Clone, Serialize)]
 pub struct SnapshotResponse {
     pub protocol: u32,
+    /// Version of the snapshot projection shape. This is independent of the
+    /// protocol version so clients can evolve their projection decoder
+    /// additively while retaining protocol v1 compatibility.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_version: Option<u32>,
+    /// Event sequence captured as the snapshot baseline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_seq: Option<i64>,
     pub host: Host,
     pub projects: Vec<Project>,
     pub bots: Vec<BotSummary>,
     pub tasks: Vec<Task>,
+    pub dependencies: Vec<TaskDependency>,
     pub runs: Vec<BotRun>,
     pub worktrees: Vec<Worktree>,
     pub messages: Vec<Message>,
     pub artifacts: Vec<Artifact>,
     pub events: Vec<DomainEvent>,
+    /// The replay cursor immediately before the oldest retained event.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_floor: Option<i64>,
+    /// The oldest event sequence retained by storage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oldest_event_seq: Option<i64>,
+    /// Alias for the highest event sequence observed for this snapshot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_ceiling: Option<i64>,
+    /// Whether the requested cursor fell outside the replay window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_required: Option<bool>,
     pub last_event_seq: i64,
     pub unread_counts: BTreeMap<Uuid, usize>,
+    /// Names of the projections included in this response. Values are stable
+    /// capability names and never contain data from the projected records.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projection_flags: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]

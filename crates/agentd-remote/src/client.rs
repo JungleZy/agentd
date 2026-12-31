@@ -1554,8 +1554,28 @@ impl RemoteClient {
     }
 
     pub async fn snapshot(&self) -> Result<Value, RemoteError> {
+        self.snapshot_request(None).await
+    }
+
+    /// Fetch a snapshot using the caller's last observed event sequence.
+    ///
+    /// The Value-returning method is additive to the legacy [`snapshot`]
+    /// helper. It keeps the complete wire response available to callers while
+    /// allowing a stale or ahead cursor to be diagnosed from the returned
+    /// floor and ceiling metadata.
+    pub async fn snapshot_after(&self, after: i64) -> Result<Value, RemoteError> {
+        validate_after(after)?;
+        self.snapshot_request(Some(after)).await
+    }
+
+    async fn snapshot_request(&self, after: Option<i64>) -> Result<Value, RemoteError> {
+        let mut url = api_url(&self.base_url, "/snapshot")?;
+        if let Some(after) = after {
+            url.query_pairs_mut()
+                .append_pair("after", &after.to_string());
+        }
         let response = self
-            .authorized(self.client.get(api_url(&self.base_url, "/snapshot")?))
+            .authorized(self.client.get(url))
             .send()
             .await
             .map_err(|_| RemoteError::Transport)?;
@@ -1568,6 +1588,18 @@ impl RemoteClient {
 
     pub async fn snapshot_typed(&self) -> Result<SnapshotResponseDto, RemoteError> {
         let value = self.snapshot().await?;
+        self.decode_snapshot(value)
+    }
+
+    pub async fn snapshot_typed_after(
+        &self,
+        after: i64,
+    ) -> Result<SnapshotResponseDto, RemoteError> {
+        let value = self.snapshot_after(after).await?;
+        self.decode_snapshot(value)
+    }
+
+    fn decode_snapshot(&self, value: Value) -> Result<SnapshotResponseDto, RemoteError> {
         let typed: SnapshotResponseDto =
             serde_json::from_value(value).map_err(|_| RemoteError::InvalidResponse)?;
         if typed.protocol != PROTOCOL_VERSION
@@ -1575,6 +1607,7 @@ impl RemoteClient {
             || typed.snapshot_seq.is_some_and(|v| v < 0)
             || typed.oldest_event_seq.is_some_and(|v| v < 0)
             || typed.event_floor.is_some_and(|v| v < 0)
+            || typed.event_ceiling.is_some_and(|v| v < 0)
         {
             return Err(RemoteError::InvalidResponse);
         }
@@ -1588,8 +1621,17 @@ impl RemoteClient {
                 return Err(RemoteError::InvalidResponse);
             }
         }
+        if let Some(ceiling) = typed.event_ceiling {
+            if ceiling != typed.last_event_seq {
+                return Err(RemoteError::InvalidResponse);
+            }
+            if typed.snapshot_seq.is_some_and(|seq| seq > ceiling) {
+                return Err(RemoteError::InvalidResponse);
+            }
+        }
         if let (Some(floor), Some(oldest)) = (typed.event_floor, typed.oldest_event_seq) {
-            if floor > oldest {
+            let expected_floor = if oldest > 0 { oldest - 1 } else { 0 };
+            if floor != expected_floor {
                 return Err(RemoteError::InvalidResponse);
             }
         }

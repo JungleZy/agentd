@@ -579,10 +579,12 @@ impl Default for ConnectResponseDto {
 #[serde(default)]
 pub struct SnapshotResponseDto {
     pub protocol: u32,
+    pub snapshot_version: Option<u32>,
     pub snapshot_seq: Option<i64>,
     pub last_event_seq: i64,
     pub oldest_event_seq: Option<i64>,
     pub event_floor: Option<i64>,
+    pub event_ceiling: Option<i64>,
     pub projection_flags: Option<Vec<String>>,
     pub snapshot_required: bool,
     #[serde(flatten)]
@@ -592,10 +594,12 @@ impl fmt::Debug for SnapshotResponseDto {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SnapshotResponseDto")
             .field("protocol", &self.protocol)
+            .field("snapshot_version", &self.snapshot_version)
             .field("snapshot_seq", &self.snapshot_seq)
             .field("last_event_seq", &self.last_event_seq)
             .field("oldest_event_seq", &self.oldest_event_seq)
             .field("event_floor", &self.event_floor)
+            .field("event_ceiling", &self.event_ceiling)
             .field("projection_flags", &self.projection_flags)
             .field("snapshot_required", &self.snapshot_required)
             .field("extra_field_count", &self.extra.len())
@@ -607,10 +611,12 @@ impl Default for SnapshotResponseDto {
     fn default() -> Self {
         Self {
             protocol: PROTOCOL_VERSION,
+            snapshot_version: None,
             snapshot_seq: None,
             last_event_seq: 0,
             oldest_event_seq: None,
             event_floor: None,
+            event_ceiling: None,
             projection_flags: None,
             snapshot_required: false,
             extra: Map::new(),

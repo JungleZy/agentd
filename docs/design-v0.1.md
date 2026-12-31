@@ -1154,10 +1154,32 @@ Release workflow 必须使用与 CI 相同的两个目标三元组，并将资�
 
 `ConnectResponse` and `SnapshotResponse` retain their legacy JSON fields. Clients may
 use typed DTOs with additive optional fields including `snapshot_seq`,
-`oldest_event_seq`, `event_floor`, `projection_flags`, and host-qualified capability
-entries. Unknown fields are ignored for forward compatibility and omitted optional
-fields use safe defaults. Typed clients validate protocol version and non-negative
-sequence values, and reject an event floor above the oldest available event.
+`snapshot_version`, `oldest_event_seq`, `event_floor`, `event_ceiling`,
+`snapshot_required`, `projection_flags`, and host-qualified capability entries.
+`last_event_seq` remains the legacy ceiling field. Unknown fields are ignored for
+forward compatibility and omitted optional fields use safe defaults. Typed clients validate protocol version
+and non-negative sequence values, and reject inconsistent floor, oldest, ceiling, or
+snapshot sequence values.
+
+The snapshot projection flags are explicit and stable. A complete v1 snapshot lists
+`projects`, `bots`, `tasks`, `dependencies`, `runs`, `worktrees`, `messages`,
+`artifacts`, `events`, and `unread_counts`. Task dependencies are returned as a
+bounded ID projection. Messages and artifacts keep their existing snapshot fields
+for compatibility, while their full content continues to use the existing paginated
+APIs.
+
+`event_floor` and `event_ceiling` are copied from the same storage event-window
+read used to populate the snapshot. `event_floor` is the cursor immediately before
+`oldest_event_seq`, while `event_ceiling` is equal to `last_event_seq`. Empty storage
+returns zero for all four sequence fields. Stale or ahead cursors return an empty
+event projection with `snapshot_required: true` and the authoritative floor and
+ceiling so clients can fetch a fresh snapshot without treating the cursor as a
+successful replay.
+
+Snapshot metadata and projection flags contain only protocol names and sequence
+numbers. The additive contract does not add secrets, credentials, prompts, or
+absolute host paths. Bot prompt and memory fields are excluded from the bot summary,
+and sensitive values must continue to use their existing scoped APIs.
 
 ### Delivery and human decision persistence
 
