@@ -229,9 +229,11 @@ fn spawn_pty_killer(
     tokio::task::spawn_blocking(move || {
         killer
             .lock()
-            .map_err(|_| ProcessError::Pty("PTY killer lock poisoned".to_string()))?
+            // PTY implementations can include command lines and paths in
+            // their error text. Keep lifecycle diagnostics to a fixed code.
+            .map_err(|_| ProcessError::Pty("pty-kill-lock".to_string()))?
             .kill()
-            .map_err(ProcessError::Io)
+            .map_err(|_| ProcessError::Pty("pty-kill-failed".to_string()))
     })
 }
 
@@ -501,12 +503,15 @@ pub(crate) async fn wait_pipe_child(
     mut stop: watch::Receiver<bool>,
 ) -> Result<ProcessStatus, ProcessError> {
     let status = tokio::select! {
-        status = child.wait() => status?,
+        status = child.wait() => status.map_err(|_| ProcessError::Pty("pipe-wait-failed".to_string()))?,
         changed = stop.changed() => {
             if changed.is_ok() && *stop.borrow() {
                 let _ = child.start_kill();
             }
-            child.wait().await?
+            child
+                .wait()
+                .await
+                .map_err(|_| ProcessError::Pty("pipe-wait-failed".to_string()))?
         }
     };
     Ok(ProcessStatus::Exited(status.code()))
@@ -517,7 +522,11 @@ pub(crate) async fn wait_pty_child(
 ) -> Result<ProcessStatus, ProcessError> {
     tokio::task::spawn_blocking(move || {
         let mut child = child;
-        let status = child.wait().map_err(ProcessError::Io)?;
+        // Do not expose provider/OS diagnostic strings, which may contain
+        // command arguments or host paths. Callers only need the stable code.
+        let status = child
+            .wait()
+            .map_err(|_| ProcessError::Pty("pty-wait-failed".to_string()))?;
         Ok(ProcessStatus::Exited(Some(status.exit_code() as i32)))
     })
     .await
