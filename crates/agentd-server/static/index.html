@@ -207,7 +207,7 @@
               </section>
 
               <section class="panel resource-panel">
-                <div class="section-heading"><div><span class="eyebrow">Agent 会话</span><h2>Run</h2></div><button id="new-run-button" class="button small" type="button">创建 Run</button></div>
+                <div class="section-heading"><div><span class="eyebrow">Agent 会话</span><h2>Run</h2></div><div class="run-toolbar"><button id="launch-wizard-button" class="button primary small" type="button">启动向导</button><button id="new-run-button" class="button small" type="button">创建 Run</button></div></div>
                 <form id="run-form" class="task-form" hidden>
                   <select name="task_id" id="run-task" required></select>
                   <select name="bot_id" id="run-bot" required></select>
@@ -290,6 +290,25 @@
           <label>参数<pre id="mcp-config-args" class="mcp-config-args"></pre></label>
           <div class="dialog-actions mcp-config-actions"><button id="mcp-config-copy-json" class="button ghost" type="button">复制 JSON</button><button id="mcp-config-copy-command" class="button primary" type="button">复制命令</button></div>
         </div>
+      </form>
+    </dialog>
+
+    <dialog id="launch-wizard-dialog" aria-labelledby="launch-wizard-title">
+      <form id="launch-wizard-form" method="dialog" class="dialog-form launch-wizard-dialog-form">
+        <div class="section-heading"><div><span class="eyebrow">安全启动</span><h2 id="launch-wizard-title">Run 启动向导</h2></div><button id="launch-wizard-close-button" class="icon-button" type="button" aria-label="关闭启动向导">×</button></div>
+        <p class="launch-wizard-intro">选择一次性的启动参数。Bearer token、秘密和 Host 本地路径不会进入向导或请求内容。</p>
+        <label>Run<select id="launch-wizard-run" name="run_id" aria-label="选择要启动的 Run"></select></label>
+        <div class="launch-wizard-grid">
+          <label>模型<select id="launch-wizard-model" name="model" aria-label="选择模型"><option value="">适配器默认</option><option value="o4-mini">o4-mini</option><option value="o3">o3</option><option value="claude-sonnet-4">claude-sonnet-4</option><option value="custom">自定义（填写下方）</option></select></label>
+          <label id="launch-wizard-custom-model-field" hidden>自定义模型<input id="launch-wizard-custom-model" name="custom_model" placeholder="例如 provider/model" autocomplete="off" /></label>
+        </div>
+        <details class="launch-wizard-advanced"><summary>高级启动选项</summary><label>命令覆盖（仅自定义适配器需要）<input id="launch-wizard-command-override" name="command_override" placeholder="可选，例如 /usr/local/bin/agent" autocomplete="off" /></label></details>
+        <label class="launch-wizard-checkbox"><input id="launch-wizard-auto-attach-mcp" name="auto_attach_mcp" type="checkbox" />显式挂载项目 MCP（默认关闭）</label>
+        <div class="launch-wizard-scope-box"><span class="eyebrow">Scope readiness</span><p id="launch-wizard-scopes" class="launch-wizard-scopes">当前 Host scope：未读取</p><p class="muted">MCP 只会使用当前 Host 已授予且项目配置允许的 scope。</p></div>
+        <div id="launch-wizard-readiness" class="launch-wizard-readiness" aria-live="polite"></div>
+        <div id="launch-wizard-result" class="launch-wizard-result" aria-live="polite" hidden></div>
+        <div id="launch-wizard-error" class="launch-wizard-error" aria-live="polite" hidden></div>
+        <div class="dialog-actions"><button id="launch-wizard-cancel-button" class="button ghost" type="button">取消</button><button id="launch-wizard-retry-button" class="button ghost" type="button" hidden>失败后重试</button><button id="launch-wizard-submit-button" class="button primary" type="submit">启动 Run</button></div>
       </form>
     </dialog>
 

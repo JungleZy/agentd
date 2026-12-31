@@ -310,6 +310,30 @@ def main():
         run_id = http_json(f"{base}/api/v1/projects/{project_id}/runs", "POST", {
             "task_id": task["id"], "bot_id": bot_id,
         }, token)[1]["run"]["id"]
+        wizard_task = http_json(f"{base}/api/v1/projects/{project_id}/tasks", "POST", {
+            "title": "启动向导浏览器测试",
+            "description": "one-click launch wizard success path",
+            "assignee_bot_id": bot_id,
+        }, token)[1]["task"]
+        for next_status in ("ready", "dispatching"):
+            wizard_task = http_json(f"{base}/api/v1/tasks/{wizard_task['id']}/transition", "POST", {
+                "expected_version": wizard_task["version"], "status": next_status,
+            }, token)[1]["task"]
+        wizard_run_id = http_json(f"{base}/api/v1/projects/{project_id}/runs", "POST", {
+            "task_id": wizard_task["id"], "bot_id": bot_id,
+        }, token)[1]["run"]["id"]
+        wizard_failure_task = http_json(f"{base}/api/v1/projects/{project_id}/tasks", "POST", {
+            "title": "启动向导失败重试浏览器测试",
+            "description": "one-click launch wizard failure and retry path",
+            "assignee_bot_id": bot_id,
+        }, token)[1]["task"]
+        for next_status in ("ready", "dispatching"):
+            wizard_failure_task = http_json(f"{base}/api/v1/tasks/{wizard_failure_task['id']}/transition", "POST", {
+                "expected_version": wizard_failure_task["version"], "status": next_status,
+            }, token)[1]["task"]
+        wizard_failure_run_id = http_json(f"{base}/api/v1/projects/{project_id}/runs", "POST", {
+            "task_id": wizard_failure_task["id"], "bot_id": bot_id,
+        }, token)[1]["run"]["id"]
         failed_task = http_json(f"{base}/api/v1/projects/{project_id}/tasks", "POST", {
             "title": "失败任务一键重试浏览器测试",
             "description": "任务进入 failed 后通过 Web UI 重置为 ready",
@@ -643,6 +667,70 @@ def main():
             and "已加载" in (devtools.evaluate("document.querySelector('#adapter-probe-state').textContent") or ""),
             description="local full adapter probe refresh",
         )
+        wizard_run_id_json = json.dumps(wizard_run_id)
+        wait_for(
+            lambda: devtools.evaluate(
+                f"Boolean(document.querySelector('[data-action=\\\"launch-wizard\\\"][data-id={wizard_run_id_json}]'))"
+            ) is True,
+            description="launch wizard action rendered",
+        )
+        devtools.evaluate(
+            "window.__wizardBodies=[]; window.__wizardFetch=window.fetch; window.fetch=(...args)=>{const url=String(args[0]); if(url.includes('/start-agent')||url.includes('/restart')){try{window.__wizardBodies.push(JSON.parse(args[1]?.body||'{}'));}catch(_){}} return window.__wizardFetch(...args)}"
+        )
+        devtools.evaluate(f"document.querySelector('[data-action=\\\"launch-wizard\\\"][data-id={wizard_run_id_json}]').click()")
+        wait_for(
+            lambda: devtools.evaluate("document.querySelector('#launch-wizard-dialog').open") is True,
+            description="launch wizard opens",
+        )
+        assert devtools.evaluate("document.querySelector('#launch-wizard-auto-attach-mcp').checked") is False
+        wizard_dialog_text = devtools.evaluate("document.querySelector('#launch-wizard-dialog').textContent") or ""
+        assert token not in wizard_dialog_text
+        devtools.evaluate("const model=document.querySelector('#launch-wizard-model'); model.value='o4-mini'; model.dispatchEvent(new Event('change',{bubbles:true})); const command=document.querySelector('#launch-wizard-command-override'); command.value='/bin/echo'; command.dispatchEvent(new Event('input',{bubbles:true}));")
+        wait_for(
+            lambda: devtools.evaluate("!document.querySelector('#launch-wizard-submit-button').disabled") is True,
+            description="launch wizard readiness passes with command override",
+        )
+        devtools.evaluate("document.querySelector('#launch-wizard-submit-button').click()")
+        wait_for(
+            lambda: int(devtools.evaluate("window.__wizardBodies.length") or 0) >= 1,
+            description="launch wizard sends start-agent request",
+        )
+        wizard_body = devtools.evaluate("JSON.stringify(window.__wizardBodies[0])")
+        assert json.loads(wizard_body)["model"] == "o4-mini", wizard_body
+        assert json.loads(wizard_body)["auto_attach_mcp"] is False, wizard_body
+        assert token not in wizard_body
+        wait_for(
+            lambda: "Run 已启动" in (devtools.evaluate("document.querySelector('#launch-wizard-result').textContent") or ""),
+            description="launch wizard success result",
+        )
+        failure_run_id_json = json.dumps(wizard_failure_run_id)
+        wait_for(
+            lambda: devtools.evaluate(
+                f"Boolean(document.querySelector('[data-action=\\\"launch-wizard\\\"][data-id={failure_run_id_json}]'))"
+            ) is True,
+            description="launch wizard retry fixture rendered",
+        )
+        devtools.evaluate(f"document.querySelector('[data-action=\\\"launch-wizard\\\"][data-id={failure_run_id_json}]').click()")
+        wait_for(
+            lambda: devtools.evaluate("document.querySelector('#launch-wizard-dialog').open") is True,
+            description="failure launch wizard opens",
+        )
+        devtools.evaluate("(() => { const command=document.querySelector('#launch-wizard-command-override'); command.value='/path/that/does/not/exist'; command.dispatchEvent(new Event('input',{bubbles:true})); document.querySelector('#launch-wizard-submit-button').click(); })()")
+        wait_for(
+            lambda: devtools.evaluate("!document.querySelector('#launch-wizard-error').hidden") is True,
+            description="launch wizard failure result",
+        )
+        assert devtools.evaluate("!document.querySelector('#launch-wizard-retry-button').hidden") is True
+        devtools.evaluate("document.querySelector('#launch-wizard-retry-button').click()")
+        wait_for(
+            lambda: int(devtools.evaluate("window.__wizardBodies.length") or 0) >= 2,
+            description="launch wizard failure retry request",
+        )
+        devtools.evaluate("document.querySelector('#launch-wizard-close-button').click()")
+        wait_for(
+            lambda: not bool(devtools.evaluate("document.querySelector('#launch-wizard-dialog').open")),
+            description="launch wizard closes",
+        )
         page_text = devtools.evaluate("document.body.textContent") or ""
         assert "E2E worker" in page_text
         assert "Chat browser test" in page_text
@@ -936,13 +1024,13 @@ def main():
             description="local Host adapter probe restored after switches",
         )
 
-        devtools.evaluate("document.querySelector('[data-action=\\\"run-log\\\"]')?.click()")
+        devtools.evaluate(f"document.querySelector('[data-action=\\\"run-log\\\"][data-id={run_id_json}]')?.click()")
         wait_for(
             lambda: int(devtools.evaluate("document.querySelectorAll('#chat-messages .chat-message.agent').length") or 0) >= 50,
             description="chat history page",
         )
-        assert devtools.evaluate("Boolean(document.querySelector('[data-action=\\\"terminal-run\\\"]'))") is True
-        devtools.evaluate("document.querySelector('[data-action=\\\"terminal-run\\\"]').click()")
+        assert devtools.evaluate(f"Boolean(document.querySelector('[data-action=\\\"terminal-run\\\"][data-id={run_id_json}]'))") is True
+        devtools.evaluate(f"document.querySelector('[data-action=\\\"terminal-run\\\"][data-id={run_id_json}]').click()")
         wait_for(
             lambda: devtools.evaluate("document.querySelector('#terminal-state').textContent") == "已连接",
             description="terminal WebSocket connection",

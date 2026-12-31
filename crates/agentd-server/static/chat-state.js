@@ -636,6 +636,14 @@
       chatUnreadCount: 0,
       launchWarnings: [],
       launchWarningRunId: null,
+      launchWizardRunId: null,
+      launchWizardModel: '',
+      launchWizardCommandOverride: '',
+      launchWizardAutoAttachMcp: false,
+      launchWizardReadiness: null,
+      launchWizardResult: null,
+      launchWizardError: '',
+      launchWizardSubmitting: false,
       filesPath: '',
       filesProjectId: null,
       filesEntries: [],
@@ -675,6 +683,158 @@
       .map((warning) => (typeof warning === 'string' ? warning : warning?.message || warning?.detail || ''))
       .map((warning) => String(warning).trim())
       .filter(Boolean);
+  }
+
+  function normalizeStringList(values) {
+    const list = Array.isArray(values) ? values : values ? [values] : [];
+    return [...new Set(list.map((value) => String(value ?? '').trim()).filter(Boolean))];
+  }
+
+  /**
+   * Normalize the small set of launch wizard options that can be sent to the
+   * start-agent and restart endpoints. Scope values are display-only inputs.
+   */
+  function normalizeLaunchWizardOptions(options = {}) {
+    const value = options && typeof options === 'object' ? options : {};
+    const model = String(value.model ?? '').trim();
+    const commandOverride = String(value.command_override ?? value.commandOverride ?? '').trim();
+    return {
+      model,
+      commandOverride,
+      autoAttachMcp: value.auto_attach_mcp === true || value.autoAttachMcp === true,
+      grantedScopes: normalizeStringList(value.grantedScopes ?? value.scopes),
+      requiredScopes: normalizeStringList(value.requiredScopes),
+    };
+  }
+
+  /**
+   * Build an additive launch request. auto_attach_mcp is always present so the
+   * security-sensitive opt-in remains explicit, including its false default.
+   */
+  function buildLaunchRequest(options = {}) {
+    const normalized = normalizeLaunchWizardOptions(options);
+    return {
+      command_override: normalized.commandOverride || null,
+      args: [],
+      task_prompt: null,
+      model: normalized.model || null,
+      auto_attach_mcp: normalized.autoAttachMcp,
+    };
+  }
+
+  function formatLaunchWizardScopeSummary(scopes, requiredScopes = []) {
+    const granted = normalizeStringList(scopes);
+    const required = normalizeStringList(requiredScopes);
+    const grantedLabel = granted.length ? granted.join(', ') : '未读取';
+    const requiredLabel = required.length ? required.join(', ') : 'project:read（MCP 默认）';
+    return `当前 Host scope：${grantedLabel} · MCP 需要：${requiredLabel}`;
+  }
+
+  /**
+   * Assess safe, local launch facts. The server remains authoritative and may
+   * return additional launch warnings after the process is started.
+   */
+  function assessLaunchReadiness({
+    run = null,
+    bot = null,
+    adapter = null,
+    model = '',
+    autoAttachMcp = false,
+    commandOverride = '',
+    grantedScopes = null,
+    requiredScopes = [],
+  } = {}) {
+    const warnings = [];
+    const errors = [];
+    const normalized = normalizeLaunchWizardOptions({
+      model,
+      autoAttachMcp,
+      commandOverride,
+      grantedScopes,
+      requiredScopes,
+    });
+    const launchableStatuses = new Set(['queued', 'completed', 'failed', 'cancelled']);
+    if (!run) errors.push('请选择一个 Run。');
+    else if (!launchableStatuses.has(String(run.status || '').toLowerCase())) {
+      errors.push(`Run 当前状态为 ${String(run.status || '未知')}，暂时不能启动。`);
+    }
+    if (!bot) errors.push('Run 缺少关联 Bot。');
+    if (run && bot && run.bot_id && bot.id && run.bot_id !== bot.id) {
+      errors.push('Run 与所选 Bot 不匹配。');
+    }
+
+    const adapterStatus = String(adapter?.status || '').trim().toLowerCase();
+    const hasAdapterReport = Boolean(adapter && (adapterStatus || adapter.kind));
+    if (!hasAdapterReport) {
+      warnings.push('尚未完成当前 Host 的适配器探测，启动结果仍以 Host 返回为准。');
+    } else if (adapterStatus === 'available_unverified') {
+      warnings.push('适配器可用，但版本尚未验证。');
+    } else if (adapterStatus === 'missing_command_override' && normalized.commandOverride) {
+      warnings.push('已填写命令覆盖，Host 将按本次向导参数探测自定义适配器。');
+    } else if (adapterStatus && adapterStatus !== 'available') {
+      errors.push(adapter?.diagnostic || adapter?.installHint || `适配器状态为 ${adapterStatus}。`);
+    }
+    if (adapter?.capabilities?.supports_pty === false || adapter?.supportsPty === false) {
+      errors.push('当前适配器不支持交互式 PTY，无法安全启动对话。');
+    }
+    if (adapter?.capabilities?.requires_command_override && !normalized.commandOverride) {
+      errors.push('当前适配器需要填写命令覆盖。');
+    }
+    if (normalized.model && adapter?.capabilities?.supports_model_flag === false) {
+      warnings.push('当前适配器没有原生 model 参数，Host 会通过受控环境变量传递选择。');
+    }
+
+    if (normalized.autoAttachMcp) {
+      const required = normalized.requiredScopes.length ? normalized.requiredScopes : ['project:read'];
+      if (Array.isArray(grantedScopes)) {
+        const missing = required.filter((scope) => !normalized.grantedScopes.includes(scope));
+        if (missing.length) errors.push(`MCP 所需 scope 未授予：${missing.join(', ')}`);
+      } else {
+        warnings.push('无法确认当前凭据的 scope，MCP 仅会挂载 Host 允许的项目服务。');
+      }
+    }
+
+    const status = errors.length ? 'blocked' : warnings.length ? 'ready_with_warnings' : 'ready';
+    return {
+      status,
+      ready: errors.length === 0,
+      isReady: errors.length === 0,
+      warnings,
+      errors,
+      blocking: errors,
+      model: normalized.model,
+      autoAttachMcp: normalized.autoAttachMcp,
+      scopeSummary: formatLaunchWizardScopeSummary(normalized.grantedScopes, normalized.requiredScopes),
+    };
+  }
+
+  function formatLaunchWizardResult(response = {}, action = 'start') {
+    const warnings = extractLaunchWarnings(response);
+    const run = response?.run && typeof response.run === 'object' ? response.run : null;
+    const processId = String(response?.process_id ?? response?.processId ?? '').trim();
+    return {
+      ok: true,
+      action: action === 'restart' ? 'restart' : 'start',
+      status: String(run?.status || 'starting'),
+      label: action === 'restart' ? 'Run 已重启' : 'Run 已启动',
+      processId,
+      run,
+      warnings,
+    };
+  }
+
+  function clearLaunchWizardState(previous = {}) {
+    return {
+      ...previous,
+      launchWizardRunId: null,
+      launchWizardModel: '',
+      launchWizardCommandOverride: '',
+      launchWizardAutoAttachMcp: false,
+      launchWizardReadiness: null,
+      launchWizardResult: null,
+      launchWizardError: '',
+      launchWizardSubmitting: false,
+    };
   }
 
   function formatEventReason(event) {
@@ -748,6 +908,12 @@
     formatBotMemoryNoteSummary,
     formatBotMemoryNotesSummary,
     extractLaunchWarnings,
+    normalizeLaunchWizardOptions,
+    buildLaunchRequest,
+    formatLaunchWizardScopeSummary,
+    assessLaunchReadiness,
+    formatLaunchWizardResult,
+    clearLaunchWizardState,
     formatEventReason,
   };
 });
