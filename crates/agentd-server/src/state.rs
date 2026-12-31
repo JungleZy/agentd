@@ -197,6 +197,8 @@ pub struct MergeTaskRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct PushProjectRequest {
+    #[serde(default = "Uuid::new_v4")]
+    pub request_id: Uuid,
     pub remote: String,
     pub branch: Option<String>,
     #[serde(default)]
