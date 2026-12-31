@@ -444,3 +444,164 @@ fn escape_json(value: &str) -> String {
     }
     escaped
 }
+
+/// Safe signals accepted by the launch handshake. Payloads are bounded digests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadySignal {
+    ProviderMarker { digest: String },
+    PromptOutput { digest: String },
+    DeadlineElapsed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LaunchHandshakeState {
+    Spawned,
+    WaitingReady,
+    Ready,
+    PromptSent,
+    TimedOut,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandshakeError {
+    InvalidTransition,
+    DuplicateReady,
+    TimedOut,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchHandshake {
+    state: LaunchHandshakeState,
+    marker_digest: Option<String>,
+    deadline_ms: Option<u64>,
+}
+
+impl LaunchHandshake {
+    pub fn new(marker_digest: Option<String>, deadline_ms: Option<u64>) -> Self {
+        Self {
+            state: LaunchHandshakeState::Spawned,
+            marker_digest: marker_digest.map(|s| bounded_digest(&s)),
+            deadline_ms,
+        }
+    }
+    pub fn begin_waiting(&mut self) -> Result<LaunchHandshakeState, HandshakeError> {
+        if self.state != LaunchHandshakeState::Spawned {
+            return Err(HandshakeError::InvalidTransition);
+        }
+        self.state = LaunchHandshakeState::WaitingReady;
+        Ok(self.state)
+    }
+    pub fn state(&self) -> LaunchHandshakeState {
+        self.state
+    }
+    pub fn deadline_ms(&self) -> Option<u64> {
+        self.deadline_ms
+    }
+    pub fn transition(
+        &mut self,
+        signal: ReadySignal,
+    ) -> Result<LaunchHandshakeState, HandshakeError> {
+        use LaunchHandshakeState::*;
+        match (&self.state, signal) {
+            (Spawned, ReadySignal::DeadlineElapsed)
+            | (WaitingReady, ReadySignal::DeadlineElapsed) => {
+                self.state = TimedOut;
+                Err(HandshakeError::TimedOut)
+            }
+            (Spawned, ReadySignal::ProviderMarker { digest }) => {
+                self.state = WaitingReady;
+                if self
+                    .marker_digest
+                    .as_deref()
+                    .is_some_and(|expected| expected == bounded_digest(&digest))
+                {
+                    self.state = Ready;
+                }
+                Ok(self.state)
+            }
+            (WaitingReady, ReadySignal::ProviderMarker { digest }) => {
+                if self
+                    .marker_digest
+                    .as_deref()
+                    .is_some_and(|expected| expected == bounded_digest(&digest))
+                {
+                    self.state = Ready;
+                    Ok(Ready)
+                } else {
+                    Err(HandshakeError::InvalidTransition)
+                }
+            }
+            (Ready, ReadySignal::PromptOutput { .. }) => {
+                self.state = PromptSent;
+                Ok(PromptSent)
+            }
+            (Ready, ReadySignal::ProviderMarker { .. }) => Err(HandshakeError::DuplicateReady),
+            (Spawned, ReadySignal::PromptOutput { .. })
+            | (WaitingReady, ReadySignal::PromptOutput { .. }) => {
+                Err(HandshakeError::InvalidTransition)
+            }
+            (TimedOut, _) => Err(HandshakeError::TimedOut),
+            (Failed, _) => Err(HandshakeError::Failed),
+            (PromptSent, _) => Err(HandshakeError::InvalidTransition),
+            _ => Err(HandshakeError::InvalidTransition),
+        }
+    }
+    pub fn fail(&mut self) -> Result<LaunchHandshakeState, HandshakeError> {
+        if matches!(
+            self.state,
+            LaunchHandshakeState::TimedOut
+                | LaunchHandshakeState::PromptSent
+                | LaunchHandshakeState::Failed
+        ) {
+            return Err(HandshakeError::InvalidTransition);
+        }
+        self.state = LaunchHandshakeState::Failed;
+        Ok(self.state)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadyPlanMode {
+    NativePrompt,
+    PtyStdin,
+    CliArg,
+    Disabled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadyPlan {
+    pub mode: ReadyPlanMode,
+    pub timeout_ms: Option<u64>,
+    pub blocked: bool,
+    pub warning: bool,
+}
+
+pub fn ready_plan(
+    capabilities: &AgentCapabilities,
+    delivery: &PromptDelivery,
+    timeout_ms: Option<u64>,
+) -> ReadyPlan {
+    let mode = match delivery {
+        PromptDelivery::ProviderCli if capabilities.supports_cli_prompt => {
+            ReadyPlanMode::NativePrompt
+        }
+        PromptDelivery::CliArg { .. } if capabilities.supports_cli_prompt => ReadyPlanMode::CliArg,
+        PromptDelivery::Disabled => ReadyPlanMode::Disabled,
+        _ => ReadyPlanMode::PtyStdin,
+    };
+    let missing = matches!(mode, ReadyPlanMode::PtyStdin) && timeout_ms.is_none();
+    ReadyPlan {
+        mode,
+        timeout_ms,
+        blocked: matches!(mode, ReadyPlanMode::PtyStdin) && timeout_ms == Some(0),
+        warning: missing,
+    }
+}
+
+fn bounded_digest(value: &str) -> String {
+    let mut hash = 0xcbf29ce484222325_u64;
+    hash_bytes(&mut hash, value.as_bytes());
+    format!("fnv1a:{hash:016x}")
+}
