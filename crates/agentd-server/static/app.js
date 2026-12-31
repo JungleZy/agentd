@@ -111,6 +111,19 @@
     botMemoryNoteLoading: false,
     botMemoryNoteError: '',
     botMemoryNoteRequest: 0,
+    mcpConfig: null,
+    mcpConfigHostId: null,
+    mcpConfigProjectId: null,
+    mcpConfigRunId: null,
+    mcpConfigLoading: false,
+    mcpConfigError: '',
+    mcpConfigRequest: 0,
+    commandPaletteOpen: false,
+    commandPaletteQuery: '',
+    commandPaletteSelected: 0,
+    commandPaletteItems: [],
+    taskRetryPending: false,
+    noticeLockUntil: 0,
   };
 
   function defaultHost() {
@@ -218,6 +231,8 @@
   }
 
   function showNotice(message, error = false) {
+    if (!message && Number(state.noticeLockUntil || 0) > Date.now()) return;
+    state.noticeLockUntil = 0;
     const notice = $('notice');
     notice.hidden = !message;
     notice.textContent = message || '';
@@ -408,6 +423,7 @@
     state.mergeEvaluationLoading = {};
     state.mergePolicySelections = {};
     state.mergeEvaluationRequest = Number(state.mergeEvaluationRequest || 0) + 1;
+    clearMcpConfigState();
     clearBotMemoryState();
     renderProjectTools();
     renderProjectMessages();
@@ -446,6 +462,316 @@
       state.botMemoryNoteRequest = Number(state.botMemoryNoteRequest || 0) + 1;
     }
     renderBotMemoryPanel();
+  }
+
+  function clearMcpConfigState() {
+    state.mcpConfig = null;
+    state.mcpConfigHostId = null;
+    state.mcpConfigProjectId = null;
+    state.mcpConfigRunId = null;
+    state.mcpConfigLoading = false;
+    state.mcpConfigError = '';
+    state.mcpConfigRequest = Number(state.mcpConfigRequest || 0) + 1;
+    renderMcpConfig();
+  }
+
+  function mcpConfigIsCurrent(host, project, runId, requestId = state.mcpConfigRequest) {
+    return state.mcpConfigRequest === requestId
+      && state.mcpConfigHostId === host?.id
+      && state.mcpConfigProjectId === project?.id
+      && state.mcpConfigRunId === runId
+      && activeHost()?.id === host?.id
+      && selectedProject()?.id === project?.id;
+  }
+
+  function runMcpConfigErrorMessage(error) {
+    if (error?.status === 401) return '无法读取 MCP 配置：当前 Host 凭据无效或已过期。';
+    if (error?.status === 403) return '无法读取 MCP 配置：当前凭据缺少 run:control 权限。';
+    return error?.message || '未知错误';
+  }
+
+  function renderMcpConfig() {
+    const dialog = $('mcp-config-dialog');
+    const stateElement = $('mcp-config-state');
+    const details = $('mcp-config-details');
+    const config = state.mcpConfig;
+    if (!dialog || !stateElement || !details) return;
+    const host = activeHost();
+    const project = selectedProject();
+    const scoped = state.mcpConfigHostId === host?.id && state.mcpConfigProjectId === project?.id;
+    const visible = Boolean(config && scoped);
+    const hasContext = Boolean(scoped && state.mcpConfigRunId);
+    if (!hasContext && !state.mcpConfigLoading && dialog.open) dialog.close();
+    stateElement.className = `mcp-config-state${state.mcpConfigError ? ' error' : ''}`;
+    stateElement.textContent = state.mcpConfigLoading
+      ? '正在读取这个 Run 的专属 MCP 配置…'
+      : state.mcpConfigError
+        ? `加载失败：${state.mcpConfigError}`
+        : visible
+          ? '配置可安全复制给当前 Run 使用的 Agent CLI。'
+          : '选择 Run 后加载配置。';
+    details.hidden = !visible;
+    const copyJson = $('mcp-config-copy-json');
+    const copyCommand = $('mcp-config-copy-command');
+    if (!visible) {
+      ['mcp-config-run', 'mcp-config-role', 'mcp-config-scopes', 'mcp-config-command', 'mcp-config-args'].forEach((id) => {
+        const element = $(id);
+        if (element) element.textContent = '';
+      });
+    } else {
+      const formatter = chatStateApi();
+      const normalized = formatter.normalizeRunMcpConfig ? formatter.normalizeRunMcpConfig(config) : config;
+      $('mcp-config-run').textContent = normalized.runId || state.mcpConfigRunId || '';
+      $('mcp-config-role').textContent = normalized.role || '未声明';
+      $('mcp-config-scopes').textContent = formatter.formatRunMcpScopeSummary
+        ? formatter.formatRunMcpScopeSummary(config)
+        : '未声明';
+      $('mcp-config-command').textContent = formatter.formatRunMcpCommand
+        ? formatter.formatRunMcpCommand(config)
+        : [normalized.command, ...(normalized.args || [])].join(' ');
+      $('mcp-config-args').textContent = JSON.stringify(normalized.args || [], null, 2);
+    }
+    const disabled = !visible || state.mcpConfigLoading;
+    if (copyJson) copyJson.disabled = disabled;
+    if (copyCommand) copyCommand.disabled = disabled;
+  }
+
+  async function copyPlainText(value) {
+    const text = String(value ?? '');
+    if (!text) return false;
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.select();
+    const copied = document.execCommand?.('copy') || false;
+    textarea.remove();
+    return copied;
+  }
+
+  async function copyMcpConfig(kind) {
+    const config = state.mcpConfig;
+    if (!config) return;
+    const formatter = chatStateApi();
+    const value = kind === 'json'
+      ? (formatter.formatRunMcpJson ? formatter.formatRunMcpJson(config) : JSON.stringify(config, null, 2))
+      : (formatter.formatRunMcpCommand ? formatter.formatRunMcpCommand(config) : [config.command, ...(config.args || [])].join(' '));
+    try {
+      const copied = await copyPlainText(value);
+      showNotice(copied ? (kind === 'json' ? 'MCP JSON 已复制' : 'MCP 命令已复制') : '当前浏览器不支持复制，请手动选择文本。', !copied);
+    } catch (error) {
+      showNotice(`复制失败：${error?.message || '未知错误'}`, true);
+    }
+  }
+
+  async function loadRunMcpConfig(runId) {
+    const host = activeHost();
+    const project = selectedProject();
+    const run = (state.data?.runs || []).find((item) => item.id === runId && item.project_id === project?.id);
+    const dialog = $('mcp-config-dialog');
+    if (!host || !project || !run) return showNotice('找不到这个 Run。', true);
+    if (!hasGrantedScope('run:control')) {
+      state.mcpConfig = null;
+      state.mcpConfigHostId = host.id;
+      state.mcpConfigProjectId = project.id;
+      state.mcpConfigRunId = runId;
+      state.mcpConfigLoading = false;
+      state.mcpConfigError = '当前凭据缺少 run:control 权限。';
+      renderMcpConfig();
+      if (dialog && !dialog.open) dialog.showModal();
+      return;
+    }
+    const requestId = Number(state.mcpConfigRequest || 0) + 1;
+    state.mcpConfigRequest = requestId;
+    state.mcpConfigHostId = host.id;
+    state.mcpConfigProjectId = project.id;
+    state.mcpConfigRunId = runId;
+    state.mcpConfig = null;
+    state.mcpConfigLoading = true;
+    state.mcpConfigError = '';
+    if (dialog && !dialog.open) dialog.showModal();
+    renderMcpConfig();
+    try {
+      const response = await request(host, `/runs/${encodeURIComponent(runId)}/mcp-config`);
+      if (!mcpConfigIsCurrent(host, project, runId, requestId)) return;
+      state.mcpConfig = response;
+      state.mcpConfigError = '';
+    } catch (error) {
+      if (!mcpConfigIsCurrent(host, project, runId, requestId)) return;
+      state.mcpConfig = null;
+      state.mcpConfigError = runMcpConfigErrorMessage(error);
+    } finally {
+      if (mcpConfigIsCurrent(host, project, runId, requestId)) {
+        state.mcpConfigLoading = false;
+        renderMcpConfig();
+      }
+    }
+  }
+
+  function scrollToElement(element) {
+    if (!element) return;
+    element.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+  }
+
+  function commandPaletteItemsForCurrentHost() {
+    const items = [];
+    const projects = Array.isArray(state.data?.projects) ? state.data.projects : [];
+    const bots = Array.isArray(state.data?.bots) ? state.data.bots : [];
+    const tasks = Array.isArray(state.data?.tasks) ? state.data.tasks : [];
+    projects.forEach((project) => items.push({
+      label: `项目 · ${String(project.name || project.id)}`,
+      detail: String(project.root_path || ''),
+      category: '项目',
+      searchText: `${project.name || ''} ${project.root_path || ''} ${project.id || ''}`,
+      run: () => selectProject(project.id),
+    }));
+    bots.forEach((bot) => items.push({
+      label: `Bot · ${String(bot.name || bot.id)} · 灵魂与记忆`,
+      detail: `${String(bot.role || '未声明')} · ${String(bot.agent_kind || '')}`,
+      category: 'Bot',
+      searchText: `${bot.name || ''} ${bot.role || ''} ${bot.agent_kind || ''} 灵魂 记忆 memory soul`,
+      run: () => {
+        selectProject(bot.project_id);
+        openBotMemory(bot.id);
+      },
+    }));
+    tasks.forEach((task) => items.push({
+      label: `任务 · ${String(task.title || task.id)}`,
+      detail: String(task.status || ''),
+      category: '任务',
+      searchText: `${task.title || ''} ${task.description || ''} ${task.status || ''} ${task.id || ''}`,
+      run: () => {
+        selectProject(task.project_id);
+        const row = [...document.querySelectorAll('[data-task-id]')].find((element) => element.dataset.taskId === task.id);
+        scrollToElement(row);
+      },
+    }));
+    const panels = [
+      ['适配器探测', 'adapter-panel', '适配器 adapter probe'],
+      ['群聊', 'project-messages-list', '群聊 项目消息 message chat'],
+      ['文件浏览器', 'files-panel', '文件浏览器 files file browser'],
+      ['Worktree Diff', 'worktree-diff-panel', 'worktree diff 代码审阅'],
+    ];
+    panels.forEach(([label, target, searchText]) => items.push({
+      label,
+      detail: '常用面板',
+      category: '面板',
+      searchText,
+      run: () => {
+        const element = $(target);
+        if (label === '适配器探测' && element) loadAdapterProbe(false);
+        if (label === 'Worktree Diff' && element?.hidden) showNotice('请先从 Worktree 列表选择一个 Diff。', true);
+        scrollToElement(element);
+      },
+    }));
+    return items;
+  }
+
+  function renderCommandPalette() {
+    const dialog = $('command-palette-dialog');
+    const input = $('command-palette-input');
+    const list = $('command-palette-list');
+    if (!dialog || !input || !list) return;
+    if (!state.commandPaletteOpen) {
+      if (dialog.open) dialog.close();
+      return;
+    }
+    const formatter = chatStateApi().filterCommandPaletteItems;
+    const allItems = commandPaletteItemsForCurrentHost();
+    const items = formatter ? formatter(allItems, state.commandPaletteQuery) : allItems;
+    state.commandPaletteItems = items;
+    if (state.commandPaletteSelected >= items.length) state.commandPaletteSelected = Math.max(0, items.length - 1);
+    if (input.value !== state.commandPaletteQuery) input.value = state.commandPaletteQuery;
+    clearElement(list);
+    if (!items.length) {
+      const empty = document.createElement('p');
+      empty.className = 'command-palette-empty';
+      empty.textContent = '没有匹配的命令。';
+      list.appendChild(empty);
+      return;
+    }
+    items.forEach((item, index) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'command-palette-item';
+      button.setAttribute('role', 'option');
+      button.setAttribute('aria-selected', String(index === state.commandPaletteSelected));
+      const content = document.createElement('span');
+      const label = document.createElement('strong');
+      label.textContent = String(item.label || '未命名命令');
+      const detail = document.createElement('small');
+      detail.textContent = String(item.detail || '');
+      content.append(label, detail);
+      const category = document.createElement('span');
+      category.textContent = String(item.category || '');
+      button.append(content, category);
+      button.addEventListener('mouseenter', () => {
+        state.commandPaletteSelected = index;
+        renderCommandPalette();
+      });
+      button.addEventListener('click', () => executeCommandPalette(index));
+      list.appendChild(button);
+    });
+    const selected = list.querySelector('[aria-selected="true"]');
+    selected?.scrollIntoView?.({ block: 'nearest' });
+  }
+
+  function openCommandPalette() {
+    const dialog = $('command-palette-dialog');
+    if (!dialog) return;
+    state.commandPaletteOpen = true;
+    state.commandPaletteQuery = '';
+    state.commandPaletteSelected = 0;
+    if (!dialog.open) dialog.showModal();
+    renderCommandPalette();
+    $('command-palette-input')?.focus();
+  }
+
+  function closeCommandPalette() {
+    state.commandPaletteOpen = false;
+    state.commandPaletteQuery = '';
+    state.commandPaletteSelected = 0;
+    state.commandPaletteItems = [];
+    renderCommandPalette();
+  }
+
+  function executeCommandPalette(index = state.commandPaletteSelected) {
+    const item = state.commandPaletteItems[index];
+    if (!item) return;
+    closeCommandPalette();
+    item.run?.();
+  }
+
+  function handleCommandPaletteKeydown(event) {
+    const shortcut = (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k';
+    if (shortcut) {
+      event.preventDefault();
+      if (state.commandPaletteOpen) closeCommandPalette();
+      else openCommandPalette();
+      return;
+    }
+    if (!state.commandPaletteOpen) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeCommandPalette();
+    } else if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      state.commandPaletteSelected = Math.min(state.commandPaletteSelected + 1, Math.max(0, state.commandPaletteItems.length - 1));
+      renderCommandPalette();
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      state.commandPaletteSelected = Math.max(0, state.commandPaletteSelected - 1);
+      renderCommandPalette();
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      executeCommandPalette();
+    }
   }
 
   function selectedBotForMemory() {
@@ -1418,6 +1744,7 @@
     $('workspace').hidden = projects.length === 0;
     if (project) renderWorkspace(project);
     saveState();
+    renderCommandPalette();
   }
 
   function selectProject(projectId) {
@@ -1720,7 +2047,10 @@
           : '暂无前置依赖';
     const workflowNext = { backlog: 'ready', ready: 'dispatching', running: 'review', review: 'completed', failed: 'ready', completed: 'archived' }[task.status];
     const deliveryNext = { none: 'proposed', proposed: 'approved', merge_failed: 'merging' }[task.delivery_status];
-    return `<article class="task-row" data-task-id="${taskId}"><div class="task-row-main"><strong>${escapeHtml(task.title)}</strong><small>${escapeHtml(task.description || '没有描述')} · ${bot ? `分配给 ${escapeHtml(bot.name)}` : '未分配'}</small><label class="task-assignee-field">Worker Bot<select id="task-assignee-${taskId}" data-task-assignee="${taskId}" ${taskWritable ? '' : 'disabled'}>${assigneeOptions}</select></label><div class="task-dependency-panel"><span class="task-dependency-summary">${escapeHtml(dependencyText)}</span><div class="task-dependency-controls"><select id="task-dependency-${taskId}" data-dependency-select="${taskId}" ${taskWritable ? '' : 'disabled'}>${dependencyOptions}</select><button class="button ghost small" type="button" data-action="add-dependency" data-id="${taskId}" ${taskWritable ? '' : 'disabled'}>添加依赖</button></div></div>${mergeEvaluationControls(task)}</div><div class="task-row-actions"><span class="task-status ${escapeHtml(task.status)}">${escapeHtml(task.status)}</span><span class="delivery-status ${escapeHtml(task.delivery_status)}">${escapeHtml(task.delivery_status)}</span>${workflowNext ? `<button class="button ghost small" data-action="task-status" data-id="${taskId}" data-next="${workflowNext}">${escapeHtml(workflowNext)}</button>` : ''}${deliveryNext ? `<button class="button ghost small" data-action="delivery-status" data-id="${taskId}" data-next="${deliveryNext}">${escapeHtml(deliveryNext)}</button>` : ''}</div></article>`;
+    const retryButton = task.status === 'failed'
+      ? `<button class="button ghost small retry-task-button" data-action="retry-task" data-id="${taskId}" ${taskWritable ? '' : 'disabled'}>重试（重置为 Ready）</button>`
+      : '';
+    return `<article class="task-row" data-task-id="${taskId}"><div class="task-row-main"><strong>${escapeHtml(task.title)}</strong><small>${escapeHtml(task.description || '没有描述')} · ${bot ? `分配给 ${escapeHtml(bot.name)}` : '未分配'}</small><label class="task-assignee-field">Worker Bot<select id="task-assignee-${taskId}" data-task-assignee="${taskId}" ${taskWritable ? '' : 'disabled'}>${assigneeOptions}</select></label><div class="task-dependency-panel"><span class="task-dependency-summary">${escapeHtml(dependencyText)}</span><div class="task-dependency-controls"><select id="task-dependency-${taskId}" data-dependency-select="${taskId}" ${taskWritable ? '' : 'disabled'}>${dependencyOptions}</select><button class="button ghost small" type="button" data-action="add-dependency" data-id="${taskId}" ${taskWritable ? '' : 'disabled'}>添加依赖</button></div></div>${mergeEvaluationControls(task)}</div><div class="task-row-actions"><span class="task-status ${escapeHtml(task.status)}">${escapeHtml(task.status)}</span><span class="delivery-status ${escapeHtml(task.delivery_status)}">${escapeHtml(task.delivery_status)}</span>${retryButton}${workflowNext ? `<button class="button ghost small" data-action="task-status" data-id="${taskId}" data-next="${workflowNext}">${escapeHtml(workflowNext)}</button>` : ''}${deliveryNext ? `<button class="button ghost small" data-action="delivery-status" data-id="${taskId}" data-next="${deliveryNext}">${escapeHtml(deliveryNext)}</button>` : ''}</div></article>`;
   }
 
   function renderTaskList(project = selectedProject(), tasks = projectTasks(project)) {
@@ -1974,6 +2304,12 @@
     element.innerHTML = `<strong>${runLabel} 启动提示</strong><ul>${state.launchWarnings.map((warning) => `<li>${escapeHtml(warning)}</li>`).join('')}</ul>`;
   }
 
+  function renderTerminalMcpButton(runId = $('terminal-run-select')?.value || '') {
+    const button = $('terminal-mcp-button');
+    if (!button) return;
+    button.disabled = !runId || !hasGrantedScope('run:control');
+  }
+
   function renderRuns(project, tasks, bots) {
     const runs = (state.data.runs || []).filter((run) => run.project_id === project.id);
     $('run-task').innerHTML = tasks.length ? tasks.map((task) => `<option value="${escapeHtml(task.id)}">${escapeHtml(task.title)}</option>`).join('') : '<option value="">先创建任务</option>';
@@ -1993,9 +2329,11 @@
       const canRestart = ['completed', 'failed', 'cancelled'].includes(run.status);
       const unread = Number(state.data?.unread_counts?.[run.id] || 0);
       const recoveryReason = runRecoveryReason(run.id);
-      return `<article class="task-row" data-run-id="${escapeHtml(run.id)}"><div class="task-row-main"><strong>${escapeHtml(task?.title || run.task_id)}</strong><small>${escapeHtml(bot?.name || run.bot_id)} · ${escapeHtml(run.agent_kind)}${run.worktree_path ? ` · ${escapeHtml(run.worktree_path)}` : ''}</small></div><div class="task-row-actions"><span class="task-status ${escapeHtml(run.status)}">${escapeHtml(run.status)}</span>${recoveryReason ? `<span class="run-recovery" title="${escapeHtml(recoveryReason)}">${escapeHtml(recoveryReason)}</span>` : ''}${unread ? `<span class="run-unread" title="未读 Agent 消息">未读 ${unread}</span>` : ''}${run.process_id ? `<button class="button ghost small" data-action="terminal-run" data-id="${escapeHtml(run.id)}">终端</button><button class="button ghost small" data-action="run-log" data-id="${escapeHtml(run.id)}">日志</button>` : ''}${canStart ? `<button class="button ghost small" data-action="start-run" data-id="${escapeHtml(run.id)}">启动</button>` : ''}${canStop ? `<button class="button ghost small" data-action="stop-run" data-id="${escapeHtml(run.id)}">停止</button>` : ''}${canRestart ? `<button class="button ghost small" data-action="restart-run" data-id="${escapeHtml(run.id)}">重启</button>` : ''}</div></article>`;
+      const canViewMcp = hasGrantedScope('run:control');
+      return `<article class="task-row" data-run-id="${escapeHtml(run.id)}"><div class="task-row-main"><strong>${escapeHtml(task?.title || run.task_id)}</strong><small>${escapeHtml(bot?.name || run.bot_id)} · ${escapeHtml(run.agent_kind)}${run.worktree_path ? ` · ${escapeHtml(run.worktree_path)}` : ''}</small></div><div class="task-row-actions"><span class="task-status ${escapeHtml(run.status)}">${escapeHtml(run.status)}</span>${recoveryReason ? `<span class="run-recovery" title="${escapeHtml(recoveryReason)}">${escapeHtml(recoveryReason)}</span>` : ''}${unread ? `<span class="run-unread" title="未读 Agent 消息">未读 ${unread}</span>` : ''}<button class="button ghost small" data-action="mcp-config" data-id="${escapeHtml(run.id)}" ${canViewMcp ? '' : 'disabled'}>MCP 配置</button>${run.process_id ? `<button class="button ghost small" data-action="terminal-run" data-id="${escapeHtml(run.id)}">终端</button><button class="button ghost small" data-action="run-log" data-id="${escapeHtml(run.id)}">日志</button>` : ''}${canStart ? `<button class="button ghost small" data-action="start-run" data-id="${escapeHtml(run.id)}">启动</button>` : ''}${canStop ? `<button class="button ghost small" data-action="stop-run" data-id="${escapeHtml(run.id)}">停止</button>` : ''}${canRestart ? `<button class="button ghost small" data-action="restart-run" data-id="${escapeHtml(run.id)}">重启</button>` : ''}</div></article>`;
     }).join('') : '<p class="no-data">还没有 Run。</p>';
     renderRunLaunchWarnings();
+    renderTerminalMcpButton(terminalSelect.value);
   }
 
   function renderArtifacts(project, tasks) {
@@ -2097,6 +2435,8 @@
     renderProjectTools();
     renderWorktreeDiff();
     renderBotMemoryPanel();
+    renderMcpConfig();
+    renderCommandPalette();
     await loadHost();
   }
 
@@ -2133,6 +2473,8 @@
       renderProjectTools();
       renderWorktreeDiff();
       renderBotMemoryPanel();
+      renderMcpConfig();
+      renderCommandPalette();
     }
     saveState();
     renderHosts();
@@ -2725,10 +3067,11 @@
   }
 
   function scheduleSnapshotRefresh() {
+    if (state.taskRetryPending) return;
     if (state.refreshTimer) return;
     state.refreshTimer = window.setTimeout(() => {
       state.refreshTimer = null;
-      if (!state.loading) loadHost();
+      if (!state.loading && !state.taskRetryPending) loadHost();
     }, 250);
   }
 
@@ -2739,6 +3082,39 @@
       await request(activeHost(), `/tasks/${id}/${delivery ? 'delivery' : 'transition'}`, { method: 'POST', body: JSON.stringify({ expected_version: task.version, [delivery ? 'status' : 'status']: next }) });
       await loadHost();
     } catch (error) { showNotice(error.message, true); }
+  }
+
+  async function retryTask(id) {
+    const task = state.data?.tasks?.find((item) => item.id === id);
+    const host = activeHost();
+    const project = selectedProject();
+    if (!task || !host || task.status !== 'failed') return;
+    if (!hasGrantedScope('task:write')) {
+      showNotice('任务重试需要 task:write 权限。', true);
+      return;
+    }
+    state.taskRetryPending = true;
+    try {
+      const response = await request(host, `/tasks/${encodeURIComponent(id)}/retry`, {
+        method: 'POST',
+        body: JSON.stringify({ expected_version: task.version }),
+      });
+      const currentScope = activeHost()?.id === host.id && selectedProject()?.id === project?.id;
+      if (currentScope && response?.task && Array.isArray(state.data?.tasks)) {
+        state.data.tasks = state.data.tasks.map((item) => item.id === id ? response.task : item);
+        renderTaskList(project, projectTasks(project));
+      }
+      state.noticeLockUntil = Date.now() + 5000;
+      showNotice('任务已重置为 ready');
+    } catch (error) {
+      if (error?.status === 409) {
+        showNotice('任务版本冲突，请刷新任务列表后重试。', true);
+        return;
+      }
+      showNotice(`任务重试失败：${error?.message || '未知错误'}`, true);
+    } finally {
+      state.taskRetryPending = false;
+    }
   }
 
   async function evaluateDelivery(id) {
@@ -2881,6 +3257,19 @@
     $('new-run-button').addEventListener('click', () => { $('run-form').hidden = false; });
     $('cancel-run-button').addEventListener('click', () => { $('run-form').reset(); $('run-form').hidden = true; });
     $('run-form').addEventListener('submit', createRun);
+    $('mcp-config-copy-json').addEventListener('click', () => copyMcpConfig('json'));
+    $('mcp-config-copy-command').addEventListener('click', () => copyMcpConfig('command'));
+    $('command-palette-close-button').addEventListener('click', closeCommandPalette);
+    $('command-palette-dialog').addEventListener('cancel', (event) => {
+      event.preventDefault();
+      closeCommandPalette();
+    });
+    $('command-palette-input').addEventListener('input', (event) => {
+      state.commandPaletteQuery = event.target.value;
+      state.commandPaletteSelected = 0;
+      renderCommandPalette();
+    });
+    document.addEventListener('keydown', handleCommandPaletteKeydown);
     $('artifact-form').addEventListener('submit', uploadArtifact);
     $('file-new-button').addEventListener('click', createProjectFile);
     $('directory-new-button').addEventListener('click', createProjectDirectory);
@@ -2916,6 +3305,7 @@
       if (!button) return;
       if (button.dataset.action === 'evaluate-delivery') evaluateDelivery(button.dataset.id);
       else if (button.dataset.action === 'add-dependency') addTaskDependency(button.dataset.id);
+      else if (button.dataset.action === 'retry-task') retryTask(button.dataset.id);
       else transitionTask(button.dataset.id, button.dataset.next, button.dataset.action === 'delivery-status');
     });
     $('tasks-list').addEventListener('change', (event) => {
@@ -2925,7 +3315,7 @@
     $('worktrees-list').addEventListener('click', (event) => { const button = event.target.closest('[data-action]'); if (!button) return; if (button.dataset.action === 'worktree-status') inspectWorktree(button.dataset.id); if (button.dataset.action === 'worktree-diff') loadWorktreeDiff(button.dataset.id); if (button.dataset.action === 'cleanup-worktree') cleanupWorktree(button.dataset.id, button.dataset.force === 'true'); });
     $('worktree-diff-refresh-button').addEventListener('click', refreshWorktreeDiff);
     $('worktree-diff-close-button').addEventListener('click', clearWorktreeDiff);
-    $('runs-list').addEventListener('click', (event) => { const button = event.target.closest('[data-action]'); if (!button) return; if (button.dataset.action === 'start-run') startRun(button.dataset.id); if (button.dataset.action === 'stop-run') stopRun(button.dataset.id); if (button.dataset.action === 'restart-run') restartRun(button.dataset.id); if (button.dataset.action === 'run-log') loadRunLog(button.dataset.id); });
+    $('runs-list').addEventListener('click', (event) => { const button = event.target.closest('[data-action]'); if (!button) return; if (button.dataset.action === 'mcp-config') loadRunMcpConfig(button.dataset.id); if (button.dataset.action === 'start-run') startRun(button.dataset.id); if (button.dataset.action === 'stop-run') stopRun(button.dataset.id); if (button.dataset.action === 'restart-run') restartRun(button.dataset.id); if (button.dataset.action === 'run-log') loadRunLog(button.dataset.id); });
     $('artifacts-list').addEventListener('click', (event) => { const button = event.target.closest('[data-action]'); if (!button) return; if (button.dataset.action === 'download-artifact') downloadArtifact(button.dataset.id); if (button.dataset.action === 'import-artifact') importArtifact(button.dataset.id); if (button.dataset.action === 'delete-artifact') deleteArtifact(button.dataset.id); });
     $('terminal-connect-button').addEventListener('click', () => connectTerminal());
     $('terminal-log-button').addEventListener('click', () => loadRunLog());
@@ -2949,7 +3339,8 @@
         $('terminal-input-form').requestSubmit();
       }
     });
-    $('terminal-run-select').addEventListener('change', (event) => { if (event.target.value) connectTerminal(event.target.value); });
+    $('terminal-run-select').addEventListener('change', (event) => { renderTerminalMcpButton(event.target.value); if (event.target.value) connectTerminal(event.target.value); });
+    $('terminal-mcp-button').addEventListener('click', () => loadRunMcpConfig($('terminal-run-select').value));
     $('runs-list').addEventListener('click', (event) => { const button = event.target.closest('[data-action="terminal-run"]'); if (button) { $('terminal-run-select').value = button.dataset.id; connectTerminal(button.dataset.id); } });
     $('event-filter').addEventListener('input', renderEvents);
     document.querySelectorAll('.rail-item').forEach((item) => item.addEventListener('click', () => {

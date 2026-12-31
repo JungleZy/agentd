@@ -310,6 +310,15 @@ def main():
         run_id = http_json(f"{base}/api/v1/projects/{project_id}/runs", "POST", {
             "task_id": task["id"], "bot_id": bot_id,
         }, token)[1]["run"]["id"]
+        failed_task = http_json(f"{base}/api/v1/projects/{project_id}/tasks", "POST", {
+            "title": "失败任务一键重试浏览器测试",
+            "description": "任务进入 failed 后通过 Web UI 重置为 ready",
+            "assignee_bot_id": bot_id,
+        }, token)[1]["task"]
+        for next_status in ("ready", "dispatching", "failed"):
+            failed_task = http_json(f"{base}/api/v1/tasks/{failed_task['id']}/transition", "POST", {
+                "expected_version": failed_task["version"], "status": next_status,
+            }, token)[1]["task"]
         dependency_prerequisite = http_json(f"{base}/api/v1/projects/{project_id}/tasks", "POST", {
             "title": "Dependency prerequisite browser test",
             "description": "task used as a dependency source",
@@ -381,6 +390,53 @@ def main():
         wait_for(
             lambda: "seed project group message" in (devtools.evaluate("document.querySelector('#project-messages-list').textContent") or ""),
             description="project group message rendered in Web UI",
+        )
+        failed_task_id_json = json.dumps(failed_task["id"])
+        wait_for(
+            lambda: "失败任务一键重试浏览器测试" in (devtools.evaluate("document.querySelector('#tasks-list').textContent") or ""),
+            description="failed task rendered in Web UI",
+        )
+        devtools.evaluate(f"document.querySelector('[data-action=\\\"retry-task\\\"][data-id={failed_task_id_json}]')?.click()")
+        wait_for(
+            lambda: next(
+                (item for item in http_json(f"{base}/api/v1/snapshot", token=token)[1]["tasks"] if item["id"] == failed_task["id"]),
+                {},
+            ).get("status") == "ready",
+            description="failed task retry returns task to ready",
+        )
+        wait_for(
+            lambda: "任务已重置为 ready" in (devtools.evaluate("document.querySelector('#notice').textContent") or ""),
+            description="failed task retry notice rendered",
+        )
+        run_id_json = json.dumps(run_id)
+        devtools.evaluate(f"document.querySelector('[data-action=\\\"mcp-config\\\"][data-id={run_id_json}]')?.click()")
+        wait_for(
+            lambda: devtools.evaluate("document.querySelector('#mcp-config-dialog').open")
+            and devtools.evaluate("document.querySelector('#mcp-config-command').textContent") == "agentd mcp --project-id " + project_id + " --role worker --bot-id " + bot_id + " --scope project:read project:write task:write run:control",
+            description="Run MCP config rendered in Web UI",
+        )
+        assert devtools.evaluate("document.querySelector('#mcp-config-role').textContent") == "worker"
+        assert "project:read" in (devtools.evaluate("document.querySelector('#mcp-config-scopes').textContent") or "")
+        devtools.evaluate("document.querySelector('#mcp-config-close-button').click()")
+        wait_for(
+            lambda: not bool(devtools.evaluate("document.querySelector('#mcp-config-dialog').open")),
+            description="Run MCP config dialog closes",
+        )
+        devtools.evaluate("document.dispatchEvent(new KeyboardEvent('keydown', {key: 'k', ctrlKey: true, bubbles: true}))")
+        wait_for(
+            lambda: devtools.evaluate("document.querySelector('#command-palette-dialog').open")
+            and "Browser E2E" in (devtools.evaluate("document.querySelector('#command-palette-list').textContent") or ""),
+            description="Ctrl+K command palette opens with current Host projects",
+        )
+        devtools.evaluate("const input = document.querySelector('#command-palette-input'); input.value = '群聊'; input.dispatchEvent(new Event('input', {bubbles: true}))")
+        wait_for(
+            lambda: "群聊" in (devtools.evaluate("document.querySelector('#command-palette-list').textContent") or ""),
+            description="command palette fuzzy search finds group chat panel",
+        )
+        devtools.evaluate("document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}))")
+        wait_for(
+            lambda: not bool(devtools.evaluate("document.querySelector('#command-palette-dialog').open")),
+            description="command palette Enter executes selected panel",
         )
         devtools.evaluate("document.querySelector('#project-message-body').value = 'browser project group message'; document.querySelector('#project-message-form').requestSubmit()")
         wait_for(
