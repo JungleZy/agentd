@@ -19,6 +19,7 @@ use uuid::Uuid;
 mod artifacts;
 mod auth;
 mod bot_memory;
+mod bot_memory_proposals;
 mod bots;
 mod database;
 mod decisions;
@@ -35,6 +36,7 @@ mod tasks;
 mod worktrees;
 pub use decisions::{HumanDecision, HumanDecisionStatus};
 pub use deliveries::{MessageDelivery, MessageDeliveryStatus};
+pub use bot_memory_proposals::{MemoryProposal, MemoryProposalInput, MemoryProposalState};
 
 pub use auth::{AuthClient, PairingGrant};
 pub use events::{EventPage, Snapshot, SnapshotBot, EVENT_PAGE_SIZE, EVENT_REPLAY_WINDOW};

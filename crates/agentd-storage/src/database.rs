@@ -96,6 +96,16 @@ impl Database {
                 UNIQUE(bot_id, topic)
             );
 
+            CREATE TABLE IF NOT EXISTS memory_proposals (
+                id TEXT PRIMARY KEY NOT NULL, host_id TEXT, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL, run_id TEXT REFERENCES bot_runs(id) ON DELETE SET NULL,
+                bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE, summary TEXT NOT NULL, content TEXT NOT NULL,
+                source_start INTEGER, source_end INTEGER, source_marker TEXT, content_hash TEXT NOT NULL,
+                state TEXT NOT NULL, request_id TEXT NOT NULL UNIQUE, version INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS memory_proposals_project_idx ON memory_proposals(project_id);
+
             CREATE TABLE IF NOT EXISTS tasks (
                 id TEXT PRIMARY KEY NOT NULL,
                 project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
