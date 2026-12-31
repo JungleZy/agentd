@@ -44,7 +44,7 @@ impl Database {
     }
 
     fn migrate(&self) -> Result<(), StorageError> {
-        let connection = self.lock();
+        let mut connection = self.lock();
         connection.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS projects (
@@ -97,7 +97,7 @@ impl Database {
             );
 
             CREATE TABLE IF NOT EXISTS memory_proposals (
-                id TEXT PRIMARY KEY NOT NULL, host_id TEXT, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                id TEXT PRIMARY KEY NOT NULL, host_id TEXT NOT NULL REFERENCES host_meta(id) ON DELETE RESTRICT CHECK (trim(host_id) <> ''), project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
                 task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL, run_id TEXT REFERENCES bot_runs(id) ON DELETE SET NULL,
                 bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE, summary TEXT NOT NULL, content TEXT NOT NULL,
                 source_start INTEGER, source_end INTEGER, source_marker TEXT, content_hash TEXT NOT NULL,
@@ -323,10 +323,14 @@ impl Database {
         ensure_task_columns(&connection)?;
         ensure_bot_columns(&connection)?;
         ensure_message_columns(&connection)?;
+        migrate_memory_proposals(&mut connection)?;
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS messages_run_id_idx ON messages(run_id);\n             CREATE UNIQUE INDEX IF NOT EXISTS messages_run_source_idx
                 ON messages(run_id, source_sequence)
-                WHERE run_id IS NOT NULL AND source_sequence IS NOT NULL;",
+                WHERE run_id IS NOT NULL AND source_sequence IS NOT NULL;\n             ",
+        )?;
+        connection.execute_batch(
+            "CREATE INDEX IF NOT EXISTS memory_proposals_project_idx ON memory_proposals(project_id);",
         )?;
         Ok(())
     }
@@ -356,6 +360,152 @@ impl Database {
         )?;
         Ok(())
     }
+}
+
+const MEMORY_PROPOSAL_HOST_MIGRATION_ERROR: &str =
+    "memory proposal host migration requires an unambiguous host";
+
+fn migrate_memory_proposals(connection: &mut Connection) -> Result<(), StorageError> {
+    let mut columns = connection.prepare("PRAGMA table_info(memory_proposals)")?;
+    let column_info = columns
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(1)?, row.get::<_, i64>(3)? != 0))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(columns);
+
+    let has_host_id = column_info.iter().any(|(name, _)| name == "host_id");
+    let host_id_is_not_null = column_info
+        .iter()
+        .find(|(name, _)| name == "host_id")
+        .map(|(_, not_null)| *not_null)
+        .unwrap_or(false);
+    let host_fk_count: i64 = connection.query_row(
+        "SELECT count(*) FROM pragma_foreign_key_list('memory_proposals')
+         WHERE \"table\" = 'host_meta' AND \"from\" = 'host_id'",
+        [],
+        |row| row.get(0),
+    )?;
+    let table_sql: String = connection
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memory_proposals'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or_default();
+    let has_host_check = table_sql
+        .to_ascii_lowercase()
+        .contains("check (trim(host_id) <> '')");
+
+    let host_ids = {
+        let mut statement = connection.prepare("SELECT id FROM host_meta ORDER BY rowid")?;
+        let ids = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        ids
+    };
+    if host_ids
+        .iter()
+        .any(|host_id| Uuid::parse_str(host_id).is_err())
+    {
+        return Err(StorageError::InvalidIdentifier(
+            MEMORY_PROPOSAL_HOST_MIGRATION_ERROR.into(),
+        ));
+    }
+
+    let null_host_count: i64 = if has_host_id {
+        connection.query_row(
+            "SELECT count(*) FROM memory_proposals WHERE host_id IS NULL OR trim(host_id) = ''",
+            [],
+            |row| row.get(0),
+        )?
+    } else {
+        connection.query_row("SELECT count(*) FROM memory_proposals", [], |row| {
+            row.get(0)
+        })?
+    };
+
+    let fallback_host = if null_host_count == 0 {
+        None
+    } else if host_ids.len() == 1 {
+        Some(host_ids[0].clone())
+    } else {
+        return Err(StorageError::InvalidIdentifier(
+            MEMORY_PROPOSAL_HOST_MIGRATION_ERROR.into(),
+        ));
+    };
+
+    if has_host_id {
+        let invalid_host_count: i64 = connection.query_row(
+            "SELECT count(*) FROM memory_proposals AS proposal
+             LEFT JOIN host_meta AS host ON host.id = trim(proposal.host_id)
+             WHERE proposal.host_id IS NOT NULL
+               AND trim(proposal.host_id) <> ''
+               AND host.id IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        if invalid_host_count != 0 {
+            return Err(StorageError::InvalidIdentifier(
+                MEMORY_PROPOSAL_HOST_MIGRATION_ERROR.into(),
+            ));
+        }
+    }
+
+    if host_id_is_not_null && null_host_count == 0 && host_fk_count != 0 && has_host_check {
+        return Ok(());
+    }
+
+    let fallback = fallback_host.unwrap_or_default();
+    let host_expression = if has_host_id {
+        "COALESCE(NULLIF(trim(host_id), ''), ?1)"
+    } else {
+        "?1"
+    };
+
+    let transaction = connection.transaction()?;
+    transaction.execute_batch(
+        "CREATE TABLE memory_proposals_host_scope_new (
+            id TEXT PRIMARY KEY NOT NULL,
+            host_id TEXT NOT NULL REFERENCES host_meta(id) ON DELETE RESTRICT CHECK (trim(host_id) <> ''),
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+            run_id TEXT REFERENCES bot_runs(id) ON DELETE SET NULL,
+            bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+            summary TEXT NOT NULL,
+            content TEXT NOT NULL,
+            source_start INTEGER,
+            source_end INTEGER,
+            source_marker TEXT,
+            content_hash TEXT NOT NULL,
+            state TEXT NOT NULL,
+            request_id TEXT NOT NULL UNIQUE,
+            version INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )",
+    )?;
+    transaction.execute(
+        &format!(
+            "INSERT INTO memory_proposals_host_scope_new
+             (id, host_id, project_id, task_id, run_id, bot_id, summary, content,
+              source_start, source_end, source_marker, content_hash, state, request_id,
+              version, created_at, updated_at)
+             SELECT id, {host_expression}, project_id, task_id, run_id, bot_id, summary, content,
+                    source_start, source_end, source_marker, content_hash, state, request_id,
+                    version, created_at, updated_at
+             FROM memory_proposals",
+        ),
+        [fallback],
+    )?;
+    transaction.execute_batch(
+        "DROP TABLE memory_proposals;
+         ALTER TABLE memory_proposals_host_scope_new RENAME TO memory_proposals;
+         CREATE INDEX memory_proposals_project_idx ON memory_proposals(project_id);",
+    )?;
+    transaction.commit()?;
+    Ok(())
 }
 
 fn ensure_project_columns(connection: &Connection) -> Result<(), StorageError> {
