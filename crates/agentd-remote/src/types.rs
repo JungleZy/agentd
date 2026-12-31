@@ -28,6 +28,61 @@ pub struct FileTransfer {
     pub expected_hash: Option<String>,
 }
 
+/// A Host-local secret reference accepted by `start-agent`.  This type carries
+/// only the lookup name and is safe to serialize over the remote API.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecretEnvBinding {
+    pub env_key: String,
+    pub secret_name: String,
+}
+
+/// Launch options shared by the remote start-agent and restart helpers.
+///
+/// The fields mirror the additive wire request.  `auto_attach_mcp` defaults to
+/// false so older callers never attach project MCP servers implicitly.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StartAgentRequest {
+    #[serde(default = "default_protocol")]
+    pub protocol: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_secret_refs: Vec<SecretEnvBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_attach_mcp: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn default_protocol() -> u32 {
+    PROTOCOL_VERSION
+}
+
+impl Default for StartAgentRequest {
+    fn default() -> Self {
+        Self {
+            protocol: PROTOCOL_VERSION,
+            command_override: None,
+            args: Vec::new(),
+            task_prompt: None,
+            env_secret_refs: Vec::new(),
+            model: None,
+            auto_attach_mcp: false,
+        }
+    }
+}
+
+/// Alias retained for code that names the payload after the adapter options.
+pub type AgentLaunchRequest = StartAgentRequest;
+
 #[derive(Debug, Error)]
 pub enum RemoteError {
     #[error("invitation URL is invalid")]

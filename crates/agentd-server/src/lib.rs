@@ -1,7 +1,7 @@
 use agentd_adapters::{
     build_launch_plan, probe_all_agents_with_path, AdapterError, AgentCapabilities,
     AgentLaunchOptions, AgentLaunchRequest, AgentProbeOptions, AgentProbeReport, LaunchMode,
-    ProbeStatus, PromptDelivery, PromptDeliveryMode,
+    McpStdioServerConfig, ProbeStatus, PromptDelivery, PromptDeliveryMode,
 };
 use agentd_domain::{
     AgentKind, ArtifactUpload, ArtifactUploadId, DeliveryStatus, MessageRole, ProjectId, RunId,

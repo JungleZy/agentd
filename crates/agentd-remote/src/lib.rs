@@ -10,14 +10,14 @@ pub(crate) use helpers::{
     project_file_url, sha256_hex, validate_after, validate_artifact_kind, validate_base_url,
     validate_relative_path, websocket_url,
 };
+pub use types::{
+    AgentLaunchRequest, ArtifactUploadOptions, FileTransfer, RemoteClient, RemoteClientMetadata,
+    RemoteError, RemoteWebSocket, SecretEnvBinding, StartAgentRequest,
+};
 pub(crate) use types::{
     ArtifactImportRequest, ConnectRequest, CreateArtifactUploadRequest, CreateMessageRequest,
     CreateRunMessageRequest, FileWriteRequest, PairRequest, PairResponse, API_PREFIX,
     MAX_ARTIFACT_BYTES, PROTOCOL_VERSION,
-};
-pub use types::{
-    ArtifactUploadOptions, FileTransfer, RemoteClient, RemoteClientMetadata, RemoteError,
-    RemoteWebSocket,
 };
 
 #[cfg(test)]

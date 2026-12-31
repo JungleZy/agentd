@@ -17,6 +17,22 @@ async fn control_plane_methods_build_delivery_and_tool_requests() {
             get(|| async { Json(json!({"protocol": 1, "command": "agentd"})) }),
         )
         .route(
+            "/api/v1/runs/{run_id}/start-agent",
+            post(
+                |request: axum::extract::Json<serde_json::Value>| async move {
+                    Json(json!({
+                        "protocol": 1,
+                        "model": request.0.get("model").cloned(),
+                        "auto_attach_mcp": request.0.get("auto_attach_mcp").cloned(),
+                    }))
+                },
+            ),
+        )
+        .route(
+            "/api/v1/runs/{run_id}/restart",
+            post(|| async { Json(json!({"protocol": 1, "restarted": true})) }),
+        )
+        .route(
             "/api/v1/tasks/{task_id}/retry",
             post(|| async { Json(json!({"task": {"status": "ready"}})) }),
         )
@@ -77,6 +93,24 @@ async fn control_plane_methods_build_delivery_and_tool_requests() {
         .await
         .expect("run MCP config request succeeds");
     assert_eq!(mcp_config["command"], "agentd");
+    let started = client
+        .start_agent(
+            run_id,
+            StartAgentRequest {
+                model: Some("o4-mini".to_string()),
+                auto_attach_mcp: true,
+                ..StartAgentRequest::default()
+            },
+        )
+        .await
+        .expect("start-agent request succeeds");
+    assert_eq!(started["model"], "o4-mini");
+    assert_eq!(started["auto_attach_mcp"], true);
+    let restarted = client
+        .restart_agent(run_id, StartAgentRequest::default())
+        .await
+        .expect("restart-agent request succeeds");
+    assert_eq!(restarted["restarted"], true);
     let retried = client
         .retry_task(task_id, 3)
         .await

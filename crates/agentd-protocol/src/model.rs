@@ -201,6 +201,10 @@ fn default_protocol() -> u32 {
     crate::PROTOCOL_VERSION
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpdateBotSoulRequestDto {
     #[serde(default = "default_protocol")]
@@ -320,6 +324,47 @@ pub struct SecretEnvBinding {
     pub secret_name: String,
 }
 
+/// Additive options accepted by the `start-agent` and `restart` endpoints.
+///
+/// `model` is deliberately a launch-time field.  Project configuration may
+/// describe MCP servers, but it cannot select a model or otherwise alter the
+/// adapter launch command.  The secret bindings contain references only and
+/// never carry the resolved secret value.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct StartAgentRunRequest {
+    #[serde(default = "default_protocol")]
+    pub protocol: u32,
+    pub command_override: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub task_prompt: Option<String>,
+    #[serde(default)]
+    pub env_secret_refs: Vec<SecretEnvBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Project MCP servers are attached only when the caller opts in.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_attach_mcp: bool,
+}
+
+impl Default for StartAgentRunRequest {
+    fn default() -> Self {
+        Self {
+            protocol: crate::PROTOCOL_VERSION,
+            command_override: None,
+            args: Vec::new(),
+            task_prompt: None,
+            env_secret_refs: Vec::new(),
+            model: None,
+            auto_attach_mcp: false,
+        }
+    }
+}
+
+/// Compatibility alias used by clients that call the endpoint a start-agent
+/// request instead of a run request.
+pub type StartAgentRequest = StartAgentRunRequest;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct CommandRequest {
     pub request_id: Uuid,
@@ -369,4 +414,52 @@ pub struct EventEnvelope {
     pub r#type: &'static str,
     pub protocol: u32,
     pub event: DomainEvent,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_agent_request_keeps_new_launch_fields_additive() {
+        let request: StartAgentRunRequest = serde_json::from_value(serde_json::json!({
+            "command_override": "agent",
+            "args": ["run"],
+            "task_prompt": "test",
+            "model": "o4-mini",
+            "auto_attach_mcp": true,
+            "env_secret_refs": [{
+                "env_key": "OPENAI_API_KEY",
+                "secret_name": "openai.api-key"
+            }]
+        }))
+        .expect("request deserializes");
+        assert_eq!(request.protocol, crate::PROTOCOL_VERSION);
+        assert_eq!(request.model.as_deref(), Some("o4-mini"));
+        assert!(request.auto_attach_mcp);
+        assert_eq!(request.env_secret_refs.len(), 1);
+
+        let serialized = serde_json::to_value(request).expect("request serializes");
+        assert_eq!(serialized["model"], "o4-mini");
+        assert_eq!(serialized["auto_attach_mcp"], true);
+        assert_eq!(
+            serialized["env_secret_refs"][0]["secret_name"],
+            "openai.api-key"
+        );
+        assert!(!serialized.to_string().contains("OPENAI_API_KEY_VALUE"));
+    }
+
+    #[test]
+    fn start_agent_request_defaults_without_new_fields() {
+        let request: StartAgentRunRequest = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(request.protocol, crate::PROTOCOL_VERSION);
+        assert!(request.model.is_none());
+        assert!(!request.auto_attach_mcp);
+        let serialized = serde_json::to_value(request).unwrap();
+        assert!(!serialized.as_object().unwrap().contains_key("model"));
+        assert!(!serialized
+            .as_object()
+            .unwrap()
+            .contains_key("auto_attach_mcp"));
+    }
 }

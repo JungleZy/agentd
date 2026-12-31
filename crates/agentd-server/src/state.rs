@@ -210,15 +210,7 @@ pub struct StartRunRequest {
     pub args: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct StartAgentRunRequest {
-    pub command_override: Option<String>,
-    #[serde(default)]
-    pub args: Vec<String>,
-    pub task_prompt: Option<String>,
-    #[serde(default)]
-    pub env_secret_refs: Vec<SecretEnvBinding>,
-}
+pub use agentd_protocol::StartAgentRunRequest;
 
 #[derive(Debug, Deserialize)]
 pub struct ResizeRunRequest {
