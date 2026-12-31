@@ -41,6 +41,54 @@
     missing_command_override: '缺少命令覆盖',
     invalid_command: '命令无效',
   });
+  const DELIVERY_STATUS_LABELS = Object.freeze({
+    none: '未提交',
+    proposed: '待交付审批',
+    approved: '已批准',
+    merging: '合并中',
+    merged: '已合并',
+    rejected: '已拒绝',
+    merge_failed: '合并失败',
+  });
+  const HUMAN_DECISION_STATUS_LABELS = Object.freeze({
+    pending: '等待人工决策',
+    answered: '已回答',
+    expired: '已过期',
+    cancelled: '已取消',
+  });
+  const MESSAGE_DELIVERY_STATUS_LABELS = Object.freeze({
+    pending: '等待投递',
+    accepted: '已接受',
+    ignored: '已忽略',
+    running: '运行中',
+    done: '已完成',
+    failed: '投递失败',
+  });
+  const OPERATION_STATUS_LABELS = Object.freeze({
+    pending: '等待执行',
+    running: '执行中',
+    succeeded: '已完成',
+    failed: '执行失败',
+    needs_reconcile: '需要恢复',
+  });
+  const SAFE_COLLABORATION_EVENT_NAMES = Object.freeze(new Set([
+    'task.delivery_status_changed',
+    'message_delivery.created',
+    'message_delivery.updated',
+    'message_delivery.attempted',
+    'human_decision.created',
+    'human_decision.pending',
+    'human_decision.answered',
+    'human_decision.expired',
+    'human_decision.cancelled',
+    'operation.created',
+    'operation.claimed',
+    'operation.updated',
+    'operation.succeeded',
+    'operation.failed',
+    'operation.needs_reconcile',
+  ]));
+  const SENSITIVE_TEXT_PATTERN = /((?:bearer|authorization|api[_-]?key|token|access[_-]?token|refresh[_-]?token|secret|password|credential)\s*[:=]?\s*)([^\s,;]+)|((?:\/|[A-Za-z]:\\)[^\s,;]+)/ig;
   const SOUL_TEMPLATES = Object.freeze({
     coordinator: `# Coordinator Soul
 
@@ -420,6 +468,402 @@
     };
   }
 
+  function normalizeCollaborationStatus(value, labels, fallback = 'unknown') {
+    const normalized = String(value || '').trim().toLowerCase();
+    return Object.prototype.hasOwnProperty.call(labels, normalized) ? normalized : fallback;
+  }
+
+  function formatDeliveryStatus(status) {
+    const value = normalizeCollaborationStatus(status, DELIVERY_STATUS_LABELS);
+    return DELIVERY_STATUS_LABELS[value] || (value === 'unknown' ? '未知交付状态' : `未知交付状态（${value}）`);
+  }
+
+  function formatHumanDecisionStatus(status) {
+    const value = normalizeCollaborationStatus(status, HUMAN_DECISION_STATUS_LABELS);
+    return HUMAN_DECISION_STATUS_LABELS[value] || (value === 'unknown' ? '未知决策状态' : `未知决策状态（${value}）`);
+  }
+
+  function formatMessageDeliveryStatus(status) {
+    const value = normalizeCollaborationStatus(status, MESSAGE_DELIVERY_STATUS_LABELS);
+    return MESSAGE_DELIVERY_STATUS_LABELS[value] || (value === 'unknown' ? '未知投递状态' : `未知投递状态（${value}）`);
+  }
+
+  function formatOperationStatus(status) {
+    const value = normalizeCollaborationStatus(status, OPERATION_STATUS_LABELS);
+    return OPERATION_STATUS_LABELS[value] || (value === 'unknown' ? '未知操作状态' : `未知操作状态（${value}）`);
+  }
+
+  function redactSensitiveText(value) {
+    return String(value ?? '')
+      .replace(SENSITIVE_TEXT_PATTERN, (match, prefix, secret, path) => {
+        if (prefix && secret) return `${prefix}[已隐藏]`;
+        if (path) return '[路径已隐藏]';
+        return '[已隐藏]';
+      })
+      .slice(0, 4096);
+  }
+
+  function safeCollaborationId(value) {
+    const id = String(value ?? '').trim();
+    if (!id || id.length > 160 || /\s/.test(id)) return '';
+    return id;
+  }
+
+  function safeCollaborationCode(value) {
+    const code = String(value ?? '').trim().toLowerCase();
+    return /^[a-z0-9][a-z0-9_.-]{0,96}$/.test(code) ? code : '';
+  }
+
+  function safeCollaborationNumber(value, fallback = 0) {
+    const number = Number(value);
+    return Number.isFinite(number) ? Math.max(0, Math.floor(number)) : fallback;
+  }
+
+  function safeDecisionOptions(value) {
+    const options = Array.isArray(value) ? value : [];
+    return options
+      .map((option) => redactSensitiveText(option).trim())
+      .filter(Boolean)
+      .slice(0, 32);
+  }
+
+  function collaborationEventKey(event = {}) {
+    const id = safeCollaborationId(event?.id);
+    if (id) return `id:${id}`;
+    const sequence = safeCollaborationNumber(event?.sequence, 0);
+    return `event:${sequence}:${String(event?.name || '')}:${String(event?.entity_kind || event?.entity_type || '')}:${String(event?.entity_id || '')}`;
+  }
+
+  function collaborationEventSequence(event = {}) {
+    return safeCollaborationNumber(event?.sequence, 0);
+  }
+
+  function emptyCollaborationState() {
+    return {
+      deliveries: {},
+      decisions: {},
+      operations: {},
+      taskDeliveries: {},
+      deliveryTransitions: [],
+      seenEventKeys: [],
+      lastSequence: 0,
+    };
+  }
+
+  function copyCollaborationState(previous = {}) {
+    const source = previous && typeof previous === 'object' ? previous : {};
+    return {
+      deliveries: { ...(source.deliveries || {}) },
+      decisions: { ...(source.decisions || {}) },
+      operations: { ...(source.operations || {}) },
+      taskDeliveries: { ...(source.taskDeliveries || {}) },
+      deliveryTransitions: Array.isArray(source.deliveryTransitions) ? source.deliveryTransitions.slice() : [],
+      seenEventKeys: Array.isArray(source.seenEventKeys) ? source.seenEventKeys.slice() : [],
+      lastSequence: safeCollaborationNumber(source.lastSequence, 0),
+    };
+  }
+
+  function eventStatus(event, fallback = '') {
+    const payload = event?.payload && typeof event.payload === 'object' ? event.payload : {};
+    const name = String(event?.name || '').toLowerCase();
+    const suffix = name.split('.').pop();
+    return String(payload.status || payload.to || suffix || fallback).trim().toLowerCase();
+  }
+
+  function eventVersion(event, fallback = 0) {
+    return safeCollaborationNumber(event?.payload?.version, fallback);
+  }
+
+  function eventOccurredAt(event) {
+    const value = String(event?.occurred_at || event?.occurredAt || '').trim();
+    return value.slice(0, 80);
+  }
+
+  function isNewerProjectionEvent(event, current) {
+    if (!current) return true;
+    // A task snapshot is authoritative for the current status, while retained
+    // delivery events still provide the transition history needed by the card.
+    // Let those events replay before the snapshot is overlaid below.
+    if (current.sequence === 0 && current.snapshotVersion) return true;
+    const sequence = collaborationEventSequence(event);
+    const version = eventVersion(event, 0);
+    if (version && current.version && version < current.version) return false;
+    if (version && current.version && version > current.version) return true;
+    if (sequence && current.sequence && sequence < current.sequence) return false;
+    return sequence !== current.sequence || !current.sequence;
+  }
+
+  function applyCollaborationEvent(previous, event = {}) {
+    const name = String(event?.name || '').trim().toLowerCase();
+    const entityKind = String(event?.entity_kind || event?.entity_type || '').trim().toLowerCase();
+    const entityId = safeCollaborationId(event?.entity_id);
+    if (!entityId || !name || (!SAFE_COLLABORATION_EVENT_NAMES.has(name)
+      && !name.startsWith('human_decision.')
+      && !name.startsWith('message_delivery.')
+      && !name.startsWith('operation.')
+      && name !== 'task.delivery_status_changed')) return copyCollaborationState(previous);
+    const next = copyCollaborationState(previous);
+    const key = collaborationEventKey(event);
+    if (next.seenEventKeys.includes(key)) return next;
+    next.seenEventKeys = [...next.seenEventKeys, key].slice(-2048);
+    next.lastSequence = Math.max(next.lastSequence, collaborationEventSequence(event));
+    const payload = event?.payload && typeof event.payload === 'object' ? event.payload : {};
+    const sequence = collaborationEventSequence(event);
+    const occurredAt = eventOccurredAt(event);
+    if (entityKind === 'task' && name === 'task.delivery_status_changed') {
+      const prior = next.taskDeliveries[entityId];
+      const status = normalizeCollaborationStatus(payload.to || payload.status, DELIVERY_STATUS_LABELS, prior?.status || 'unknown');
+      if (!isNewerProjectionEvent(event, prior)) return next;
+      const transition = {
+        from: normalizeCollaborationStatus(payload.from, DELIVERY_STATUS_LABELS, prior?.status || 'none'),
+        to: status,
+        status,
+        version: eventVersion(event, prior?.version || 0),
+        sequence,
+        occurredAt,
+      };
+      next.taskDeliveries[entityId] = {
+        ...(prior || {}),
+        taskId: entityId,
+        status,
+        from: transition.from,
+        to: transition.to,
+        version: transition.version,
+        sequence,
+        occurredAt,
+        transitions: [...(prior?.transitions || []), transition].slice(-24),
+      };
+      next.deliveryTransitions = [...next.deliveryTransitions, { ...transition, taskId: entityId }].slice(-256);
+      return next;
+    }
+    if (entityKind === 'message_delivery' || name.startsWith('message_delivery.')) {
+      const prior = next.deliveries[entityId];
+      if (!isNewerProjectionEvent(event, prior)) return next;
+      const status = normalizeCollaborationStatus(eventStatus(event, prior?.status), MESSAGE_DELIVERY_STATUS_LABELS, prior?.status || 'unknown');
+      next.deliveries[entityId] = {
+        ...(prior || {}),
+        id: entityId,
+        deliveryId: entityId,
+        projectId: safeCollaborationId(payload.project_id || prior?.projectId),
+        taskId: safeCollaborationId(payload.task_id || prior?.taskId),
+        runId: safeCollaborationId(payload.run_id || prior?.runId),
+        botId: safeCollaborationId(payload.bot_id || prior?.botId),
+        requestId: safeCollaborationId(payload.request_id || prior?.requestId),
+        status,
+        attempt: safeCollaborationNumber(payload.attempt, prior?.attempt || 0),
+        version: eventVersion(event, prior?.version || 0),
+        sequence,
+        occurredAt,
+      };
+      return next;
+    }
+    if (entityKind === 'human_decision' || name.startsWith('human_decision.')) {
+      const prior = next.decisions[entityId];
+      if (!isNewerProjectionEvent(event, prior)) return next;
+      const answer = redactSensitiveText(payload.answer || prior?.answer || '').trim();
+      const options = safeDecisionOptions(payload.options || prior?.options);
+      const safeAnswer = answer && (!options.length || options.includes(answer)) ? answer : '';
+      next.decisions[entityId] = {
+        ...(prior || {}),
+        id: entityId,
+        decisionId: entityId,
+        projectId: safeCollaborationId(payload.project_id || prior?.projectId),
+        taskId: safeCollaborationId(payload.task_id || prior?.taskId),
+        runId: safeCollaborationId(payload.run_id || prior?.runId),
+        botId: safeCollaborationId(payload.bot_id || prior?.botId),
+        question: redactSensitiveText(payload.question || prior?.question || '').trim(),
+        options: options.length ? options : (prior?.options || []),
+        defaultOption: redactSensitiveText(payload.default_option || prior?.defaultOption || '').trim(),
+        answer: safeAnswer || prior?.answer || '',
+        status: normalizeCollaborationStatus(eventStatus(event, prior?.status), HUMAN_DECISION_STATUS_LABELS, prior?.status || 'unknown'),
+        version: eventVersion(event, prior?.version || 0),
+        sequence,
+        occurredAt,
+      };
+      return next;
+    }
+    if (entityKind === 'operation' || name.startsWith('operation.')) {
+      const operationId = safeCollaborationId(payload.operation_id || entityId) || entityId;
+      const prior = next.operations[operationId];
+      if (!isNewerProjectionEvent(event, prior)) return next;
+      next.operations[operationId] = {
+        ...(prior || {}),
+        id: operationId,
+        operationId,
+        requestId: safeCollaborationId(payload.request_id || prior?.requestId),
+        projectId: safeCollaborationId(payload.project_id || prior?.projectId),
+        taskId: safeCollaborationId(payload.task_id || prior?.taskId),
+        runId: safeCollaborationId(payload.run_id || prior?.runId),
+        kind: safeCollaborationCode(payload.kind || prior?.kind),
+        phase: safeCollaborationCode(payload.phase || prior?.phase),
+        status: normalizeCollaborationStatus(eventStatus(event, prior?.status), OPERATION_STATUS_LABELS, prior?.status || 'unknown'),
+        attempt: safeCollaborationNumber(payload.attempt, prior?.attempt || 0),
+        errorCode: safeCollaborationCode(payload.error_code || payload.error || prior?.errorCode),
+        version: eventVersion(event, prior?.version || 0),
+        sequence,
+        occurredAt,
+      };
+      return next;
+    }
+    return next;
+  }
+
+  function seedCollaborationState(events = [], tasks = []) {
+    let state = emptyCollaborationState();
+    const snapshotTasks = Array.isArray(tasks) ? tasks : [];
+    snapshotTasks.forEach((task) => {
+      const taskId = safeCollaborationId(task?.id);
+      if (!taskId) return;
+      const status = normalizeCollaborationStatus(task?.delivery_status, DELIVERY_STATUS_LABELS, 'none');
+      state.taskDeliveries[taskId] = {
+        taskId,
+        status,
+        version: 0,
+        snapshotVersion: safeCollaborationNumber(task?.version, 0),
+        snapshotStatus: status,
+        sequence: 0,
+        occurredAt: String(task?.updated_at || '').slice(0, 80),
+        transitions: [],
+      };
+    });
+    const orderedEvents = (Array.isArray(events) ? events : []).slice().sort((left, right) => (
+      collaborationEventSequence(left) - collaborationEventSequence(right)
+    ));
+    state = orderedEvents.reduce((current, event) => applyCollaborationEvent(current, event), state);
+    snapshotTasks.forEach((task) => {
+      const taskId = safeCollaborationId(task?.id);
+      const current = state.taskDeliveries[taskId];
+      if (!taskId || !current) return;
+      const snapshotStatus = normalizeCollaborationStatus(task?.delivery_status, DELIVERY_STATUS_LABELS, 'none');
+      if (current.sequence && current.status !== snapshotStatus) {
+        const transition = {
+          from: current.status,
+          to: snapshotStatus,
+          status: snapshotStatus,
+          version: safeCollaborationNumber(task?.version, current.version),
+          sequence: current.sequence,
+          occurredAt: String(task?.updated_at || current.occurredAt || '').slice(0, 80),
+        };
+        current.transitions = [...(current.transitions || []), transition].slice(-24);
+        state.deliveryTransitions = [...state.deliveryTransitions, { ...transition, taskId }].slice(-256);
+      }
+      current.status = snapshotStatus;
+      current.to = snapshotStatus;
+      current.version = safeCollaborationNumber(task?.version, current.version);
+      delete current.snapshotVersion;
+      delete current.snapshotStatus;
+    });
+    return state;
+  }
+
+  const reduceCollaborationState = applyCollaborationEvent;
+  const mergeCollaborationEvents = (previous, events = []) => (
+    (Array.isArray(events) ? events : []).slice().sort((left, right) => (
+      collaborationEventSequence(left) - collaborationEventSequence(right)
+    )).reduce((current, event) => applyCollaborationEvent(current, event), copyCollaborationState(previous))
+  );
+
+  function collaborationCardSort(left, right) {
+    return safeCollaborationNumber(left?.sequence, 0) - safeCollaborationNumber(right?.sequence, 0)
+      || String(left?.id || '').localeCompare(String(right?.id || ''));
+  }
+
+  function buildCollaborationCards(collaboration = {}, { projectId = '', tasks = [] } = {}) {
+    const taskIds = new Set((Array.isArray(tasks) ? tasks : [])
+      .filter((task) => !projectId || String(task?.project_id || '') === String(projectId))
+      .map((task) => String(task?.id || '')));
+    const taskNames = Object.fromEntries((Array.isArray(tasks) ? tasks : [])
+      .map((task) => [String(task?.id || ''), String(task?.title || task?.id || '')]));
+    const cards = [];
+    Object.values(collaboration?.taskDeliveries || {}).forEach((delivery) => {
+      if (projectId && !taskIds.has(String(delivery?.taskId || ''))) return;
+      if (delivery?.status === 'none' && !(delivery?.transitions || []).length) return;
+      cards.push({
+        type: 'delivery',
+        id: `task:${delivery.taskId}`,
+        taskId: String(delivery.taskId || ''),
+        title: taskNames[delivery.taskId] || delivery.taskId || '任务交付',
+        status: delivery.status,
+        statusLabel: formatDeliveryStatus(delivery.status),
+        from: delivery.from || '',
+        to: delivery.to || delivery.status,
+        sequence: delivery.sequence || 0,
+        version: delivery.version || 0,
+        transitions: Array.isArray(delivery.transitions) ? delivery.transitions.slice() : [],
+      });
+    });
+    Object.values(collaboration?.deliveries || {}).forEach((delivery) => {
+      if (projectId && delivery?.projectId && String(delivery.projectId) !== String(projectId)) return;
+      if (projectId && delivery?.taskId && !taskIds.has(String(delivery.taskId))) return;
+      cards.push({
+        type: 'message_delivery',
+        id: `delivery:${delivery.id}`,
+        deliveryId: String(delivery.id || ''),
+        taskId: String(delivery.taskId || ''),
+        title: delivery.taskId ? (taskNames[delivery.taskId] || delivery.taskId) : '项目群消息投递',
+        status: delivery.status,
+        statusLabel: formatMessageDeliveryStatus(delivery.status),
+        attempt: delivery.attempt || 0,
+        sequence: delivery.sequence || 0,
+        version: delivery.version || 0,
+      });
+    });
+    Object.values(collaboration?.decisions || {}).forEach((decision) => {
+      if (projectId && decision?.projectId && String(decision.projectId) !== String(projectId)) return;
+      if (projectId && decision?.taskId && !taskIds.has(String(decision.taskId))) return;
+      cards.push({
+        type: 'decision',
+        id: `decision:${decision.id}`,
+        decisionId: String(decision.id || ''),
+        taskId: String(decision.taskId || ''),
+        title: decision.taskId ? (taskNames[decision.taskId] || decision.taskId) : '需要人工决策',
+        question: decision.question || '',
+        options: Array.isArray(decision.options) ? decision.options.slice() : [],
+        answer: decision.answer || '',
+        status: decision.status,
+        statusLabel: formatHumanDecisionStatus(decision.status),
+        sequence: decision.sequence || 0,
+        version: decision.version || 0,
+      });
+    });
+    Object.values(collaboration?.operations || {}).forEach((operation) => {
+      if (projectId && operation?.projectId && String(operation.projectId) !== String(projectId)) return;
+      if (projectId && operation?.taskId && !taskIds.has(String(operation.taskId))) return;
+      cards.push({
+        type: 'operation',
+        id: `operation:${operation.id}`,
+        operationId: String(operation.id || ''),
+        requestId: String(operation.requestId || ''),
+        taskId: String(operation.taskId || ''),
+        title: operation.kind ? `操作 · ${operation.kind}` : '后台操作',
+        status: operation.status,
+        statusLabel: formatOperationStatus(operation.status),
+        phase: operation.phase || '',
+        attempt: operation.attempt || 0,
+        errorCode: operation.errorCode || '',
+        sequence: operation.sequence || 0,
+        version: operation.version || 0,
+      });
+    });
+    return cards.sort(collaborationCardSort);
+  }
+
+  const selectCollaborationCards = buildCollaborationCards;
+
+  function buildRetryRequest(intent = {}, requestId = '') {
+    const source = intent && typeof intent === 'object' ? intent : {};
+    const stableRequestId = safeCollaborationId(requestId || source.request_id || source.requestId);
+    if (!stableRequestId) return null;
+    const method = String(source.method || 'POST').trim().toUpperCase();
+    const path = String(source.path || source.endpoint || '').trim();
+    const body = source.body && typeof source.body === 'object' && !Array.isArray(source.body)
+      ? { ...source.body, request_id: stableRequestId }
+      : { request_id: stableRequestId };
+    return { method: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method) ? method : 'POST', path, body, requestId: stableRequestId };
+  }
+
+  const buildSafeRetryRequest = buildRetryRequest;
+
   function formatScheduleResultSummary(result = {}, taskNames = {}, worktrees = []) {
     const dispatched = Array.isArray(result?.dispatched) ? result.dispatched : [];
     const blocked = Array.isArray(result?.blocked) ? result.blocked : [];
@@ -562,6 +1006,9 @@
       projectMessagesLoading: false,
       projectMessagesError: '',
       projectMessagesRequest: nonNegativeInteger(previous.projectMessagesRequest) + 1,
+      collaborationState: emptyCollaborationState(),
+      operationRetryIntents: {},
+      operationRetryLoading: {},
       taskDependencies: {},
       taskDependenciesLoading: {},
       taskDependenciesErrors: {},
@@ -887,6 +1334,20 @@
     parseMentions: parseBotMentionSegments,
     formatProjectMessageTime,
     formatProjectMessage,
+    formatDeliveryStatus,
+    formatHumanDecisionStatus,
+    formatMessageDeliveryStatus,
+    formatOperationStatus,
+    redactSensitiveText,
+    emptyCollaborationState,
+    applyCollaborationEvent,
+    reduceCollaborationState,
+    seedCollaborationState,
+    mergeCollaborationEvents,
+    buildCollaborationCards,
+    selectCollaborationCards,
+    buildRetryRequest,
+    buildSafeRetryRequest,
     formatScheduleResultSummary,
     buildSoulTemplate,
     soulTemplateForRole: buildSoulTemplate,

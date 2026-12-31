@@ -58,6 +58,17 @@
     projectMessagesLoading: false,
     projectMessagesError: '',
     projectMessagesRequest: 0,
+    collaborationState: {
+      deliveries: {},
+      decisions: {},
+      operations: {},
+      taskDeliveries: {},
+      deliveryTransitions: [],
+      seenEventKeys: [],
+      lastSequence: 0,
+    },
+    operationRetryIntents: {},
+    operationRetryLoading: {},
     taskFilterStatus: 'all',
     taskFilterQuery: '',
     taskFilterBotId: '',
@@ -1528,6 +1539,132 @@
     });
   }
 
+  function collaborationCardStatusClass(status) {
+    return String(status || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'unknown';
+  }
+
+  function appendCollaborationTaskLink(parent, card) {
+    if (!card?.taskId) return;
+    const link = document.createElement('button');
+    link.type = 'button';
+    link.className = 'collaboration-task-link';
+    link.dataset.taskId = String(card.taskId);
+    link.textContent = card.title || card.taskId;
+    link.title = '定位到任务';
+    parent.appendChild(link);
+  }
+
+  function renderCollaborationCards(project = selectedProject(), tasks = projectTasks(project)) {
+    const container = $('project-collaboration-cards');
+    if (!container) return;
+    const formatter = chatStateApi();
+    const cards = formatter.buildCollaborationCards
+      ? formatter.buildCollaborationCards(state.collaborationState, { projectId: project?.id || '', tasks })
+      : [];
+    clearElement(container);
+    container.hidden = !cards.length;
+    if (!cards.length) return;
+    cards.slice(-12).forEach((card) => {
+      const article = document.createElement('article');
+      article.className = `collaboration-card collaboration-card-${card.type}`;
+      article.dataset.collaborationCard = card.type;
+      article.dataset.collaborationId = card.id;
+      const heading = document.createElement('div');
+      heading.className = 'collaboration-card-heading';
+      const title = document.createElement('strong');
+      title.textContent = card.type === 'delivery'
+        ? '交付状态'
+        : card.type === 'decision' ? '人工决策' : card.type === 'operation' ? '操作进度' : '消息投递';
+      const status = document.createElement('span');
+      status.className = `collaboration-card-status ${collaborationCardStatusClass(card.status)}`;
+      status.textContent = card.statusLabel || card.status || '未知状态';
+      status.setAttribute('aria-label', `状态：${status.textContent}`);
+      heading.append(title, status);
+      article.appendChild(heading);
+      const subject = document.createElement('div');
+      subject.className = 'collaboration-card-subject';
+      appendCollaborationTaskLink(subject, card);
+      if (!card.taskId) subject.textContent = card.title || '';
+      article.appendChild(subject);
+
+      if (card.type === 'delivery') {
+        const detail = document.createElement('p');
+        detail.className = 'collaboration-card-detail';
+        const from = card.from ? formatter.formatDeliveryStatus?.(card.from) || card.from : '';
+        const to = card.to ? formatter.formatDeliveryStatus?.(card.to) || card.to : card.statusLabel;
+        detail.textContent = from ? `${from} → ${to}` : `当前状态：${to}`;
+        article.appendChild(detail);
+        const transitions = Array.isArray(card.transitions) ? card.transitions : [];
+        if (transitions.length > 1) {
+          const history = document.createElement('small');
+          history.className = 'collaboration-card-history';
+          history.textContent = `已记录 ${transitions.length} 次交付状态变化`;
+          article.appendChild(history);
+        }
+      } else if (card.type === 'message_delivery') {
+        const detail = document.createElement('p');
+        detail.className = 'collaboration-card-detail';
+        detail.textContent = `投递尝试 ${Number(card.attempt || 0)} 次`;
+        article.appendChild(detail);
+      } else if (card.type === 'decision') {
+        if (card.question) {
+          const question = document.createElement('p');
+          question.className = 'collaboration-card-question';
+          question.textContent = card.question;
+          article.appendChild(question);
+        }
+        if (Array.isArray(card.options) && card.options.length) {
+          const options = document.createElement('div');
+          options.className = 'collaboration-card-options';
+          card.options.forEach((option) => {
+            const item = document.createElement('span');
+            item.className = `collaboration-card-option${card.answer === option ? ' selected' : ''}`;
+            item.textContent = option;
+            options.appendChild(item);
+          });
+          article.appendChild(options);
+        }
+        if (card.answer) {
+          const answer = document.createElement('small');
+          answer.className = 'collaboration-card-history';
+          answer.textContent = `已选择：${card.answer}`;
+          article.appendChild(answer);
+        }
+      } else if (card.type === 'operation') {
+        const detail = document.createElement('p');
+        detail.className = 'collaboration-card-detail';
+        const details = [];
+        if (card.phase) details.push(`阶段：${card.phase}`);
+        details.push(`尝试 ${Number(card.attempt || 0)}`);
+        if (card.errorCode) details.push(`错误：${card.errorCode}`);
+        detail.textContent = details.join(' · ');
+        article.appendChild(detail);
+        const intent = card.requestId ? state.operationRetryIntents?.[card.requestId] : null;
+        const canRetry = Boolean(intent && ['failed', 'needs_reconcile'].includes(card.status));
+        if (canRetry) {
+          const actions = document.createElement('div');
+          actions.className = 'collaboration-card-actions';
+          const retry = document.createElement('button');
+          retry.type = 'button';
+          retry.className = 'button ghost small';
+          retry.dataset.action = 'retry-collaboration-operation';
+          retry.dataset.operationId = String(card.operationId || '');
+          retry.disabled = Boolean(state.operationRetryLoading?.[card.operationId]);
+          retry.textContent = retry.disabled ? '重试中…' : '安全重试';
+          retry.title = '沿用原 request_id，重复点击不会创建第二个操作';
+          actions.appendChild(retry);
+          article.appendChild(actions);
+        } else if (['failed', 'needs_reconcile'].includes(card.status)) {
+          const hint = document.createElement('small');
+          hint.className = 'collaboration-card-history';
+          hint.textContent = '原操作入口不在当前浏览器，未提供自动重试。';
+          article.appendChild(hint);
+        }
+      }
+      container.appendChild(article);
+    });
+  }
+
   function renderProjectMessages() {
     const list = $('project-messages-list');
     const status = $('project-messages-state');
@@ -1541,6 +1678,7 @@
     const host = activeHost();
     const tasks = projectTasks(project);
     const bots = projectBots(project);
+    renderCollaborationCards(project, tasks);
     renderProjectMessageMentions(bots);
     const selectedTask = state.projectMessagesFilterTaskId || '';
     const selectedSender = sender.value;
@@ -1830,6 +1968,56 @@
     return `00000000-0000-4000-8000-${random.slice(-12)}`;
   }
 
+  function rememberOperationRetryIntent(requestId, intent) {
+    const id = String(requestId || '').trim();
+    if (!id || !intent || typeof intent !== 'object') return;
+    state.operationRetryIntents[id] = {
+      method: String(intent.method || 'POST').toUpperCase(),
+      path: String(intent.path || ''),
+      body: intent.body && typeof intent.body === 'object' ? { ...intent.body, request_id: id } : { request_id: id },
+    };
+  }
+
+  async function retryCollaborationOperation(operationId) {
+    const formatter = chatStateApi();
+    const operation = state.collaborationState?.operations?.[operationId];
+    const requestId = String(operation?.requestId || '').trim();
+    const intent = requestId ? state.operationRetryIntents?.[requestId] : null;
+    if (!operation || !intent || !requestId) {
+      showNotice('这个操作没有可安全复用的 request_id，请从原操作入口重新发起。', true);
+      return;
+    }
+    const retry = formatter.buildRetryRequest
+      ? formatter.buildRetryRequest(intent, requestId)
+      : { method: intent.method || 'POST', path: intent.path, body: { ...(intent.body || {}), request_id: requestId }, requestId };
+    if (!retry?.path) {
+      showNotice('无法定位原操作入口，未执行重试。', true);
+      return;
+    }
+    if (state.operationRetryLoading[operationId]) return;
+    const host = activeHost();
+    const project = selectedProject();
+    state.operationRetryLoading[operationId] = true;
+    renderProjectMessages();
+    try {
+      await request(host, retry.path, {
+        method: retry.method,
+        body: JSON.stringify(retry.body),
+      });
+      if (activeHost()?.id === host?.id && selectedProject()?.id === project?.id) {
+        await loadHost();
+        showNotice('已使用原 request_id 安全重试操作');
+      }
+    } catch (error) {
+      if (activeHost()?.id === host?.id && selectedProject()?.id === project?.id) {
+        showNotice(`操作重试失败：${error?.message || '未知错误'}`, true);
+      }
+    } finally {
+      delete state.operationRetryLoading[operationId];
+      if (activeHost()?.id === host?.id && selectedProject()?.id === project?.id) renderProjectMessages();
+    }
+  }
+
   function renderCoordinatorSchedule(project, bots, tasks) {
     const select = $('coordinator-select');
     const button = $('coordinator-schedule-button');
@@ -1884,6 +2072,17 @@
       return showNotice('自动创建并绑定 Worktree 需要 project:write 权限，请取消勾选后调度。', true);
     }
     const requestId = createRequestId();
+    if (!autoCreateWorktree) {
+      rememberOperationRetryIntent(requestId, {
+        method: 'POST',
+        path: '/commands',
+        body: {
+          request_id: requestId,
+          command: 'project.schedule',
+          payload: { project_id: project.id, coordinator_bot_id: coordinator },
+        },
+      });
+    }
     const scheduleRequest = Number(state.scheduleRequest || 0) + 1;
     state.scheduleRequest = scheduleRequest;
     state.scheduleLoading = true;
@@ -2016,6 +2215,10 @@
     if (state.diffProjectId && state.diffProjectId !== project.id) clearWorktreeDiff();
     const bots = projectBots(project);
     const tasks = projectTasks(project);
+    const formatter = chatStateApi();
+    if (formatter.seedCollaborationState) {
+      state.collaborationState = formatter.seedCollaborationState(state.data?.events || [], state.data?.tasks || []);
+    }
     if (state.botMemoryProjectId && (state.botMemoryProjectId !== project.id
       || !bots.some((bot) => bot.id === state.selectedBotId))) clearBotMemoryState();
     $('project-name').textContent = project.name;
@@ -2992,6 +3195,13 @@
     if (!project) return;
     const values = Object.fromEntries(new FormData(form));
     for (const key of ['task_id', 'branch', 'path', 'base_ref']) if (!values[key]) values[key] = null;
+    const requestId = createRequestId();
+    values.request_id = requestId;
+    rememberOperationRetryIntent(requestId, {
+      method: 'POST',
+      path: `/projects/${encodeURIComponent(project.id)}/worktrees`,
+      body: values,
+    });
     try {
       await request(activeHost(), `/projects/${project.id}/worktrees`, { method: 'POST', body: JSON.stringify(values) });
       form.reset();
@@ -3247,6 +3457,11 @@
           state.eventCursor = packet.event.sequence;
           state.data.last_event_seq = packet.event.sequence;
           state.data.events = [...(state.data.events || []), packet.event].slice(-1024);
+          const formatter = chatStateApi();
+          if (formatter.reduceCollaborationState) {
+            state.collaborationState = formatter.reduceCollaborationState(state.collaborationState, packet.event);
+            renderCollaborationCards(selectedProject(), projectTasks(selectedProject()));
+          }
           renderEvents();
           scheduleSnapshotRefresh();
           if (packet.event.name === 'message.created'
@@ -3802,6 +4017,19 @@
       if (!projectTasks().some((task) => task.id === taskId)) return;
       state.projectMessagesFilterTaskId = taskId;
       loadProjectMessages(taskId, true);
+    });
+    $('project-collaboration-cards').addEventListener('click', (event) => {
+      const retry = event.target.closest('[data-action="retry-collaboration-operation"]');
+      if (retry) {
+        retryCollaborationOperation(retry.dataset.operationId);
+        return;
+      }
+      const taskLink = event.target.closest('[data-task-id]');
+      if (!taskLink) return;
+      const row = [...document.querySelectorAll('#tasks-list [data-task-id]')]
+        .find((element) => element.dataset.taskId === taskLink.dataset.taskId);
+      row?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+      row?.querySelector('button, select')?.focus?.();
     });
     $('project-message-task-filter').addEventListener('change', (event) => {
       state.projectMessagesFilterTaskId = event.target.value;

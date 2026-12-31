@@ -415,6 +415,35 @@ def main():
             lambda: "seed project group message" in (devtools.evaluate("document.querySelector('#project-messages-list').textContent") or ""),
             description="project group message rendered in Web UI",
         )
+        wait_for(
+            lambda: "待交付审批" in (devtools.evaluate("document.querySelector('#project-collaboration-cards')?.textContent || ''") or ""),
+            description="delivery status card rendered in project group chat",
+        )
+        devtools.evaluate("window.__agentdWorktreeFetches = []; window.__agentdOriginalFetch = window.fetch; window.fetch = (input, init = {}) => { const url = String(input); if (url.includes('/api/v1/projects/') && url.includes('/worktrees')) { window.__agentdWorktreeFetches.push({url, body: init.body || ''}); } return window.__agentdOriginalFetch(input, init); }")
+        devtools.evaluate("(() => { const form = document.querySelector('#worktree-form'); document.querySelector('#new-worktree-button').click(); form.querySelector('input[name=branch]').value = 'e2e-operation-retry'; form.querySelector('input[name=base_ref]').value = 'missing-e2e-ref'; form.dispatchEvent(new SubmitEvent('submit', {bubbles: true, cancelable: true, submitter: form.querySelector('button[type=submit]')})); })()")
+        wait_for(
+            lambda: "操作进度" in (devtools.evaluate("document.querySelector('#project-collaboration-cards')?.textContent || ''") or "")
+            and devtools.evaluate("document.querySelectorAll('#project-collaboration-cards .collaboration-card-operation').length") >= 1,
+            description="operation progress card rendered in project group chat",
+        )
+        wait_for(
+            lambda: devtools.evaluate("Boolean(document.querySelector('[data-action=retry-collaboration-operation]'))"),
+            description="safe operation retry entry rendered",
+        )
+        operation_card_count = devtools.evaluate("document.querySelectorAll('#project-collaboration-cards .collaboration-card-operation').length")
+        devtools.evaluate("document.querySelector('[data-action=retry-collaboration-operation]').click()")
+        wait_for(
+            lambda: devtools.evaluate("window.__agentdWorktreeFetches.length >= 2"),
+            description="operation retry request sent",
+        )
+        retry_request_ids = devtools.evaluate("JSON.stringify(window.__agentdWorktreeFetches.slice(-2).map(item => { try { return JSON.parse(item.body).request_id; } catch (_) { return ''; } }))")
+        retry_request_ids = json.loads(retry_request_ids)
+        assert retry_request_ids[0] and retry_request_ids[0] == retry_request_ids[1], retry_request_ids
+        assert devtools.evaluate("document.querySelectorAll('#project-collaboration-cards .collaboration-card-operation').length") == operation_card_count
+        wait_for(
+            lambda: devtools.evaluate("Boolean(document.querySelector('[data-action=retry-collaboration-operation]')) && !document.querySelector('[data-action=retry-collaboration-operation]').disabled"),
+            description="operation retry settles",
+        )
         failed_task_id_json = json.dumps(failed_task["id"])
         wait_for(
             lambda: "失败任务一键重试浏览器测试" in (devtools.evaluate("document.querySelector('#tasks-list').textContent") or ""),
