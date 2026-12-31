@@ -48,24 +48,24 @@ pub(crate) async fn stop_process(process: &Arc<ManagedProcess>) -> Result<(), Pr
 
 pub(crate) async fn request_stop(process: &ManagedProcess) -> Result<(), ProcessError> {
     match &process.stopper {
-        ProcessStopper::Pipe { stop, pid } => {
+        ProcessStopper::Pipe { stop, identity } => {
             let _ = stop.send(true);
-            force_kill_process(*pid)
+            force_kill_process(identity)
         }
-        ProcessStopper::Pty { killer, pid } => {
+        ProcessStopper::Pty { killer, identity } => {
             let killer = killer.clone();
-            let pid = *pid;
+            let identity = identity.clone();
             tokio::task::spawn_blocking(move || {
                 #[cfg(unix)]
-                if pid.is_some() {
-                    return force_kill_process(pid);
+                if identity.root_os_pid.is_some() {
+                    return force_kill_process(&identity);
                 }
                 #[cfg(windows)]
-                if pid.is_some() {
-                    force_kill_process(pid)?;
+                if identity.root_os_pid.is_some() {
+                    force_kill_process(&identity)?;
                 }
                 #[cfg(not(any(unix, windows)))]
-                let _ = pid;
+                let _ = identity;
                 killer
                     .lock()
                     .map_err(|_| ProcessError::Pty("PTY killer lock poisoned".to_string()))?
@@ -79,9 +79,9 @@ pub(crate) async fn request_stop(process: &ManagedProcess) -> Result<(), Process
     }
 }
 
-pub(crate) fn force_kill_process(pid: Option<u32>) -> Result<(), ProcessError> {
+pub(crate) fn force_kill_process(identity: &ProcessTreeIdentity) -> Result<(), ProcessError> {
     #[cfg(unix)]
-    if let Some(pid) = pid {
+    if let Some(pid) = identity.unix_process_group_id {
         let pid = i32::try_from(pid).map_err(|_| {
             ProcessError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -99,7 +99,7 @@ pub(crate) fn force_kill_process(pid: Option<u32>) -> Result<(), ProcessError> {
         }
     }
     #[cfg(windows)]
-    if let Some(pid) = pid {
+    if let Some(pid) = identity.root_os_pid {
         // taskkill is the Windows equivalent of killing the private Unix
         // process group. It recursively terminates descendants so agent CLI
         // grandchildren cannot retain worktree handles after a stop request.
@@ -115,7 +115,7 @@ pub(crate) fn force_kill_process(pid: Option<u32>) -> Result<(), ProcessError> {
             .status();
     }
     #[cfg(not(unix))]
-    let _ = pid;
+    let _ = identity;
     Ok(())
 }
 

@@ -78,7 +78,7 @@ impl ProcessManager {
             run_id,
             stopper: ProcessStopper::Pipe {
                 stop,
-                pid: child.id(),
+                identity: process_identity(child.id()),
             },
             input: ProcessInput::Pipe(stdin),
             pty_master: None,
@@ -215,7 +215,7 @@ impl ProcessManager {
             run_id,
             stopper: ProcessStopper::Pty {
                 killer: Arc::new(StdMutex::new(killer)),
-                pid: child_pid,
+                identity: process_identity(child_pid),
             },
             input: ProcessInput::Pty(Arc::new(StdMutex::new(Some(writer)))),
             pty_master: Some(Arc::new(StdMutex::new(Some(pair.master)))),
@@ -338,15 +338,19 @@ impl ProcessManager {
         drop(output);
         let status = *process.status.lock().await;
         let is_pty = matches!(&process.input, ProcessInput::Pty(_));
-        let os_pid = match &process.stopper {
-            ProcessStopper::Pipe { pid, .. } | ProcessStopper::Pty { pid, .. } => *pid,
+        let process_tree = match &process.stopper {
+            ProcessStopper::Pipe { identity, .. } | ProcessStopper::Pty { identity, .. } => {
+                identity.clone()
+            }
         };
+        let os_pid = process_tree.root_os_pid;
         Ok(ProcessSnapshot {
             process_id: process.process_id,
             run_id: process.run_id,
             status,
             is_pty,
             os_pid,
+            process_tree,
             buffered_bytes,
             output_truncated: process.output_truncated.load(Ordering::Acquire),
             first_sequence,
@@ -454,5 +458,21 @@ impl ProcessManager {
             .get(&process_id)
             .cloned()
             .ok_or(ProcessError::NotFound(process_id))
+    }
+}
+
+fn process_identity(pid: Option<u32>) -> ProcessTreeIdentity {
+    #[cfg(unix)]
+    let unix_process_group_id = pid;
+    #[cfg(not(unix))]
+    let unix_process_group_id = None;
+    #[cfg(windows)]
+    let windows_tree_identity = pid.map(|value| format!("pid:{value}"));
+    #[cfg(not(windows))]
+    let windows_tree_identity = None;
+    ProcessTreeIdentity {
+        root_os_pid: pid,
+        unix_process_group_id,
+        windows_tree_identity,
     }
 }

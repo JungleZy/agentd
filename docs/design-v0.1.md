@@ -1050,6 +1050,10 @@ crates/
 第一版可以使用 Tokio、Axum、Serde、SQLite 和 Git 命令行。只有在实际性能或能力需求出现
 时才引入更重的基础设施。
 
+执行诊断的 `ProcessSnapshot` 可包含安全的 `process_tree` 身份。该身份只记录根 OS PID、
+Unix process-group ID，以及 Windows descendant/job 的不透明标识（均为可选字段），不包含
+命令、参数、环境、路径或 secret。pipe 与 PTY 使用同一身份抽象终止 descendant tree。
+
 ### 12.1 x86_64 构建和 CI 契约
 
 支持的正式主机目标固定为 Linux `x86_64-unknown-linux-gnu` 和 Windows
