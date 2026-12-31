@@ -639,6 +639,16 @@ pub enum MessageDeliveryStatusDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MessageDeliveryDto {
+    #[serde(default)]
+    pub operation_id: Option<Uuid>,
+    #[serde(default)]
+    pub causation_id: Option<Uuid>,
+    #[serde(default)]
+    pub correlation_id: Option<Uuid>,
+    #[serde(default)]
+    pub host_id: Option<Uuid>,
+    #[serde(default)]
+    pub accepted_at: Option<String>,
     pub id: Uuid,
     pub project_id: Uuid,
     pub message_id: Uuid,
@@ -677,6 +687,16 @@ pub enum HumanDecisionStatusDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HumanDecisionDto {
+    #[serde(default)]
+    pub operation_id: Option<Uuid>,
+    #[serde(default)]
+    pub causation_id: Option<Uuid>,
+    #[serde(default)]
+    pub correlation_id: Option<Uuid>,
+    #[serde(default)]
+    pub host_id: Option<Uuid>,
+    #[serde(default)]
+    pub accepted_at: Option<String>,
     pub id: Uuid,
     pub project_id: Uuid,
     pub question: String,
@@ -1022,5 +1042,104 @@ impl Default for SnapshotResponseDto {
             snapshot_reason: None,
             extra: Map::new(),
         }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CommandResponseDto {
+    pub request_id: Uuid,
+    pub command: String,
+    pub accepted: bool,
+    pub result: Value,
+    pub operation_id: Option<Uuid>,
+    pub causation_id: Option<Uuid>,
+    pub correlation_id: Option<Uuid>,
+    pub host_id: Option<Uuid>,
+    pub accepted_at: Option<String>,
+}
+impl Default for CommandResponseDto {
+    fn default() -> Self {
+        Self {
+            request_id: Uuid::nil(),
+            command: String::new(),
+            accepted: false,
+            result: Value::Null,
+            operation_id: None,
+            causation_id: None,
+            correlation_id: None,
+            host_id: None,
+            accepted_at: None,
+        }
+    }
+}
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct EventEnvelopeDto {
+    pub r#type: String,
+    pub protocol: u32,
+    pub event: Value,
+    pub operation_id: Option<Uuid>,
+    pub causation_id: Option<Uuid>,
+    pub correlation_id: Option<Uuid>,
+    pub host_id: Option<Uuid>,
+}
+impl Default for EventEnvelopeDto {
+    fn default() -> Self {
+        Self {
+            r#type: String::new(),
+            protocol: PROTOCOL_VERSION,
+            event: Value::Null,
+            operation_id: None,
+            causation_id: None,
+            correlation_id: None,
+            host_id: None,
+        }
+    }
+}
+
+impl fmt::Debug for CommandResponseDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommandResponseDto")
+            .field("request_id", &self.request_id)
+            .field("command", &self.command)
+            .field("accepted", &self.accepted)
+            .field("operation_id", &self.operation_id)
+            .field("causation_id", &self.causation_id)
+            .field("correlation_id", &self.correlation_id)
+            .field("host_id", &self.host_id)
+            .field("accepted_at", &self.accepted_at)
+            .finish()
+    }
+}
+impl fmt::Debug for EventEnvelopeDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EventEnvelopeDto")
+            .field("type", &self.r#type)
+            .field("protocol", &self.protocol)
+            .field("operation_id", &self.operation_id)
+            .field("causation_id", &self.causation_id)
+            .field("correlation_id", &self.correlation_id)
+            .field("host_id", &self.host_id)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod correlation_tests {
+    use super::*;
+    #[test]
+    fn legacy_and_unknown_fields_decode() {
+        let legacy: CommandResponseDto = serde_json::from_value(serde_json::json!({"request_id":"00000000-0000-0000-0000-000000000001","command":"run","accepted":true,"result":{"token":"secret"}})).unwrap();
+        assert!(legacy.operation_id.is_none());
+        let envelope: EventEnvelopeDto = serde_json::from_value(serde_json::json!({"type":"task.updated","protocol":1,"event":{"path":"private"},"future":"ignored"})).unwrap();
+        assert_eq!(envelope.protocol, 1);
+    }
+    #[test]
+    fn debug_redacts_payload_values() {
+        let response: CommandResponseDto = serde_json::from_value(serde_json::json!({"request_id":"00000000-0000-0000-0000-000000000001","command":"run","accepted":true,"result":{"token":"secret","prompt":"hidden"}})).unwrap();
+        let debug = format!("{response:?}");
+        assert!(!debug.contains("secret"));
+        assert!(!debug.contains("hidden"));
     }
 }
