@@ -1,18 +1,117 @@
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MessageDeliveryStatus { Pending, Accepted, Ignored, Running, Done, Failed }
-impl MessageDeliveryStatus { fn as_str(self)->&'static str { match self {Self::Pending=>"pending",Self::Accepted=>"accepted",Self::Ignored=>"ignored",Self::Running=>"running",Self::Done=>"done",Self::Failed=>"failed"} } }
+pub enum MessageDeliveryStatus {
+    Pending,
+    Accepted,
+    Ignored,
+    Running,
+    Done,
+    Failed,
+}
+impl MessageDeliveryStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Accepted => "accepted",
+            Self::Ignored => "ignored",
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
+}
 #[derive(Debug, Clone)]
-pub struct MessageDelivery { pub id: Uuid, pub project_id: ProjectId, pub message_id: MessageId, pub bot_id: Option<BotId>, pub task_id: Option<TaskId>, pub run_id: Option<RunId>, pub status: String, pub attempt: i64, pub request_id: Uuid, pub version: i64, pub created_at: DateTime<Utc>, pub updated_at: DateTime<Utc> }
+pub struct MessageDelivery {
+    pub id: Uuid,
+    pub project_id: ProjectId,
+    pub message_id: MessageId,
+    pub bot_id: Option<BotId>,
+    pub task_id: Option<TaskId>,
+    pub run_id: Option<RunId>,
+    pub status: String,
+    pub attempt: i64,
+    pub request_id: Uuid,
+    pub version: i64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
 
-fn safe(s:&str,max:usize)->Result<(),StorageError>{ if s.len()>max || s.chars().any(|c|c.is_control()) { return Err(StorageError::InvalidOperationIntent) } Ok(()) }
+fn safe(s: &str, max: usize) -> Result<(), StorageError> {
+    if s.len() > max || s.chars().any(|c| c.is_control()) {
+        return Err(StorageError::InvalidOperationIntent);
+    }
+    Ok(())
+}
 impl Database {
- pub fn create_message_delivery(&self, project_id:ProjectId, message_id:MessageId, bot_id:Option<BotId>, task_id:Option<TaskId>, request_id:Uuid)->Result<MessageDelivery,StorageError>{
-  let mut c=self.lock(); let tx=c.transaction()?; let now=Utc::now(); let id=Uuid::new_v4();
-  tx.execute("INSERT INTO message_deliveries(id,project_id,message_id,bot_id,task_id,status,request_id,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,'pending',?6,?7,?7)",params![id.to_string(),project_id.to_string(),message_id.to_string(),bot_id.map(|x|x.to_string()),task_id.map(|x|x.to_string()),request_id.to_string(),now.to_rfc3339()])?;
-  append_event_tx(&tx,"message_delivery.created","message_delivery",id.to_string(),serde_json::json!({"status":"pending","version":1}),now)?; tx.commit()?; drop(c); self.notify_events(); self.get_message_delivery(id)
- }
- pub fn get_message_delivery(&self,id:Uuid)->Result<MessageDelivery,StorageError>{ let c=self.lock(); c.query_row("SELECT id,project_id,message_id,bot_id,task_id,run_id,status,attempt,request_id,version,created_at,updated_at FROM message_deliveries WHERE id=?1",[id.to_string()],|r|Ok(MessageDelivery{id:parse_uuid(r.get(0)?)?,project_id:parse_uuid(r.get(1)?)?,message_id:parse_uuid(r.get(2)?)?,bot_id:r.get::<_,Option<String>>(3)?.map(parse_uuid).transpose()?,task_id:r.get::<_,Option<String>>(4)?.map(parse_uuid).transpose()?,run_id:r.get::<_,Option<String>>(5)?.map(parse_uuid).transpose()?,status:r.get(6)?,attempt:r.get(7)?,request_id:parse_uuid(r.get(8)?)?,version:r.get(9)?,created_at:parse_time(r.get(10)?)?,updated_at:parse_time(r.get(11)?)?})).optional()?.ok_or(StorageError::NotFound{kind:"message_delivery",id:id.to_string()}) }
- pub fn transition_message_delivery(&self,id:Uuid,status:MessageDeliveryStatus,run_id:Option<RunId>,expected_version:i64)->Result<(),StorageError>{ let mut c=self.lock(); let tx=c.transaction()?; let current:i64=tx.query_row("SELECT version FROM message_deliveries WHERE id=?1",[id.to_string()],|r|r.get(0)).map_err(StorageError::from)?; if current!=expected_version{return Err(StorageError::VersionConflict{kind:"message_delivery",id:id.to_string(),expected:expected_version,actual:current})} let now=Utc::now(); tx.execute("UPDATE message_deliveries SET status=?1,run_id=?2,version=version+1,updated_at=?3 WHERE id=?4",params![status.as_str(),run_id.map(|x|x.to_string()),now.to_rfc3339(),id.to_string()])?; append_event_tx(&tx,"message_delivery.updated","message_delivery",id.to_string(),serde_json::json!({"status":status.as_str(),"version":current+1}),now)?; tx.commit()?; drop(c); self.notify_events(); Ok(()) }
+    pub fn create_message_delivery(
+        &self,
+        project_id: ProjectId,
+        message_id: MessageId,
+        bot_id: Option<BotId>,
+        task_id: Option<TaskId>,
+        request_id: Uuid,
+    ) -> Result<MessageDelivery, StorageError> {
+        safe(&request_id.to_string(), 64)?;
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        let now = Utc::now();
+        let id = Uuid::new_v4();
+        tx.execute("INSERT INTO message_deliveries(id,project_id,message_id,bot_id,task_id,status,request_id,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,'pending',?6,?7,?7)",params![id.to_string(),project_id.to_string(),message_id.to_string(),bot_id.map(|x|x.to_string()),task_id.map(|x|x.to_string()),request_id.to_string(),now.to_rfc3339()])?;
+        append_event_tx(
+            &tx,
+            "message_delivery.created",
+            "message_delivery",
+            id.to_string(),
+            serde_json::json!({"status":"pending","version":1}),
+            now,
+        )?;
+        tx.commit()?;
+        drop(c);
+        self.notify_events();
+        self.get_message_delivery(id)
+    }
+    pub fn get_message_delivery(&self, id: Uuid) -> Result<MessageDelivery, StorageError> {
+        let c = self.lock();
+        c.query_row("SELECT id,project_id,message_id,bot_id,task_id,run_id,status,attempt,request_id,version,created_at,updated_at FROM message_deliveries WHERE id=?1",[id.to_string()],|r|Ok(MessageDelivery{id:parse_uuid(r.get(0)?)?,project_id:parse_uuid(r.get(1)?)?,message_id:parse_uuid(r.get(2)?)?,bot_id:r.get::<_,Option<String>>(3)?.map(parse_uuid).transpose()?,task_id:r.get::<_,Option<String>>(4)?.map(parse_uuid).transpose()?,run_id:r.get::<_,Option<String>>(5)?.map(parse_uuid).transpose()?,status:r.get(6)?,attempt:r.get(7)?,request_id:parse_uuid(r.get(8)?)?,version:r.get(9)?,created_at:parse_time(r.get(10)?)?,updated_at:parse_time(r.get(11)?)?})).optional()?.ok_or(StorageError::NotFound{kind:"message_delivery",id:id.to_string()})
+    }
+    pub fn transition_message_delivery(
+        &self,
+        id: Uuid,
+        status: MessageDeliveryStatus,
+        run_id: Option<RunId>,
+        expected_version: i64,
+    ) -> Result<(), StorageError> {
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        let current: i64 = tx
+            .query_row(
+                "SELECT version FROM message_deliveries WHERE id=?1",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(StorageError::from)?;
+        if current != expected_version {
+            return Err(StorageError::VersionConflict {
+                kind: "message_delivery",
+                id: id.to_string(),
+                expected: expected_version,
+                actual: current,
+            });
+        }
+        let now = Utc::now();
+        tx.execute("UPDATE message_deliveries SET status=?1,run_id=?2,version=version+1,updated_at=?3 WHERE id=?4",params![status.as_str(),run_id.map(|x|x.to_string()),now.to_rfc3339(),id.to_string()])?;
+        append_event_tx(
+            &tx,
+            "message_delivery.updated",
+            "message_delivery",
+            id.to_string(),
+            serde_json::json!({"status":status.as_str(),"version":current+1}),
+            now,
+        )?;
+        tx.commit()?;
+        drop(c);
+        self.notify_events();
+        Ok(())
+    }
 }
