@@ -1207,6 +1207,10 @@ Release workflow 必须使用与 CI 相同的两个目标三元组，并将资�
 - [Tailscale 机器共享](https://tailscale.com/docs/features/sharing)
 - [T3 Code architecture](https://github.com/livemapai/t3code/blob/livemap/docs/internals/01_architecture.md)
 
+### Protocol v1 correlation DTO compatibility
+
+Remote typed correlation projections are additive DTOs. `CommandResponseDto`, `EventEnvelopeDto`, and delivery/decision DTOs accept missing correlation metadata for legacy Hosts and ignore unknown fields. The server-side protocol model remains unchanged in v1, so these fields are available through typed remote projections without changing existing endpoints or wire construction APIs. Debug output exposes only scalar status fields and opaque IDs, while payload values are intentionally omitted.
+
 ### Protocol v1 typed connect and snapshot compatibility
 
 `ConnectResponse` and `SnapshotResponse` retain their legacy JSON fields. Clients may
