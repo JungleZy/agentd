@@ -429,13 +429,49 @@ fn queries_run_journal_with_filters_limit_and_safe_legacy_failure() {
 #[test]
 fn journal_query_does_not_trust_cross_bot_run_markers() {
     let database = Database::open_in_memory().expect("database opens");
-    let project = database.create_project("p".into(), "/tmp/p".into()).expect("project");
-    let bot = database.create_bot(project.id, "one".into(), "r".into(), AgentKind::Custom, String::new()).expect("bot");
-    let other_bot = database.create_bot(project.id, "two".into(), "r".into(), AgentKind::Custom, String::new()).expect("bot");
-    let task = database.create_task(project.id, "t".into(), String::new(), Some(bot.id)).expect("task");
-    let run = database.create_run(project.id, task.id, bot.id, None).expect("run");
-    database.upsert_bot_memory_note(other_bot.id, "journal/leak", format!("- [00:00Z] secret [run:{}]", run.id), None).expect("crafted note");
-    assert!(database.query_run_journal(RunJournalQuery { run_id: Some(run.id), limit: 10, ..Default::default() }).expect("query").is_empty());
+    let project = database
+        .create_project("p".into(), "/tmp/p".into())
+        .expect("project");
+    let bot = database
+        .create_bot(
+            project.id,
+            "one".into(),
+            "r".into(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot");
+    let other_bot = database
+        .create_bot(
+            project.id,
+            "two".into(),
+            "r".into(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot");
+    let task = database
+        .create_task(project.id, "t".into(), String::new(), Some(bot.id))
+        .expect("task");
+    let run = database
+        .create_run(project.id, task.id, bot.id, None)
+        .expect("run");
+    database
+        .upsert_bot_memory_note(
+            other_bot.id,
+            "journal/leak",
+            format!("- [00:00Z] secret [run:{}]", run.id),
+            None,
+        )
+        .expect("crafted note");
+    assert!(database
+        .query_run_journal(RunJournalQuery {
+            run_id: Some(run.id),
+            limit: 10,
+            ..Default::default()
+        })
+        .expect("query")
+        .is_empty());
 }
 
 #[test]
