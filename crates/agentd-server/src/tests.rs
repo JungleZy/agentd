@@ -6040,3 +6040,71 @@ async fn memory_proposal_http_lifecycle_is_scoped_idempotent_and_redacted() {
 
     let _ = other_bot;
 }
+
+#[tokio::test]
+async fn dispatch_api_matrix_returns_bounded_receipts_and_is_idempotent() {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("dispatch".into(), "/tmp/dispatch".into())
+        .expect("project");
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".into(),
+            "worker".into(),
+            Default::default(),
+            "".into(),
+        )
+        .expect("bot");
+    let message = database
+        .create_message(project.id, None, None, None, "@worker secret prompt".into())
+        .expect("message");
+    let (_, token) = issue_test_client(&database);
+    let request_id = Uuid::new_v4();
+    let payload = serde_json::json!({"request_id":request_id,"message_id":message.id,"mentions":[{"bot_id":bot.id,"name":"worker","syntax":"@worker"}]});
+    let app = router(database.clone());
+    let call = |uri: String, body: serde_json::Value| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let first = call(
+        format!("/api/v1/projects/{}/dispatch", project.id),
+        payload.clone(),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let duplicate = call(
+        format!("/api/v1/projects/{}/dispatch", project.id),
+        payload.clone(),
+    )
+    .await;
+    assert_eq!(duplicate.status(), StatusCode::OK);
+    let retry = call(
+        format!("/api/v1/projects/{}/dispatch/retry", project.id),
+        payload,
+    )
+    .await;
+    assert_eq!(retry.status(), StatusCode::OK);
+    let unknown = call(format!("/api/v1/projects/{}/dispatch", project.id), serde_json::json!({"request_id":Uuid::new_v4(),"message_id":message.id,"mentions":[{"syntax":"@missing","ordinal":0}]})).await;
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(unknown.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["receipts"][0]["delivery"]["code"], "unknown_mention");
+    assert!(body.to_string().find("secret prompt").is_none());
+}

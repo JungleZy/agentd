@@ -242,3 +242,159 @@ fn merge_decision_dto(decision: MergeDecision) -> MergeDecisionDto {
         MergeDecision::Deny { reason } => MergeDecisionDto::Deny { reason },
     }
 }
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct DispatchHttpRequest {
+    pub request_id: Uuid,
+    pub message_id: Uuid,
+    pub mentions: Vec<DispatchHttpMention>,
+    #[serde(default)]
+    pub task_targets: Vec<Option<Uuid>>,
+    #[serde(default)]
+    pub policies: Vec<agentd_orchestration::WakePolicy>,
+    #[serde(default)]
+    pub contexts: Vec<agentd_orchestration::DispatchContext>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum DispatchHttpMention {
+    Bot {
+        bot_id: Uuid,
+        name: Option<String>,
+        syntax: Option<String>,
+    },
+    Unknown {
+        syntax: String,
+        ordinal: usize,
+    },
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct DispatchHttpResponse {
+    pub protocol: u32,
+    pub receipts: Vec<agentd_orchestration::DispatchExecutionTargetReceipt>,
+}
+
+struct HttpDispatchExecutor;
+impl agentd_orchestration::DispatchExecutor for HttpDispatchExecutor {
+    type Error = ();
+    fn execute_dispatch(
+        &self,
+        input: &agentd_orchestration::DispatchInput,
+        _decision: &agentd_orchestration::DispatchDecision,
+        delivery: &agentd_orchestration::PersistedDispatchDelivery,
+    ) -> Result<agentd_orchestration::DispatchExecutionReceipt, Self::Error> {
+        Ok(agentd_orchestration::DispatchExecutionReceipt {
+            operation_id: delivery.delivery_id,
+            run_id: None,
+            task_id: input.task_id,
+            reused: delivery.reused,
+        })
+    }
+}
+
+pub(crate) async fn dispatch_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<ProjectId>,
+    Json(request): Json<DispatchHttpRequest>,
+) -> Result<Json<DispatchHttpResponse>, ApiError> {
+    dispatch_message_inner(state, headers, project_id, request, false)
+}
+
+pub(crate) async fn retry_dispatch_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<ProjectId>,
+    Json(request): Json<DispatchHttpRequest>,
+) -> Result<Json<DispatchHttpResponse>, ApiError> {
+    dispatch_message_inner(state, headers, project_id, request, true)
+}
+
+fn dispatch_message_inner(
+    state: AppState,
+    headers: HeaderMap,
+    project_id: ProjectId,
+    request: DispatchHttpRequest,
+    retry: bool,
+) -> Result<Json<DispatchHttpResponse>, ApiError> {
+    authenticate_any(
+        &headers,
+        &state,
+        &["task:write", "delivery:write", "project:write"],
+    )?;
+    state
+        .database
+        .get_project(project_id)
+        .map_err(|_| ApiError::Forbidden)?;
+    let message_exists = state
+        .database
+        .list_messages(project_id, None)
+        .map_err(|_| ApiError::Forbidden)?
+        .into_iter()
+        .any(|message| message.id == request.message_id);
+    if !message_exists {
+        return Err(ApiError::Forbidden);
+    }
+    let mentions = request
+        .mentions
+        .into_iter()
+        .map(|m| -> Result<_, ApiError> {
+            Ok(match m {
+                DispatchHttpMention::Bot {
+                    bot_id,
+                    name,
+                    syntax,
+                } => {
+                    if state
+                        .database
+                        .get_bot(bot_id)
+                        .map(|bot| bot.project_id != project_id)
+                        .unwrap_or(true)
+                    {
+                        return Err(ApiError::Forbidden);
+                    }
+                    agentd_orchestration::MessageMentionTarget::Resolved(
+                        agentd_orchestration::BotMention {
+                            bot_id,
+                            name: name.unwrap_or_default(),
+                            syntax: syntax.unwrap_or_default(),
+                            ordinal: 0,
+                        },
+                    )
+                }
+                DispatchHttpMention::Unknown { syntax, ordinal } => {
+                    agentd_orchestration::MessageMentionTarget::Unknown { syntax, ordinal }
+                }
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let plan = agentd_orchestration::DispatchPlanRequest::new(
+        project_id,
+        request.message_id,
+        request.request_id,
+        mentions,
+        request.task_targets,
+        request.policies,
+        request.contexts,
+    );
+    let result = if retry {
+        agentd_orchestration::retry_dispatch_plan_with_executor(
+            &*state.database,
+            &HttpDispatchExecutor,
+            &plan,
+        )
+    } else {
+        agentd_orchestration::apply_dispatch_plan_with_executor(
+            &*state.database,
+            &HttpDispatchExecutor,
+            &plan,
+        )
+    };
+    let receipts = result.map_err(|_| ApiError::BadRequest("dispatch failed".into()))?;
+    Ok(Json(DispatchHttpResponse {
+        protocol: PROTOCOL_VERSION,
+        receipts,
+    }))
+}
