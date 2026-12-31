@@ -214,6 +214,87 @@ fn dispatch_decision_rejects_missing_permission_and_blocked_dependencies() {
 }
 
 #[test]
+fn message_delivery_plan_is_deterministic_and_explicit() {
+    let project = Uuid::from_u128(200);
+    let message = Uuid::from_u128(201);
+    let request = Uuid::from_u128(202);
+    let bot = Uuid::from_u128(203);
+    let mentions = vec![
+        MessageMentionTarget::Resolved(BotMention {
+            bot_id: bot,
+            name: "构建者".into(),
+            syntax: "@构建者".into(),
+            ordinal: 0,
+        }),
+        MessageMentionTarget::Unknown {
+            syntax: "@未知".into(),
+            ordinal: 1,
+        },
+        MessageMentionTarget::Resolved(BotMention {
+            bot_id: bot,
+            name: "构建者".into(),
+            syntax: "@构建者".into(),
+            ordinal: 2,
+        }),
+    ];
+    let policies = vec![
+        WakePolicy::WhenIdle,
+        WakePolicy::Never,
+        WakePolicy::CreateTask,
+    ];
+    let contexts = vec![
+        DispatchContext {
+            has_active_run: true,
+            ..DispatchContext::default()
+        },
+        DispatchContext::default(),
+        DispatchContext {
+            dependencies_satisfied: false,
+            ..DispatchContext::default()
+        },
+    ];
+    let a = plan_message_deliveries(
+        project,
+        message,
+        request,
+        &mentions,
+        &[],
+        &policies,
+        &contexts,
+    );
+    let b = plan_message_deliveries(
+        project,
+        message,
+        request,
+        &mentions,
+        &[],
+        &policies,
+        &contexts,
+    );
+    assert_eq!(a, b);
+    assert_eq!(a.len(), 3);
+    assert!(matches!(a[1].target, MessageMentionTarget::Unknown { .. }));
+    assert!(matches!(
+        a[0].decision,
+        Some(DispatchDecision::Pending {
+            reason: DispatchReason::ActiveRun,
+            ..
+        })
+    ));
+    assert!(matches!(
+        a[2].decision,
+        Some(DispatchDecision::Pending {
+            reason: DispatchReason::DependenciesBlocked,
+            ..
+        })
+    ));
+    let debug = format!("{:?}", a);
+    assert!(debug.contains("构建者"));
+    assert!(!debug.contains("secret"));
+    assert!(!debug.contains("/home/") && !debug.contains("secret"));
+}
+
+#[test]
 fn project_tool_catalog_marks_high_privilege_tools() {
     let descriptors = project_tool_descriptors();
     for name in ["task.merge", "project.push", "worktree.cleanup"] {

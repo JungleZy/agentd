@@ -101,19 +101,21 @@ fn derive_dispatch_request_id(
     bot_id: BotId,
     ordinal: usize,
 ) -> Uuid {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    request_id.hash(&mut h);
-    message_id.hash(&mut h);
-    bot_id.hash(&mut h);
-    ordinal.hash(&mut h);
-    let a = h.finish();
-    let mut h2 = std::collections::hash_map::DefaultHasher::new();
-    ordinal.hash(&mut h2);
-    bot_id.hash(&mut h2);
-    message_id.hash(&mut h2);
-    request_id.hash(&mut h2);
-    Uuid::from_u128(((a as u128) << 64) | h2.finish() as u128)
+    // FNV-1a is specified over bytes here so the identity is stable across
+    // Rust versions and platforms. The field order is part of this contract.
+    let mut bytes = Vec::with_capacity(16 * 3 + 8);
+    bytes.extend_from_slice(request_id.as_bytes());
+    bytes.extend_from_slice(message_id.as_bytes());
+    bytes.extend_from_slice(bot_id.as_bytes());
+    bytes.extend_from_slice(&(ordinal as u64).to_le_bytes());
+    let mut a = 0xcbf29ce484222325u64;
+    let mut b = 0x84222325cbf29ce4u64;
+    for byte in bytes {
+        a = (a ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        b = (b ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        b = b.rotate_left(7);
+    }
+    Uuid::from_u128(((a as u128) << 64) | b as u128)
 }
 
 /// Permission supplied by the transport or coordinator before dispatch.
