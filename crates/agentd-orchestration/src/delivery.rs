@@ -1,7 +1,10 @@
 use crate::mentions::BotMention;
 use agentd_domain::{BotId, BotRun, MessageId, ProjectId, RunStatus, TaskId};
+use agentd_storage::{Database, MessageDelivery, StorageError};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 
 /// How a resolved mention may wake a Bot.
@@ -42,6 +45,171 @@ pub struct PlannedDelivery {
     pub decision: Option<DispatchDecision>,
 }
 
+/// The complete input to [`apply_dispatch_plan`].  The mention list and the
+/// parallel arrays are caller-owned values.  They are evaluated in memory and
+/// only the resulting IDs and the request identity are sent to persistence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchPlanRequest {
+    pub project_id: ProjectId,
+    pub message_id: MessageId,
+    pub request_id: Uuid,
+    pub mentions: Vec<MessageMentionTarget>,
+    pub task_targets: Vec<Option<TaskId>>,
+    pub policies: Vec<WakePolicy>,
+    pub contexts: Vec<DispatchContext>,
+}
+
+impl DispatchPlanRequest {
+    pub fn new(
+        project_id: ProjectId,
+        message_id: MessageId,
+        request_id: Uuid,
+        mentions: Vec<MessageMentionTarget>,
+        task_targets: Vec<Option<TaskId>>,
+        policies: Vec<WakePolicy>,
+        contexts: Vec<DispatchContext>,
+    ) -> Self {
+        Self {
+            project_id,
+            message_id,
+            request_id,
+            mentions,
+            task_targets,
+            policies,
+            contexts,
+        }
+    }
+}
+
+/// A storage adapter for the delivery-planner application boundary.
+///
+/// Implementations must make the create-or-reuse operation idempotent for the
+/// `(project_id, message_id, bot_id, task_id)` target as well as for
+/// `request_id`.  The orchestration layer never starts a process or selects a
+/// provider through this trait.
+pub trait DispatchPlanPersistence {
+    type Error;
+
+    fn create_or_reuse_dispatch_delivery(
+        &self,
+        project_id: ProjectId,
+        message_id: MessageId,
+        bot_id: BotId,
+        task_id: Option<TaskId>,
+        request_id: Uuid,
+    ) -> Result<PersistedDispatchDelivery, Self::Error>;
+}
+
+/// Alias for callers that describe this boundary as delivery persistence.
+pub use DispatchPlanPersistence as DeliveryPersistence;
+
+/// The safe identity returned after a delivery intent has been persisted.
+/// This value intentionally contains no message text, prompt, path,
+/// credential, provider, or operating-system detail.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersistedDispatchDelivery {
+    pub delivery_id: Uuid,
+    pub request_id: Uuid,
+    pub reused: bool,
+}
+
+/// Stable machine-readable outcomes for one per-target dispatch receipt.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchReceiptCode {
+    Accepted,
+    UnknownMention,
+    DuplicateTarget,
+    PolicyNever,
+    ActiveRun,
+    DependenciesBlocked,
+    PermissionDenied,
+    MissingTask,
+    TaskCreationDenied,
+}
+
+impl DispatchReceiptCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::UnknownMention => "unknown_mention",
+            Self::DuplicateTarget => "duplicate_target",
+            Self::PolicyNever => "policy_never",
+            Self::ActiveRun => "active_run",
+            Self::DependenciesBlocked => "dependencies_blocked",
+            Self::PermissionDenied => "permission_denied",
+            Self::MissingTask => "missing_task",
+            Self::TaskCreationDenied => "task_creation_denied",
+        }
+    }
+}
+
+impl fmt::Display for DispatchReceiptCode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// A bounded, redacted receipt for one mention target.  A receipt acknowledges
+/// only that a delivery intent was persisted or reused.  It never claims that
+/// a Task, Run, process, or provider operation has started.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DispatchTargetReceipt {
+    pub ordinal: usize,
+    pub project_id: ProjectId,
+    pub message_id: MessageId,
+    pub bot_id: Option<BotId>,
+    pub task_id: Option<TaskId>,
+    pub delivery_id: Option<Uuid>,
+    pub request_id: Option<Uuid>,
+    pub action: DispatchAction,
+    pub code: DispatchReceiptCode,
+    pub persisted: bool,
+    pub reused: bool,
+}
+
+/// Compatibility aliases for the public application vocabulary.
+pub type DispatchPlanApplicationRequest = DispatchPlanRequest;
+pub type DispatchPlanReceipt = DispatchTargetReceipt;
+pub type DeliveryReceipt = DispatchTargetReceipt;
+
+impl DispatchTargetReceipt {
+    pub fn code_str(&self) -> &'static str {
+        self.code.as_str()
+    }
+}
+
+/// Errors at the persistence boundary.  The display text is deliberately
+/// generic so an underlying storage diagnostic cannot leak into a protocol
+/// receipt or task message.
+pub enum DispatchPlanApplyError<E> {
+    Persistence(E),
+}
+
+impl<E> fmt::Debug for DispatchPlanApplyError<E> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Persistence(_) => formatter
+                .debug_struct("DispatchPlanApplyError")
+                .field("kind", &"persistence")
+                .finish(),
+        }
+    }
+}
+
+impl<E> fmt::Display for DispatchPlanApplyError<E> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Persistence(_) => formatter.write_str("delivery persistence failed"),
+        }
+    }
+}
+
+impl<E> std::error::Error for DispatchPlanApplyError<E> {}
+
+/// Compatibility alias for callers that use the longer operation name.
+pub type DispatchPlanApplicationError<E> = DispatchPlanApplyError<E>;
+
 /// Plan all deliveries for one message. This function only constructs values
 /// and evaluates decisions. It never creates tasks, starts processes, or reads
 /// storage. Missing parallel arrays use their documented defaults.
@@ -54,7 +222,6 @@ pub fn plan_message_deliveries(
     policies: &[WakePolicy],
     contexts: &[DispatchContext],
 ) -> Vec<PlannedDelivery> {
-    let mut seen = HashSet::new();
     let mut planned = Vec::with_capacity(mentions.len());
     let mut target_seen = HashSet::new();
     for (ordinal, target) in mentions.iter().cloned().enumerate() {
@@ -67,12 +234,17 @@ pub fn plan_message_deliveries(
             });
             continue;
         };
-        let derived_request =
-            derive_dispatch_request_id(request_id, message_id, mention.bot_id, ordinal);
+        let derived_request = derive_dispatch_request_id(
+            request_id,
+            message_id,
+            mention.bot_id,
+            task_targets.get(ordinal).copied().flatten(),
+        );
         let policy = policies.get(ordinal).copied().unwrap_or_default();
         let task_id = task_targets.get(ordinal).copied().flatten();
         // Repeated mentions of the same Bot/task/policy are displayable but
-        // must not produce a second dispatchable decision.
+        // must not produce a second dispatchable decision.  Persistence also
+        // deduplicates a target when callers supply different policy values.
         if !target_seen.insert((mention.bot_id, task_id, policy)) {
             planned.push(PlannedDelivery {
                 ordinal,
@@ -92,10 +264,6 @@ pub fn plan_message_deliveries(
             policy,
         )
         .with_context(context);
-        let key = input.key();
-        if !seen.insert(key) {
-            continue;
-        }
         let decision = decide_dispatch(&input);
         planned.push(PlannedDelivery {
             ordinal,
@@ -107,19 +275,263 @@ pub fn plan_message_deliveries(
     planned
 }
 
+/// Apply a pure mention plan to a delivery persistence boundary.
+///
+/// Every resolved target is passed through `create_or_reuse_dispatch_delivery`
+/// after its pure decision is evaluated.  Unknown mentions never reach the
+/// boundary.  Duplicate targets receive a second safe receipt that points to
+/// the first target's delivery identity.  This helper records intent only. It
+/// does not create a Task, start a Run, invoke an adapter, or launch a process.
+pub fn apply_dispatch_plan<P>(
+    persistence: &P,
+    request: &DispatchPlanRequest,
+) -> Result<Vec<DispatchTargetReceipt>, DispatchPlanApplyError<P::Error>>
+where
+    P: DispatchPlanPersistence,
+{
+    let planned = plan_message_deliveries(
+        request.project_id,
+        request.message_id,
+        request.request_id,
+        &request.mentions,
+        &request.task_targets,
+        &request.policies,
+        &request.contexts,
+    );
+    let mut receipts: Vec<DispatchTargetReceipt> = Vec::with_capacity(planned.len());
+    let mut first_by_target: HashMap<(BotId, Option<TaskId>), usize> = HashMap::new();
+
+    for item in planned {
+        let MessageMentionTarget::Resolved(mention) = &item.target else {
+            receipts.push(DispatchTargetReceipt {
+                ordinal: item.ordinal,
+                project_id: request.project_id,
+                message_id: request.message_id,
+                bot_id: None,
+                task_id: None,
+                delivery_id: None,
+                request_id: None,
+                action: DispatchAction::Ignored,
+                code: DispatchReceiptCode::UnknownMention,
+                persisted: false,
+                reused: false,
+            });
+            continue;
+        };
+
+        let task_id = request.task_targets.get(item.ordinal).copied().flatten();
+        let target_key = (mention.bot_id, task_id);
+        if let Some(first_index) = first_by_target.get(&target_key).copied() {
+            let mut duplicate = receipts[first_index].clone();
+            duplicate.ordinal = item.ordinal;
+            duplicate.code = DispatchReceiptCode::DuplicateTarget;
+            duplicate.reused = true;
+            receipts.push(duplicate);
+            continue;
+        }
+
+        let input = item.input.unwrap_or_else(|| {
+            let policy = request
+                .policies
+                .get(item.ordinal)
+                .copied()
+                .unwrap_or_default();
+            let derived_request = derive_dispatch_request_id(
+                request.request_id,
+                request.message_id,
+                mention.bot_id,
+                task_id,
+            );
+            DispatchInput::new(
+                request.project_id,
+                request.message_id,
+                mention.bot_id,
+                task_id,
+                derived_request,
+                policy,
+            )
+            .with_context(
+                request
+                    .contexts
+                    .get(item.ordinal)
+                    .copied()
+                    .unwrap_or_default(),
+            )
+        });
+        let decision = item
+            .decision
+            .expect("first resolved mention plans always contain a decision");
+        let persisted = persistence
+            .create_or_reuse_dispatch_delivery(
+                input.project_id,
+                input.message_id,
+                input.bot_id,
+                input.task_id,
+                input.request_id,
+            )
+            .map_err(DispatchPlanApplyError::Persistence)?;
+        let receipt = DispatchTargetReceipt {
+            ordinal: item.ordinal,
+            project_id: input.project_id,
+            message_id: input.message_id,
+            bot_id: Some(input.bot_id),
+            task_id: input.task_id,
+            delivery_id: Some(persisted.delivery_id),
+            request_id: Some(persisted.request_id),
+            action: decision.action(),
+            code: dispatch_receipt_code(&decision),
+            persisted: true,
+            reused: persisted.reused,
+        };
+        first_by_target.insert(target_key, receipts.len());
+        receipts.push(receipt);
+    }
+
+    Ok(receipts)
+}
+
+/// Apply a dispatch plan against the built-in SQLite delivery API.
+pub fn apply_dispatch_plan_to_storage(
+    database: &Database,
+    request: &DispatchPlanRequest,
+) -> Result<Vec<DispatchTargetReceipt>, DispatchPlanApplyError<StorageError>> {
+    apply_dispatch_plan(database, request)
+}
+
+fn dispatch_receipt_code(decision: &DispatchDecision) -> DispatchReceiptCode {
+    let reason = match decision {
+        DispatchDecision::Ignored { reason, .. }
+        | DispatchDecision::Pending { reason, .. }
+        | DispatchDecision::Denied { reason, .. } => Some(*reason),
+        DispatchDecision::StartRun { .. } | DispatchDecision::CreateTask { .. } => None,
+    };
+    match reason {
+        Some(DispatchReason::PolicyNever) => DispatchReceiptCode::PolicyNever,
+        Some(DispatchReason::PermissionDenied) => DispatchReceiptCode::PermissionDenied,
+        Some(DispatchReason::ActiveRun) => DispatchReceiptCode::ActiveRun,
+        Some(DispatchReason::DependenciesBlocked) => DispatchReceiptCode::DependenciesBlocked,
+        Some(DispatchReason::MissingTask) => DispatchReceiptCode::MissingTask,
+        Some(DispatchReason::TaskCreationDenied) => DispatchReceiptCode::TaskCreationDenied,
+        None => DispatchReceiptCode::Accepted,
+    }
+}
+
+impl DispatchPlanPersistence for Database {
+    type Error = StorageError;
+
+    fn create_or_reuse_dispatch_delivery(
+        &self,
+        project_id: ProjectId,
+        message_id: MessageId,
+        bot_id: BotId,
+        task_id: Option<TaskId>,
+        request_id: Uuid,
+    ) -> Result<PersistedDispatchDelivery, Self::Error> {
+        // The storage API is idempotent by request ID.  Serializing the small
+        // lookup/create window also prevents two in-process retries with
+        // different request IDs from creating duplicate target rows.
+        static DELIVERY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let lock = DELIVERY_LOCK.get_or_init(|| Mutex::new(()));
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if let Some(existing) =
+            find_existing_dispatch_delivery(self, project_id, message_id, bot_id, task_id)?
+        {
+            return Ok(PersistedDispatchDelivery {
+                delivery_id: existing.id,
+                request_id: existing.request_id,
+                reused: true,
+            });
+        }
+
+        let delivery = self.create_message_delivery(
+            project_id,
+            message_id,
+            Some(bot_id),
+            task_id,
+            request_id,
+        )?;
+        if delivery.project_id != project_id
+            || delivery.message_id != message_id
+            || delivery.bot_id != Some(bot_id)
+            || delivery.task_id != task_id
+        {
+            return Err(StorageError::OperationRequestConflict { request_id });
+        }
+        Ok(PersistedDispatchDelivery {
+            delivery_id: delivery.id,
+            request_id: delivery.request_id,
+            reused: false,
+        })
+    }
+}
+
+/// Use the redacted event index to discover an existing identity without
+/// nesting a second storage read inside the connection guard.  The storage
+/// request-ID uniqueness check remains the durable fallback for retried calls.
+fn find_existing_dispatch_delivery(
+    database: &Database,
+    project_id: ProjectId,
+    message_id: MessageId,
+    bot_id: BotId,
+    task_id: Option<TaskId>,
+) -> Result<Option<MessageDelivery>, StorageError> {
+    let mut cursor = 0_i64;
+    loop {
+        let page = database.event_page(cursor)?;
+        if page.snapshot_required {
+            let floor = page.event_floor();
+            if floor <= cursor {
+                break;
+            }
+            cursor = floor;
+            continue;
+        }
+        for event in &page.events {
+            cursor = event.sequence;
+            if event.name != "message_delivery.created" || event.entity_kind != "message_delivery" {
+                continue;
+            }
+            let Ok(delivery_id) = Uuid::parse_str(&event.entity_id) else {
+                continue;
+            };
+            let delivery = database.get_message_delivery(delivery_id)?;
+            if delivery.project_id == project_id
+                && delivery.message_id == message_id
+                && delivery.bot_id == Some(bot_id)
+                && delivery.task_id == task_id
+            {
+                return Ok(Some(delivery));
+            }
+        }
+        if page.events.is_empty() || cursor >= page.last_event_seq {
+            break;
+        }
+    }
+    Ok(None)
+}
+
 fn derive_dispatch_request_id(
     request_id: Uuid,
     message_id: MessageId,
     bot_id: BotId,
-    ordinal: usize,
+    task_id: Option<TaskId>,
 ) -> Uuid {
     // FNV-1a is specified over bytes here so the identity is stable across
     // Rust versions and platforms. The field order is part of this contract.
-    let mut bytes = Vec::with_capacity(16 * 3 + 8);
+    // Ordinal is intentionally excluded so a retried message or a duplicate
+    // mention resolves to the same delivery identity.
+    let mut bytes = Vec::with_capacity(16 * 4 + 1);
     bytes.extend_from_slice(request_id.as_bytes());
     bytes.extend_from_slice(message_id.as_bytes());
     bytes.extend_from_slice(bot_id.as_bytes());
-    bytes.extend_from_slice(&(ordinal as u64).to_le_bytes());
+    match task_id {
+        Some(task_id) => {
+            bytes.push(1);
+            bytes.extend_from_slice(task_id.as_bytes());
+        }
+        None => bytes.push(0),
+    }
     let mut a = 0xcbf29ce484222325u64;
     let mut b = 0x84222325cbf29ce4u64;
     for byte in bytes {
