@@ -8,6 +8,19 @@ pub(crate) async fn list_projects(
     Ok(Json(json!({ "projects": state.database.list_projects()? })))
 }
 
+pub(crate) async fn list_outbox_effects(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<OutboxQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    authenticate(&headers, &state, "host:admin")?;
+    let limit = query.limit.unwrap_or(50).clamp(1, 100);
+    Ok(Json(json!({
+        "protocol": PROTOCOL_VERSION,
+        "effects": state.database.list_outbox_effects(query.status, limit)?
+    })))
+}
+
 pub(crate) async fn create_project(
     State(state): State<AppState>,
     headers: HeaderMap,

@@ -448,6 +448,53 @@ impl RemoteClient {
             .map_err(|_| RemoteError::InvalidResponse)
     }
 
+    pub async fn update_project_worktree_root(
+        &self,
+        project_id: Uuid,
+        expected_version: i64,
+        worktree_root: Option<String>,
+    ) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.patch(api_url(
+                &self.base_url,
+                &format!("/projects/{project_id}/worktree-root"),
+            )?))
+            .json(&json!({
+                "protocol": PROTOCOL_VERSION,
+                "expected_version": expected_version,
+                "worktree_root": worktree_root,
+            }))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn list_outbox_effects(
+        &self,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Value, RemoteError> {
+        let mut url = api_url(&self.base_url, "/outbox")?;
+        if let Some(status) = status {
+            url.query_pairs_mut().append_pair("status", status);
+        }
+        url.query_pairs_mut()
+            .append_pair("limit", &limit.to_string());
+        let response = self
+            .authorized(self.client.get(url))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
     pub async fn update_task_merge_policy(
         &self,
         task_id: Uuid,

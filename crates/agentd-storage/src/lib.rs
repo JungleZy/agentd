@@ -2,12 +2,13 @@ use agentd_domain::{
     transition_delivery_status, transition_task_status, AgentKind, Artifact, ArtifactId,
     ArtifactUpload, ArtifactUploadId, Bot, BotId, BotMemoryNote, BotMemorySearchHit,
     BotMemorySearchSource, BotRun, DeliveryStatus, DomainEvent, EventId, Host, HostId, Message,
-    MessageId, MessageRole, Project, ProjectId, RunId, RunStatus, Task, TaskDependency, TaskId,
-    TaskStatus,
+    MessageId, MessageRole, OutboxEffect, OutboxStatus, Project, ProjectId, RunId, RunStatus, Task,
+    TaskDependency, TaskId, TaskStatus,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use serde::Serialize;
 use serde_json::Value;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -24,6 +25,7 @@ mod events;
 mod events_store;
 mod helpers;
 mod messages;
+mod outbox;
 mod projects;
 mod runs;
 mod tasks;
@@ -32,6 +34,7 @@ mod worktrees;
 pub use auth::{AuthClient, PairingGrant};
 pub use events::{EventPage, Snapshot, SnapshotBot, EVENT_PAGE_SIZE, EVENT_REPLAY_WINDOW};
 pub(crate) use helpers::*;
+pub(crate) use outbox::enqueue_outbox_effect_tx;
 
 pub type SharedDatabase = Arc<Database>;
 

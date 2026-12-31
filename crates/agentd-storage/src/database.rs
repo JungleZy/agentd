@@ -51,7 +51,8 @@ impl Database {
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 version INTEGER NOT NULL DEFAULT 1,
-                merge_policy TEXT NOT NULL DEFAULT 'manual'
+                merge_policy TEXT NOT NULL DEFAULT 'manual',
+                worktree_root TEXT
             );
 
             CREATE TABLE IF NOT EXISTS host_meta (
@@ -197,6 +198,22 @@ impl Database {
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS outbox_effects (
+                id TEXT PRIMARY KEY NOT NULL,
+                kind TEXT NOT NULL,
+                entity_kind TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS outbox_effects_status_idx
+                ON outbox_effects(status, created_at);
+
             CREATE TABLE IF NOT EXISTS pairing_grants (
                 id TEXT PRIMARY KEY NOT NULL,
                 token_hash TEXT NOT NULL UNIQUE,
@@ -292,6 +309,9 @@ fn ensure_project_columns(connection: &Connection) -> Result<(), StorageError> {
             "ALTER TABLE projects ADD COLUMN merge_policy TEXT NOT NULL DEFAULT 'manual'",
             [],
         )?;
+    }
+    if !columns.iter().any(|column| column == "worktree_root") {
+        connection.execute("ALTER TABLE projects ADD COLUMN worktree_root TEXT", [])?;
     }
     Ok(())
 }

@@ -253,11 +253,15 @@ parent/
 ```
 
 用户可以在 Project 设置中指定 Host 上的 worktree 根目录。目录必须位于允许的 Host 路径中。
+服务通过 `PATCH /api/v1/projects/{project_id}/worktree-root` 更新此配置，请求携带
+`expected_version` 和可选的绝对 `worktree_root`。配置路径不能包含控制字符，路径本身及其父目录
+不能穿过符号链接。设置 `AGENTD_ALLOWED_WORKTREE_ROOTS` 后，路径必须位于
+`std::env::split_paths` 解析出的某个允许根目录内。没有设置该变量时仍拒绝 `/` 或 Windows 盘符根，
+并允许其他可检查的绝对目录。更新事件只记录项目 ID、是否配置和新版本，不记录宿主机路径。
 Worktree 的创建、移动、清理和删除只能由 Worktree Service 执行。
 
-当前本地 API 尚未提供可配置的根目录，创建路径限定在项目同级的
-`.agentd-worktrees/<project-id>/` 下。API 中的相对路径以这个目录为基准。以后增加配置根目录
-时，仍需通过 Host 的允许路径检查。
+未配置根目录时，创建路径限定在项目同级 `.agentd-worktrees/<project-id>/` 下。
+配置根目录后，API 中的相对路径以该目录为基准。两种情况都通过 Host 的允许路径检查。
 
 建议的分支命名为：
 
@@ -416,6 +420,12 @@ version
 5. 写入 command receipt
 6. 写入需要异步执行的 outbox effect
 
+需要在事务提交后执行的副作用存储在 `outbox_effects` 表。Effect 包含 `id`、`kind`、实体标识、
+脱敏的 `payload_json`、`status`、尝试次数和错误信息。状态按 `pending -> processing -> completed`
+或 `failed` 变化。Effect worker 通过原子 claim 领取 pending 项，Host 重启时会把遗留的 processing
+项复位为 pending。`GET /api/v1/outbox?status=pending&limit=50` 仅允许 `host:admin` 调用，
+用于受控检查和恢复诊断。
+
 外部副作用由 effect worker 在事务提交后执行。命令确认表示意图已经持久化，不代表 Agent
 已经启动或 Git 操作已经完成。
 
@@ -439,11 +449,13 @@ POST /api/v1/connect
 GET  /api/v1/snapshot?after=0
 POST /api/v1/commands
 GET  /api/v1/events?after=0
+GET  /api/v1/outbox?status=pending&limit=50
 GET  /api/v1/agents/probe?check_version=true
 GET  /api/v1/worktrees/{worktree_id}/diff?max_bytes=262144
 GET  /api/v1/runs/{run_id}/mcp-config
 POST /api/v1/tasks/{task_id}/delivery/evaluate
 PATCH /api/v1/projects/{project_id}/policy
+PATCH /api/v1/projects/{project_id}/worktree-root
 PATCH /api/v1/tasks/{task_id}/policy
 POST /api/v1/projects/{project_id}/schedule-provision
 GET  /api/v1/bots/{bot_id}/soul
@@ -478,6 +490,7 @@ WS   /api/v1/runs/{run_id}/terminal
 项目和 Bot 资源读取要求 `project:read`，项目和 Bot 写入要求 `project:write`，Task 写入要求
 `task:write`，Run 创建和控制要求 `run:control`，Worktree 写入要求 `project:write`。这些接口
 也可以由经过配对的远程客户端调用。
+项目 worktree 根目录配置使用 `project:write`，outbox effect 检查使用 `host:admin`。
 适配器探测接口 `GET /api/v1/agents/probe` 需要 `host:read`，并支持 `check_version=false` 跳过版本命令。
 Worktree diff 接口需要 `project:read`，返回分支、dirty 状态、相对文件列表和有界统一 diff，`max_bytes` 最大为 256 KiB。
 交付策略评估接口需要 `task:write`。服务端将已认证客户端实际授予的 scope 传入策略评估，
@@ -485,7 +498,8 @@ Worktree diff 接口需要 `project:read`，返回分支、dirty 状态、相对
 `expected_version` 原子推进 `proposed -> approved`。
 项目工具目录和调用接口分别需要 `project:read` 及工具声明的 scope。工具调用必须使用
 服务端认证得到的真实 scope，并再次校验 actor role、bot 和 project 归属。
-`hello` 和 `connect` 的能力集合增量声明 `merge_policy`、`project_tools` 与 `bot_memory`。
+`hello` 和 `connect` 的能力集合增量声明 `merge_policy`、`project_tools`、`bot_memory`、
+`project_worktree_root` 与 `outbox_effects`。
 同时声明 `run_mcp_config`，表示 Host 支持读取 Run 级便携 MCP 启动配置。
 
 `pair/create` 只接受 loopback 连接，生成默认 5 分钟有效、单次使用的邀请链接。链接中的

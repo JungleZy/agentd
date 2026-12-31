@@ -19,10 +19,13 @@ pub(crate) async fn serve_command(bind: SocketAddr, data_dir: Option<PathBuf>) -
         Database::open(&database_path)
             .with_context(|| format!("open database {}", database_path.display()))?,
     );
-    let recovered_runs = database
-        .recover_unsettled_runs()
+    let (recovered_runs, recovered_outbox_effects) = database
+        .recover_unsettled_runs_with_effects()
         .context("recover unsettled runs after host restart")?;
-    info!(recovered_runs, "agentd recovered unsettled runs");
+    info!(
+        recovered_runs,
+        recovered_outbox_effects, "agentd recovered unsettled runs and outbox effects"
+    );
     let listener = TcpListener::bind(bind)
         .await
         .with_context(|| format!("bind agentd to {bind}"))?;

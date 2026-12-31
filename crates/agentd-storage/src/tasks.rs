@@ -422,6 +422,19 @@ impl Database {
             serde_json::to_value(&run)?,
             now,
         )?;
+        enqueue_outbox_effect_tx(
+            &transaction,
+            "task.dispatch".to_string(),
+            "task".to_string(),
+            task_id.to_string(),
+            serde_json::json!({
+                "project_id": project_id,
+                "task_id": task_id,
+                "run_id": run.id,
+                "bot_id": bot_id,
+                "version": task_version,
+            }),
+        )?;
         transaction.commit()?;
         drop(connection);
         self.notify_events();
@@ -495,6 +508,17 @@ impl Database {
                 "version": next_version,
             }),
             now,
+        )?;
+        enqueue_outbox_effect_tx(
+            &transaction,
+            "task.delivery".to_string(),
+            "task".to_string(),
+            task_id.to_string(),
+            serde_json::json!({
+                "task_id": task_id,
+                "status": encode_delivery_status(next_status),
+                "version": next_version,
+            }),
         )?;
         transaction.commit()?;
         drop(connection);

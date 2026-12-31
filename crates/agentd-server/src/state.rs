@@ -137,6 +137,14 @@ pub struct UpdateProjectPolicyRequest {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct UpdateProjectWorktreeRootRequest {
+    #[serde(default = "default_protocol")]
+    pub protocol: u32,
+    pub expected_version: i64,
+    pub worktree_root: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct UpdateTaskPolicyRequest {
     pub expected_version: i64,
     #[serde(default)]
@@ -259,6 +267,12 @@ pub struct CreateTaskDependencyRequest {
 pub struct EventsQuery {
     pub after: Option<i64>,
     pub ticket: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct OutboxQuery {
+    pub status: Option<agentd_domain::OutboxStatus>,
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]

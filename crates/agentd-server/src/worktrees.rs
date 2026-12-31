@@ -2,6 +2,190 @@ use super::*;
 
 pub(crate) const MAX_WORKTREE_DIFF_BYTES: usize = 256 * 1024;
 
+pub(crate) async fn update_project_worktree_root(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<ProjectId>,
+    Json(request): Json<UpdateProjectWorktreeRootRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    authenticate(&headers, &state, "project:write")?;
+    let worktree_root = request
+        .worktree_root
+        .as_deref()
+        .map(canonical_worktree_root)
+        .transpose()?;
+    let project = state.database.update_project_worktree_root(
+        project_id,
+        request.expected_version,
+        worktree_root,
+    )?;
+    Ok(Json(json!({ "project": project })))
+}
+
+/// Validate and canonicalize a configured worktree root without following a
+/// symbolic link. Missing leaf directories are accepted and are created by
+/// the worktree service when the first worktree is provisioned.
+pub(crate) fn canonical_worktree_root(raw: &str) -> Result<String, ApiError> {
+    if raw.chars().any(char::is_control) {
+        return Err(ApiError::BadRequest(
+            "worktree_root must not contain control characters".to_string(),
+        ));
+    }
+    let path = FsPath::new(raw);
+    if !path.is_absolute() {
+        return Err(ApiError::BadRequest(
+            "worktree_root must be an absolute path".to_string(),
+        ));
+    }
+    let path = lexical_normalize_absolute(path).ok_or_else(|| {
+        ApiError::BadRequest("worktree_root contains an invalid path".to_string())
+    })?;
+    if is_filesystem_root(&path) {
+        return Err(ApiError::BadRequest(
+            "worktree_root must not be a filesystem root".to_string(),
+        ));
+    }
+
+    reject_symlink_ancestors(&path)?;
+    let mut existing = path.clone();
+    let mut missing = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(&existing) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(ApiError::BadRequest(
+                        "worktree_root must resolve to a directory".to_string(),
+                    ));
+                }
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let name = existing.file_name().ok_or_else(|| {
+                    ApiError::BadRequest("worktree_root must resolve to a directory".to_string())
+                })?;
+                missing.push(name.to_os_string());
+                existing.pop();
+            }
+            Err(_) => {
+                return Err(ApiError::BadRequest(
+                    "worktree_root cannot be inspected".to_string(),
+                ));
+            }
+        }
+    }
+    let canonical_existing = std::fs::canonicalize(&existing)
+        .map_err(|_| ApiError::BadRequest("worktree_root cannot be canonicalized".to_string()))?;
+    let mut canonical = canonical_existing;
+    for component in missing.iter().rev() {
+        canonical.push(component);
+    }
+
+    if let Some(allowed_roots) = std::env::var_os("AGENTD_ALLOWED_WORKTREE_ROOTS") {
+        let allowed = std::env::split_paths(&allowed_roots)
+            .map(|root| canonical_worktree_root_without_allowlist(&root))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !allowed.iter().any(|root| canonical.starts_with(root)) {
+            return Err(ApiError::BadRequest(
+                "worktree_root is outside the host allowed paths".to_string(),
+            ));
+        }
+    }
+    Ok(canonical.to_string_lossy().into_owned())
+}
+
+fn canonical_worktree_root_without_allowlist(path: &FsPath) -> Result<PathBuf, ApiError> {
+    if !path.is_absolute() {
+        return Err(ApiError::BadRequest(
+            "host allowed worktree roots must be absolute paths".to_string(),
+        ));
+    }
+    let path = lexical_normalize_absolute(path)
+        .ok_or_else(|| ApiError::BadRequest("host allowed worktree root is invalid".to_string()))?;
+    if is_filesystem_root(&path) {
+        return Err(ApiError::BadRequest(
+            "host allowed worktree root must not be a filesystem root".to_string(),
+        ));
+    }
+    reject_symlink_ancestors(&path)?;
+    let mut existing = path.clone();
+    let mut missing = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(&existing) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                return Err(ApiError::BadRequest(
+                    "host allowed worktree root must resolve to a directory".to_string(),
+                ));
+            }
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let name = existing.file_name().ok_or_else(|| {
+                    ApiError::BadRequest("host allowed worktree root is invalid".to_string())
+                })?;
+                missing.push(name.to_os_string());
+                existing.pop();
+            }
+            Err(_) => {
+                return Err(ApiError::BadRequest(
+                    "host allowed worktree root cannot be inspected".to_string(),
+                ));
+            }
+        }
+    }
+    let mut canonical = std::fs::canonicalize(&existing).map_err(|_| {
+        ApiError::BadRequest("host allowed worktree root cannot be canonicalized".to_string())
+    })?;
+    for component in missing.iter().rev() {
+        canonical.push(component);
+    }
+    Ok(canonical)
+}
+
+fn reject_symlink_ancestors(path: &FsPath) -> Result<(), ApiError> {
+    let mut current = path.to_path_buf();
+    loop {
+        if let Ok(metadata) = std::fs::symlink_metadata(&current) {
+            if metadata.file_type().is_symlink() {
+                return Err(ApiError::BadRequest(
+                    "worktree_root must not traverse a symbolic link".to_string(),
+                ));
+            }
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if parent == current {
+            break;
+        }
+        current = parent.to_path_buf();
+    }
+    Ok(())
+}
+
+fn lexical_normalize_absolute(path: &FsPath) -> Option<PathBuf> {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    Some(normalized)
+}
+
+fn is_filesystem_root(path: &FsPath) -> bool {
+    path.parent().is_none()
+        || path
+            .components()
+            .all(|component| matches!(component, Component::Prefix(_) | Component::RootDir))
+}
+
 pub(crate) async fn list_worktrees(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -38,17 +222,15 @@ pub(crate) async fn create_worktree(
         .worktrees
         .validate_repository(&project.root_path)
         .await?;
-    let allowed_root = project_root
-        .parent()
-        .unwrap_or_else(|| FsPath::new("."))
-        .join(".agentd-worktrees")
-        .join(project.id.to_string());
-    let default_path = project_root
-        .parent()
-        .unwrap_or_else(|| FsPath::new("."))
-        .join(".agentd-worktrees")
-        .join(project.id.to_string())
-        .join(&task_fragment);
+    let allowed_root = match project.worktree_root.as_deref() {
+        Some(configured) => PathBuf::from(canonical_worktree_root(configured)?),
+        None => project_root
+            .parent()
+            .unwrap_or_else(|| FsPath::new("."))
+            .join(".agentd-worktrees")
+            .join(project.id.to_string()),
+    };
+    let default_path = allowed_root.join(&task_fragment);
     let requested_path = match request.path.map(PathBuf::from) {
         Some(path) if path.is_absolute() => path,
         Some(path) => allowed_root.join(path),
@@ -162,11 +344,22 @@ pub(crate) async fn schedule_and_provision(
             return Ok(Json(result));
         }
     };
-    let allowed_root = project_root
-        .parent()
-        .unwrap_or_else(|| FsPath::new("."))
-        .join(".agentd-worktrees")
-        .join(project.id.to_string());
+    let allowed_root = match project.worktree_root.as_deref() {
+        Some(configured) => match canonical_worktree_root(configured) {
+            Ok(path) => PathBuf::from(path),
+            Err(error) => {
+                for dispatch in &mut result.dispatched {
+                    dispatch.worktree_error = Some(public_worktree_root_error(&error));
+                }
+                return Ok(Json(result));
+            }
+        },
+        None => project_root
+            .parent()
+            .unwrap_or_else(|| FsPath::new("."))
+            .join(".agentd-worktrees")
+            .join(project.id.to_string()),
+    };
     if let Err(error) = tokio::fs::create_dir_all(&allowed_root).await {
         let diagnostic = public_worktree_error(&WorktreeError::Io(error));
         for dispatch in &mut result.dispatched {
@@ -352,6 +545,13 @@ fn public_worktree_error(error: &WorktreeError) -> String {
         | WorktreeError::GitCommand(_) => "Git worktree creation failed".into(),
         WorktreeError::Io(_) => "managed worktree filesystem operation failed".into(),
         _ => "managed worktree creation failed".into(),
+    }
+}
+
+fn public_worktree_root_error(error: &ApiError) -> String {
+    match error {
+        ApiError::BadRequest(_) => "configured worktree root failed host path checks".into(),
+        _ => "configured worktree root is unavailable".into(),
     }
 }
 

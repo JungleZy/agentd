@@ -75,6 +75,136 @@ async fn health_endpoint_is_available() {
 }
 
 #[tokio::test]
+async fn worktree_root_and_outbox_endpoints_enforce_validation_and_scopes() {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("configured-root".to_string(), "/tmp/project".to_string())
+        .expect("project creates");
+    let (_, admin_token) = issue_test_client(&database);
+    let read_only_token = issue_scoped_test_client(&database, &["project:read"]);
+    let app = router(database.clone());
+
+    let relative = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/projects/{}/worktree-root", project.id))
+                .header("authorization", format!("Bearer {admin_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "protocol": 1,
+                        "expected_version": project.version,
+                        "worktree_root": "relative/worktrees",
+                    })
+                    .to_string(),
+                ))
+                .expect("relative request builds"),
+        )
+        .await
+        .expect("relative response arrives");
+    assert_eq!(relative.status(), StatusCode::BAD_REQUEST);
+
+    let root = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/projects/{}/worktree-root", project.id))
+                .header("authorization", format!("Bearer {admin_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "protocol": 1,
+                        "expected_version": project.version,
+                        "worktree_root": std::path::MAIN_SEPARATOR.to_string(),
+                    })
+                    .to_string(),
+                ))
+                .expect("root request builds"),
+        )
+        .await
+        .expect("root response arrives");
+    assert_eq!(root.status(), StatusCode::BAD_REQUEST);
+
+    let configured = std::env::temp_dir().join(format!("agentd-worktrees-{}", Uuid::new_v4()));
+    let updated = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/projects/{}/worktree-root", project.id))
+                .header("authorization", format!("Bearer {admin_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "protocol": 1,
+                        "expected_version": project.version,
+                        "worktree_root": configured,
+                    })
+                    .to_string(),
+                ))
+                .expect("configured request builds"),
+        )
+        .await
+        .expect("configured response arrives");
+    assert_eq!(updated.status(), StatusCode::OK);
+    let updated_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(updated.into_body(), usize::MAX)
+            .await
+            .expect("updated body reads"),
+    )
+    .expect("updated body parses");
+    assert!(updated_body["project"]["worktree_root"].is_string());
+    assert_eq!(updated_body["project"]["version"], project.version + 1);
+
+    let effect = database
+        .enqueue_outbox_effect(
+            "diagnostic",
+            "project",
+            project.id,
+            serde_json::json!({"project_id": project.id}),
+        )
+        .expect("effect enqueues");
+    let outbox = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/outbox?status=pending&limit=50")
+                .header("authorization", format!("Bearer {admin_token}"))
+                .body(Body::empty())
+                .expect("outbox request builds"),
+        )
+        .await
+        .expect("outbox response arrives");
+    assert_eq!(outbox.status(), StatusCode::OK);
+    let outbox_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(outbox.into_body(), usize::MAX)
+            .await
+            .expect("outbox body reads"),
+    )
+    .expect("outbox body parses");
+    assert!(outbox_body["effects"]
+        .as_array()
+        .expect("effects array")
+        .iter()
+        .any(|item| item["id"] == effect.id.to_string()));
+
+    let forbidden = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/outbox")
+                .header("authorization", format!("Bearer {read_only_token}"))
+                .body(Body::empty())
+                .expect("forbidden request builds"),
+        )
+        .await
+        .expect("forbidden response arrives");
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn bot_soul_memory_api_enforces_scopes_versions_and_search_limits() {
     let database = Arc::new(Database::open_in_memory().expect("database opens"));
     let project = database
