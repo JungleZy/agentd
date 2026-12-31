@@ -69,7 +69,7 @@ impl Database {
             }
         }
         let connection = self.lock();
-        let mut sql = String::from("SELECT n.topic,n.content,n.updated_at,r.id,r.status,e.sequence FROM bot_memory_notes n JOIN bot_runs r ON instr(n.content, '[run:' || r.id || ']') > 0 LEFT JOIN events e ON e.name='bot.memory_note_saved' AND json_extract(e.payload,'$.run_id')=r.id WHERE n.topic LIKE 'journal/%'");
+        let mut sql = String::from("SELECT DISTINCT n.topic,n.content,n.updated_at,r.id,r.status,e.sequence FROM bot_memory_notes n JOIN bot_runs r ON n.bot_id=r.bot_id AND n.project_id=r.project_id AND instr(n.content, '[run:' || r.id || ']') > 0 LEFT JOIN events e ON e.name='bot.memory_note_saved' AND json_extract(e.payload,'$.run_id')=r.id WHERE n.topic LIKE 'journal/%'");
         let mut args: Vec<String> = Vec::new();
         for (column, value) in [
             ("r.project_id", query.project_id.map(|v| v.to_string())),
@@ -93,7 +93,11 @@ impl Database {
         let mut rows = statement.query(&*values)?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            let topic: String = row.get(0)?;
+            let raw_topic: String = row.get(0)?;
+            let topic = validate_memory_topic(&raw_topic)
+                .ok()
+                .filter(|v| v.starts_with("journal/"))
+                .unwrap_or_else(|| "journal/legacy".to_string());
             let content: String = row.get(1)?;
             let updated: String = row.get(2)?;
             let run_id: RunId = Uuid::parse_str(&row.get::<_, String>(3)?)
