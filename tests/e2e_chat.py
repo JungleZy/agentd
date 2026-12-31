@@ -466,14 +466,30 @@ def main():
             lambda: next((item for item in http_json(f"{base}/api/v1/snapshot", token=token)[1]["tasks"] if item["id"] == dependency_target["id"]), {}).get("assignee_bot_id") == bot_id,
             description="task Worker Bot assignment through Web UI",
         )
-        devtools.evaluate("document.querySelector('#coordinator-schedule-button').click()")
+        assert devtools.evaluate("document.querySelector('#coordinator-auto-worktree').checked") is True
+        devtools.evaluate("document.querySelector('#coordinator-base-branch').value = 'main'; document.querySelector('#coordinator-base-branch').dispatchEvent(new Event('input', {bubbles: true})); document.querySelector('#coordinator-schedule-button').click()")
         wait_for(
             lambda: next((item for item in http_json(f"{base}/api/v1/snapshot", token=token)[1]["tasks"] if item["id"] == schedule_task["id"]), {}).get("status") == "dispatching",
             description="Coordinator schedules ready task through Web UI",
         )
+        scheduled_run = wait_for(
+            lambda: next((item for item in http_json(f"{base}/api/v1/snapshot", token=token)[1]["runs"] if item["task_id"] == schedule_task["id"] and item.get("worktree_path")), None),
+            description="Coordinator schedule binds a managed Worktree",
+        )
+        scheduled_worktree = wait_for(
+            lambda: next((item for item in http_json(f"{base}/api/v1/snapshot", token=token)[1]["worktrees"] if item.get("task_id") == schedule_task["id"]), None),
+            description="Coordinator schedule creates a managed Worktree record",
+        )
+        assert scheduled_run["worktree_path"] == scheduled_worktree["path"], (scheduled_run, scheduled_worktree)
+        assert scheduled_worktree["branch"].startswith("agentd/"), scheduled_worktree
+        assert scheduled_worktree["status"] == "ready", scheduled_worktree
         wait_for(
             lambda: "已调度" in (devtools.evaluate("document.querySelector('#coordinator-schedule-summary').textContent") or ""),
             description="Coordinator schedule result summary rendered",
+        )
+        wait_for(
+            lambda: scheduled_worktree["branch"] in (devtools.evaluate("document.querySelector('#coordinator-schedule-summary').textContent") or ""),
+            description="Coordinator schedule summary includes Worktree branch",
         )
         bot_id_json = json.dumps(bot_id)
         devtools.evaluate(f"document.querySelector('[data-action=\\\"bot-memory\\\"][data-id={bot_id_json}]')?.click()")
@@ -514,17 +530,27 @@ def main():
         assert "task.list" in tools_text, tools_text
         assert "所需 scope" in tools_text, tools_text
         assert "高权限" in tools_text, tools_text
+        devtools.evaluate("document.querySelector('#project-merge-policy').value = 'auto_after_review'; document.querySelector('#project-policy-save-button').click()")
+        wait_for(
+            lambda: next((item for item in http_json(f"{base}/api/v1/snapshot", token=token)[1]["projects"] if item["id"] == project_id), {}).get("merge_policy") == "auto_after_review",
+            description="project default merge policy saved through Web UI",
+        )
         policy_task_id = policy_task["id"]
         wait_for(
             lambda: policy_task["title"] in (devtools.evaluate("document.querySelector('#tasks-list').textContent") or ""),
             description="proposed delivery task rendered in Web UI",
         )
         policy_id_json = json.dumps(policy_task_id)
+        devtools.evaluate(f"document.querySelector('[data-task-policy={policy_id_json}]').value = 'coordinator_decides'; document.querySelector('[data-task-policy={policy_id_json}]').dispatchEvent(new Event('change', {{bubbles: true}}))")
+        wait_for(
+            lambda: next((item for item in http_json(f"{base}/api/v1/snapshot", token=token)[1]["tasks"] if item["id"] == policy_task_id), {}).get("merge_policy_override") == "coordinator_decides",
+            description="task merge policy override saved through Web UI",
+        )
+        assert devtools.evaluate(f"document.querySelector('[data-merge-policy={policy_id_json}]').value") == "coordinator_decides"
         devtools.evaluate(f"""(() => {{
             const taskId = {policy_id_json};
             const policy = document.querySelector('[data-merge-policy=\"' + taskId + '\"]');
-            policy.value = 'auto_after_tests';
-            document.querySelector('[data-merge-condition=\"tests_passed\"][data-merge-task-id=\"' + taskId + '\"]').checked = true;
+            document.querySelector('[data-merge-condition=\"coordinator_recommends_approval\"][data-merge-task-id=\"' + taskId + '\"]').checked = true;
             document.querySelector('[data-merge-condition=\"apply_if_approved\"][data-merge-task-id=\"' + taskId + '\"]').checked = true;
             document.querySelector('[data-action=\"evaluate-delivery\"][data-id=\"' + taskId + '\"]').click();
         }})()""")

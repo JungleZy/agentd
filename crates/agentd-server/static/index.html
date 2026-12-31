@@ -83,6 +83,14 @@
               <div><span class="eyebrow">项目</span><h1 id="project-name">-</h1><p id="project-path" class="muted"></p></div>
               <div id="project-stats" class="stats"></div>
             </div>
+            <section class="panel project-policy-panel" aria-live="polite">
+              <div class="section-heading"><div><span class="eyebrow">持久化配置</span><h2>项目合并策略</h2></div><span id="project-policy-state" class="status-pill">未加载</span></div>
+              <div class="project-policy-controls">
+                <label>项目默认策略<select id="project-merge-policy" aria-label="项目默认合并策略"></select></label>
+                <button id="project-policy-save-button" class="button primary small" type="button">保存项目策略</button>
+              </div>
+              <p id="project-policy-description" class="muted">任务未设置覆盖策略时继承这里的默认值。</p>
+            </section>
             <details id="project-tools-panel" class="panel project-tools-panel">
               <summary class="project-tools-summary"><span><span class="eyebrow">权限目录</span><strong>项目控制工具（Tools &amp; Scope）</strong></span><span id="project-tools-state" class="status-pill">未加载</span></summary>
               <div id="project-tools-list" class="project-tools-list" aria-live="polite"></div>
@@ -105,6 +113,8 @@
                 <div class="section-heading"><div><span class="eyebrow">执行队列</span><h2>任务</h2></div><button id="new-task-button" class="button small" type="button">添加任务</button></div>
                 <div class="schedule-toolbar" aria-label="Coordinator 调度">
                   <label>Coordinator Bot<select id="coordinator-select"><option value="">选择 Coordinator</option></select></label>
+                  <label class="schedule-worktree-option"><input id="coordinator-auto-worktree" type="checkbox" checked />自动创建并绑定 Worktree</label>
+                  <label>基线分支<input id="coordinator-base-branch" placeholder="可选，例如 main" autocomplete="off" /></label>
                   <button id="coordinator-schedule-button" class="button primary small" type="button">调度 Ready 任务</button>
                   <span id="coordinator-schedule-state" class="status-pill" aria-live="polite">等待调度</span>
                 </div>

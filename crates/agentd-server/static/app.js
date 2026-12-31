@@ -65,6 +65,8 @@
     scheduleError: '',
     scheduleLoading: false,
     scheduleRequest: 0,
+    projectPolicySaving: false,
+    projectPolicyRequest: 0,
     projectTools: [],
     toolsProjectId: null,
     toolsHostId: null,
@@ -275,6 +277,28 @@
     return globalThis.AgentdChatState || {};
   }
 
+  const MERGE_POLICY_VALUES = [
+    ['manual', 'manual · 手动'],
+    ['auto_after_tests', 'auto_after_tests · 测试通过后自动'],
+    ['auto_after_review', 'auto_after_review · 审阅通过后自动'],
+    ['coordinator_decides', 'coordinator_decides · Coordinator 决定'],
+  ];
+
+  function mergePolicyOptions(selected, includeInherited = false, inheritedLabel = '继承项目默认') {
+    const options = includeInherited
+      ? [[ '', inheritedLabel ], ...MERGE_POLICY_VALUES]
+      : MERGE_POLICY_VALUES;
+    return options.map(([value, label]) => `<option value="${escapeHtml(value)}" ${selected === value ? 'selected' : ''}>${escapeHtml(label)}</option>`).join('');
+  }
+
+  function effectiveMergePolicyDetails(project, task) {
+    const formatter = chatStateApi().formatEffectiveMergePolicy;
+    if (formatter) return formatter(project, task);
+    const override = task?.merge_policy_override;
+    const policy = override || project?.merge_policy || 'manual';
+    return { policy, label: policy, inherited: !override };
+  }
+
   function adapterProbePermissionMessage(error) {
     if (error?.status === 401) return '无法探测适配器：当前 Host 凭据无效或已过期，请重新配对。';
     if (error?.status === 403) return '无法探测适配器：当前凭据缺少 host:read 权限。请使用包含 host:read 的配对邀请。';
@@ -412,6 +436,8 @@
       state.scheduleError = '';
       state.scheduleLoading = false;
       state.scheduleRequest = Number(state.scheduleRequest || 0) + 1;
+      state.projectPolicySaving = false;
+      state.projectPolicyRequest = Number(state.projectPolicyRequest || 0) + 1;
     }
     state.projectTools = [];
     state.toolsProjectId = null;
@@ -423,6 +449,8 @@
     state.mergeEvaluationLoading = {};
     state.mergePolicySelections = {};
     state.mergeEvaluationRequest = Number(state.mergeEvaluationRequest || 0) + 1;
+    if ($('coordinator-auto-worktree')) $('coordinator-auto-worktree').checked = true;
+    if ($('coordinator-base-branch')) $('coordinator-base-branch').value = '';
     clearMcpConfigState();
     clearBotMemoryState();
     renderProjectTools();
@@ -1651,6 +1679,35 @@
     }
   }
 
+  async function updateTaskPolicy(taskId, overrideValue) {
+    const task = state.data?.tasks?.find((item) => item.id === taskId);
+    const project = selectedProject();
+    const host = activeHost();
+    if (!task || !project || !host) return;
+    if (!hasGrantedScope('task:write')) {
+      showNotice('保存任务策略需要 task:write 权限。', true);
+      renderWorkspace(project);
+      return;
+    }
+    const override = String(overrideValue || '').trim() || null;
+    try {
+      const response = await request(host, `/tasks/${encodeURIComponent(taskId)}/policy`, {
+        method: 'PATCH',
+        body: JSON.stringify({ expected_version: task.version, merge_policy_override: override }),
+      });
+      if (activeHost()?.id !== host.id || selectedProject()?.id !== project.id) return;
+      if (response?.task && Array.isArray(state.data?.tasks)) {
+        state.data.tasks = state.data.tasks.map((item) => item.id === taskId ? response.task : item);
+      }
+      delete state.mergePolicySelections[taskId];
+      renderWorkspace(project);
+      showNotice(override ? '任务策略覆盖已保存' : '任务策略覆盖已清除，已继承项目默认');
+    } catch (error) {
+      showNotice(`任务策略保存失败：${error?.message || '未知错误'}`, true);
+      if (error?.status === 409) await loadHost();
+    }
+  }
+
   function createRequestId() {
     if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
     const random = Math.floor(Math.random() * Number.MAX_SAFE_INTEGER).toString(16).padStart(13, '0');
@@ -1662,6 +1719,8 @@
     const button = $('coordinator-schedule-button');
     const stateBadge = $('coordinator-schedule-state');
     const summaryElement = $('coordinator-schedule-summary');
+    const autoWorktree = $('coordinator-auto-worktree');
+    const baseBranch = $('coordinator-base-branch');
     if (!select || !button || !stateBadge || !summaryElement) return;
     const coordinators = bots.filter((bot) => String(bot.role || '').trim().toLowerCase() === 'coordinator');
     const previous = select.value;
@@ -1678,7 +1737,11 @@
     });
     select.value = coordinators.some((bot) => bot.id === previous) ? previous : coordinators[0]?.id || '';
     select.disabled = !coordinators.length || state.scheduleLoading;
-    button.disabled = !project || !select.value || state.scheduleLoading || !hasGrantedScope('task:write');
+    const autoCreateWorktree = autoWorktree ? autoWorktree.checked : true;
+    const canSchedule = hasGrantedScope('task:write') && (!autoCreateWorktree || hasGrantedScope('project:write'));
+    button.disabled = !project || !select.value || state.scheduleLoading || !canSchedule;
+    if (autoWorktree) autoWorktree.disabled = !project || state.scheduleLoading || !hasGrantedScope('task:write');
+    if (baseBranch) baseBranch.disabled = !project || state.scheduleLoading || !autoCreateWorktree || !hasGrantedScope('project:write');
     stateBadge.className = `status-pill${state.scheduleError ? ' error' : state.scheduleLoading ? '' : state.scheduleResult ? ' ok' : ''}`;
     stateBadge.textContent = state.scheduleLoading ? '调度中…' : state.scheduleError ? '调度失败' : state.scheduleResult ? '已返回结果' : '等待调度';
     summaryElement.textContent = '';
@@ -1688,7 +1751,8 @@
     }
     if (state.scheduleResult) {
       const formatter = chatStateApi().formatScheduleResultSummary;
-      const summary = formatter ? formatter(state.scheduleResult, taskNameMap(tasks)) : null;
+      const worktrees = (state.data?.worktrees || []).filter((worktree) => worktree.project_id === project?.id);
+      const summary = formatter ? formatter(state.scheduleResult, taskNameMap(tasks), worktrees) : null;
       summaryElement.textContent = summary?.text || '调度结果已返回。';
     }
   }
@@ -1698,6 +1762,11 @@
     const host = activeHost();
     const coordinator = $('coordinator-select')?.value || '';
     if (!project || !host || !coordinator) return showNotice('请选择 Coordinator Bot。', true);
+    const autoCreateWorktree = $('coordinator-auto-worktree')?.checked !== false;
+    const baseBranch = String($('coordinator-base-branch')?.value || '').trim();
+    if (autoCreateWorktree && !hasGrantedScope('project:write')) {
+      return showNotice('自动创建并绑定 Worktree 需要 project:write 权限，请取消勾选后调度。', true);
+    }
     const requestId = createRequestId();
     const scheduleRequest = Number(state.scheduleRequest || 0) + 1;
     state.scheduleRequest = scheduleRequest;
@@ -1705,16 +1774,25 @@
     state.scheduleError = '';
     renderCoordinatorSchedule(project, projectBots(project), projectTasks(project));
     try {
-      const response = await request(host, '/commands', {
-        method: 'POST',
-        body: JSON.stringify({
-          request_id: requestId,
-          command: 'project.schedule',
-          payload: { project_id: project.id, coordinator_bot_id: coordinator },
-        }),
-      });
+      const response = autoCreateWorktree
+        ? await request(host, `/projects/${encodeURIComponent(project.id)}/schedule-provision`, {
+          method: 'POST',
+          body: JSON.stringify({
+            coordinator_bot_id: coordinator,
+            ...(baseBranch ? { base_branch: baseBranch } : {}),
+            auto_create_worktree: true,
+          }),
+        })
+        : await request(host, '/commands', {
+          method: 'POST',
+          body: JSON.stringify({
+            request_id: requestId,
+            command: 'project.schedule',
+            payload: { project_id: project.id, coordinator_bot_id: coordinator },
+          }),
+        });
       if (activeHost()?.id !== host.id || selectedProject()?.id !== project.id || state.scheduleRequest !== scheduleRequest) return;
-      state.scheduleResult = response?.result || {};
+      state.scheduleResult = autoCreateWorktree ? response || {} : response?.result || {};
       await loadHost();
       if (activeHost()?.id === host.id && selectedProject()?.id === project.id) {
         showNotice('Coordinator 调度完成');
@@ -1731,6 +1809,66 @@
     }
   }
 
+  function renderProjectPolicy(project = selectedProject()) {
+    const select = $('project-merge-policy');
+    const button = $('project-policy-save-button');
+    const stateBadge = $('project-policy-state');
+    const description = $('project-policy-description');
+    if (!select || !button || !stateBadge || !description) return;
+    const formatter = chatStateApi().normalizeMergePolicy;
+    const policy = formatter ? formatter(project?.merge_policy, 'manual') : (project?.merge_policy || 'manual');
+    select.innerHTML = mergePolicyOptions(policy);
+    select.value = policy;
+    const writable = Boolean(project && hasGrantedScope('project:write'));
+    select.disabled = !writable || state.projectPolicySaving;
+    button.disabled = !writable || state.projectPolicySaving;
+    stateBadge.className = `status-pill${state.projectPolicySaving ? '' : writable ? ' ok' : ' error'}`;
+    stateBadge.textContent = state.projectPolicySaving ? '保存中…' : writable ? '已加载' : '无写权限';
+    description.textContent = project
+      ? `当前持久化策略：${policy} · ${chatStateApi().formatMergePolicy?.(policy) || policy}。任务未设置覆盖策略时继承这里的默认值。`
+      : '选择项目后加载持久化策略。';
+  }
+
+  async function saveProjectPolicy() {
+    const project = selectedProject();
+    const host = activeHost();
+    const policy = $('project-merge-policy')?.value || '';
+    if (!project || !host) return;
+    if (!hasGrantedScope('project:write')) {
+      showNotice('保存项目策略需要 project:write 权限。', true);
+      return;
+    }
+    const requestId = Number(state.projectPolicyRequest || 0) + 1;
+    state.projectPolicyRequest = requestId;
+    state.projectPolicySaving = true;
+    renderProjectPolicy(project);
+    const isCurrent = () => state.projectPolicyRequest === requestId
+      && activeHost()?.id === host.id
+      && selectedProject()?.id === project.id;
+    try {
+      const response = await request(host, `/projects/${encodeURIComponent(project.id)}/policy`, {
+        method: 'PATCH',
+        body: JSON.stringify({ expected_version: project.version, merge_policy: policy }),
+      });
+      if (!isCurrent()) return;
+      if (response?.project && Array.isArray(state.data?.projects)) {
+        state.data.projects = state.data.projects.map((item) => item.id === project.id ? response.project : item);
+      }
+      state.mergePolicySelections = {};
+      renderProjects();
+      showNotice('项目合并策略已保存');
+    } catch (error) {
+      if (!isCurrent()) return;
+      showNotice(`项目策略保存失败：${error?.message || '未知错误'}`, true);
+      if (error?.status === 409) await loadHost();
+    } finally {
+      if (isCurrent()) {
+        state.projectPolicySaving = false;
+        renderProjectPolicy(selectedProject());
+      }
+    }
+  }
+
   function renderProjects() {
     const projects = state.data?.projects || [];
     const select = $('project-select');
@@ -1743,6 +1881,7 @@
     $('empty-state').hidden = projects.length > 0;
     $('workspace').hidden = projects.length === 0;
     if (project) renderWorkspace(project);
+    renderProjectPolicy(project);
     saveState();
     renderCommandPalette();
   }
@@ -1991,7 +2130,9 @@
     const eligible = ['review', 'completed'].includes(task.status) && task.delivery_status === 'proposed';
     if (!eligible) return '';
     const taskId = escapeHtml(task.id);
-    const selectedPolicy = state.mergePolicySelections?.[task.id] || 'manual';
+    const project = selectedProject();
+    const effective = effectiveMergePolicyDetails(project, task);
+    const selectedPolicy = state.mergePolicySelections?.[task.id] || effective.policy;
     const response = state.mergeEvaluations?.[task.id];
     const loading = Boolean(state.mergeEvaluationLoading?.[task.id]);
     const formatter = chatStateApi().formatMergeEvaluation;
@@ -2000,15 +2141,10 @@
     const result = formatted
       ? `<div class="merge-evaluation-result" data-merge-result="${taskId}"><span>effective_policy：${escapeHtml(formatted.effectivePolicy || 'unknown')} · ${escapeHtml(formatted.effectivePolicyLabel)}</span><span>decision：${escapeHtml(decisionValue || 'unknown')} · ${escapeHtml(formatted.decisionLabel)}</span>${formatted.applied ? '<span class="merge-applied">applied：true · 已推进为 approved</span>' : '<span>applied：false</span>'}</div>`
       : '';
-    const policies = [
-      ['manual', 'manual · 手动'],
-      ['auto_after_tests', 'auto_after_tests · 测试通过后自动'],
-      ['auto_after_review', 'auto_after_review · 审阅通过后自动'],
-      ['coordinator_decides', 'coordinator_decides · Coordinator 决定'],
-    ];
-    const options = policies.map(([value, label]) => `<option value="${value}" ${selectedPolicy === value ? 'selected' : ''}>${label}</option>`).join('');
+    const options = mergePolicyOptions(selectedPolicy);
     return `<div class="merge-evaluation" data-merge-form="${taskId}">
       <div class="merge-evaluation-heading"><strong>交付策略评估</strong><span class="muted">仅限 review / completed 且 delivery 为 proposed</span></div>
+      <div class="merge-effective-policy">当前生效策略：${escapeHtml(effective.policy)} · ${escapeHtml(effective.label)}${effective.inherited ? ' · 继承项目默认' : ' · 任务覆盖'}</div>
       <label class="merge-policy-field">策略<select id="merge-policy-${taskId}" data-merge-policy="${taskId}">${options}</select></label>
       <div class="merge-condition-grid">
         <label><input type="checkbox" data-merge-condition="tests_passed" data-merge-task-id="${taskId}" />tests_passed</label>
@@ -2036,6 +2172,9 @@
     const dependencyError = state.taskDependenciesErrors?.[task.id] || '';
     const dependencyLoading = Boolean(state.taskDependenciesLoading?.[task.id]);
     const taskWritable = hasGrantedScope('task:write');
+    const effective = effectiveMergePolicyDetails(project, task);
+    const taskOverride = String(task.merge_policy_override || '').trim();
+    const taskPolicyOptions = mergePolicyOptions(taskOverride, true, `继承项目默认（${effective.label}）`);
     const assigneeOptions = [`<option value="">未分配</option>`, ...bots.map((candidate) => `<option value="${escapeHtml(candidate.id)}" ${candidate.id === task.assignee_bot_id ? 'selected' : ''}>${escapeHtml(candidate.name)} · ${escapeHtml(candidate.role)}</option>`)].join('');
     const dependencyOptions = [`<option value="">添加前置任务</option>`, ...tasks.filter((candidate) => candidate.id !== task.id && !dependencyIds.has(candidate.id)).map((candidate) => `<option value="${escapeHtml(candidate.id)}">${escapeHtml(candidate.title)}</option>`)].join('');
     const dependencyText = dependencyLoading
@@ -2050,7 +2189,7 @@
     const retryButton = task.status === 'failed'
       ? `<button class="button ghost small retry-task-button" data-action="retry-task" data-id="${taskId}" ${taskWritable ? '' : 'disabled'}>重试（重置为 Ready）</button>`
       : '';
-    return `<article class="task-row" data-task-id="${taskId}"><div class="task-row-main"><strong>${escapeHtml(task.title)}</strong><small>${escapeHtml(task.description || '没有描述')} · ${bot ? `分配给 ${escapeHtml(bot.name)}` : '未分配'}</small><label class="task-assignee-field">Worker Bot<select id="task-assignee-${taskId}" data-task-assignee="${taskId}" ${taskWritable ? '' : 'disabled'}>${assigneeOptions}</select></label><div class="task-dependency-panel"><span class="task-dependency-summary">${escapeHtml(dependencyText)}</span><div class="task-dependency-controls"><select id="task-dependency-${taskId}" data-dependency-select="${taskId}" ${taskWritable ? '' : 'disabled'}>${dependencyOptions}</select><button class="button ghost small" type="button" data-action="add-dependency" data-id="${taskId}" ${taskWritable ? '' : 'disabled'}>添加依赖</button></div></div>${mergeEvaluationControls(task)}</div><div class="task-row-actions"><span class="task-status ${escapeHtml(task.status)}">${escapeHtml(task.status)}</span><span class="delivery-status ${escapeHtml(task.delivery_status)}">${escapeHtml(task.delivery_status)}</span>${retryButton}${workflowNext ? `<button class="button ghost small" data-action="task-status" data-id="${taskId}" data-next="${workflowNext}">${escapeHtml(workflowNext)}</button>` : ''}${deliveryNext ? `<button class="button ghost small" data-action="delivery-status" data-id="${taskId}" data-next="${deliveryNext}">${escapeHtml(deliveryNext)}</button>` : ''}</div></article>`;
+    return `<article class="task-row" data-task-id="${taskId}"><div class="task-row-main"><strong>${escapeHtml(task.title)}</strong><small>${escapeHtml(task.description || '没有描述')} · ${bot ? `分配给 ${escapeHtml(bot.name)}` : '未分配'}</small><div class="task-policy-panel"><div class="task-policy-effective">生效策略：${escapeHtml(effective.policy)} · ${escapeHtml(effective.label)}${effective.inherited ? ' · 继承项目默认' : ' · 任务覆盖'}</div><label class="task-policy-field">任务策略覆盖<select id="task-policy-${taskId}" data-task-policy="${taskId}" ${taskWritable ? '' : 'disabled'}>${taskPolicyOptions}</select></label></div><label class="task-assignee-field">Worker Bot<select id="task-assignee-${taskId}" data-task-assignee="${taskId}" ${taskWritable ? '' : 'disabled'}>${assigneeOptions}</select></label><div class="task-dependency-panel"><span class="task-dependency-summary">${escapeHtml(dependencyText)}</span><div class="task-dependency-controls"><select id="task-dependency-${taskId}" data-dependency-select="${taskId}" ${taskWritable ? '' : 'disabled'}>${dependencyOptions}</select><button class="button ghost small" type="button" data-action="add-dependency" data-id="${taskId}" ${taskWritable ? '' : 'disabled'}>添加依赖</button></div></div>${mergeEvaluationControls(task)}</div><div class="task-row-actions"><span class="task-status ${escapeHtml(task.status)}">${escapeHtml(task.status)}</span><span class="delivery-status ${escapeHtml(task.delivery_status)}">${escapeHtml(task.delivery_status)}</span>${retryButton}${workflowNext ? `<button class="button ghost small" data-action="task-status" data-id="${taskId}" data-next="${workflowNext}">${escapeHtml(workflowNext)}</button>` : ''}${deliveryNext ? `<button class="button ghost small" data-action="delivery-status" data-id="${taskId}" data-next="${deliveryNext}">${escapeHtml(deliveryNext)}</button>` : ''}</div></article>`;
   }
 
   function renderTaskList(project = selectedProject(), tasks = projectTasks(project)) {
@@ -3126,6 +3265,7 @@
     const policyField = form.querySelector('[data-merge-policy]');
     const readCondition = (name) => Boolean(form.querySelector(`[data-merge-condition="${name}"]`)?.checked);
     const policy = policyField?.value || 'manual';
+    const effective = effectiveMergePolicyDetails(project, task);
     const requestId = Number(state.mergeEvaluationRequest || 0) + 1;
     state.mergeEvaluationRequest = requestId;
     state.mergePolicySelections[id] = policy;
@@ -3134,19 +3274,24 @@
     const isCurrent = () => state.mergeEvaluationRequest === requestId
       && activeHost()?.id === host.id
       && selectedProject()?.id === project.id;
+    const evaluationPayload = {
+      expected_version: task.version,
+      project_policy: policy,
+      tests_passed: readCondition('tests_passed'),
+      review_approved: readCondition('review_approved'),
+      coordinator_recommends_approval: readCondition('coordinator_recommends_approval'),
+      actor_role: 'authorized_user',
+      apply_if_approved: readCondition('apply_if_approved'),
+    };
+    if (policy === effective.policy) {
+      if (task.merge_policy_override) evaluationPayload.task_policy_override = task.merge_policy_override;
+    } else {
+      evaluationPayload.task_policy_override = null;
+    }
     try {
       const response = await request(host, `/tasks/${encodeURIComponent(id)}/delivery/evaluate`, {
         method: 'POST',
-        body: JSON.stringify({
-          expected_version: task.version,
-          project_policy: policy,
-          task_policy_override: null,
-          tests_passed: readCondition('tests_passed'),
-          review_approved: readCondition('review_approved'),
-          coordinator_recommends_approval: readCondition('coordinator_recommends_approval'),
-          actor_role: 'authorized_user',
-          apply_if_approved: readCondition('apply_if_approved'),
-        }),
+        body: JSON.stringify(evaluationPayload),
       });
       if (!isCurrent()) return;
       state.mergeEvaluations[id] = response;
@@ -3211,6 +3356,7 @@
     $('close-project-button').addEventListener('click', () => $('project-dialog').close());
     $('project-form').addEventListener('submit', createProject);
     $('project-select').addEventListener('change', (event) => selectProject(event.target.value));
+    $('project-policy-save-button').addEventListener('click', saveProjectPolicy);
     $('new-bot-button').addEventListener('click', () => { $('bot-form').hidden = false; $('bot-form').querySelector('input').focus(); });
     $('cancel-bot-button').addEventListener('click', () => { $('bot-form').reset(); $('bot-form').hidden = true; });
     $('bot-form').addEventListener('submit', createBot);
@@ -3245,6 +3391,10 @@
     $('cancel-task-button').addEventListener('click', () => { $('task-form').reset(); $('task-form').hidden = true; });
     $('task-form').addEventListener('submit', createTask);
     $('coordinator-schedule-button').addEventListener('click', scheduleReadyTasks);
+    $('coordinator-auto-worktree').addEventListener('change', () => {
+      const project = selectedProject();
+      if (project) renderCoordinatorSchedule(project, projectBots(project), projectTasks(project));
+    });
     $('project-message-form').addEventListener('submit', sendProjectMessage);
     $('project-message-body').addEventListener('input', renderProjectMessages);
     $('project-message-task-filter').addEventListener('change', (event) => {
@@ -3311,6 +3461,8 @@
     $('tasks-list').addEventListener('change', (event) => {
       const assignee = event.target.closest('[data-task-assignee]');
       if (assignee) assignTask(assignee.dataset.taskAssignee, assignee.value);
+      const policy = event.target.closest('[data-task-policy]');
+      if (policy) updateTaskPolicy(policy.dataset.taskPolicy, policy.value);
     });
     $('worktrees-list').addEventListener('click', (event) => { const button = event.target.closest('[data-action]'); if (!button) return; if (button.dataset.action === 'worktree-status') inspectWorktree(button.dataset.id); if (button.dataset.action === 'worktree-diff') loadWorktreeDiff(button.dataset.id); if (button.dataset.action === 'cleanup-worktree') cleanupWorktree(button.dataset.id, button.dataset.force === 'true'); });
     $('worktree-diff-refresh-button').addEventListener('click', refreshWorktreeDiff);
