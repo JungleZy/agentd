@@ -8,9 +8,518 @@ use agentd_protocol::{
     TransitionMessageDeliveryRequestDto,
 };
 use agentd_storage::{
-    HumanDecision, HumanDecisionStatus, MessageDelivery, MessageDeliveryStatus, OperationRecord,
-    OperationStatus,
+    HumanDecision, HumanDecisionStatus, MemoryProposal, MemoryProposalInput, MemoryProposalState,
+    MessageDelivery, MessageDeliveryStatus, OperationRecord, OperationStatus,
 };
+
+const MAX_MEMORY_PROPOSAL_SOURCE_MARKER_BYTES: usize = 256;
+const MAX_MEMORY_PROPOSAL_LIST_LIMIT: usize = 100;
+const MAX_MEMORY_PROPOSAL_SUMMARY_BYTES: usize = 1024;
+const MAX_MEMORY_PROPOSAL_CONTENT_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct CreateMemoryProposalRequest {
+    #[serde(default = "Uuid::new_v4")]
+    pub id: Uuid,
+    pub request_id: Uuid,
+    pub bot_id: Uuid,
+    pub task_id: Option<Uuid>,
+    pub run_id: Option<Uuid>,
+    pub summary: String,
+    pub content: String,
+    pub source_start: Option<i64>,
+    pub source_end: Option<i64>,
+    pub source_marker: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct MemoryProposalTransitionRequest {
+    pub request_id: Uuid,
+    pub expected_version: i64,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub(crate) struct MemoryProposalListQuery {
+    #[serde(alias = "state")]
+    pub status: Option<String>,
+    pub limit: Option<usize>,
+    pub include_content: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+struct MemoryProposalDto {
+    id: Uuid,
+    project_id: ProjectId,
+    task_id: Option<Uuid>,
+    run_id: Option<Uuid>,
+    bot_id: Uuid,
+    summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
+    content_hash: String,
+    source_start: Option<i64>,
+    source_end: Option<i64>,
+    source_marker: Option<String>,
+    state: &'static str,
+    request_id: String,
+    version: i64,
+    created_at: chrono::DateTime<chrono::Utc>,
+    updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct MemoryProposalResponse {
+    protocol: u32,
+    operation_id: Uuid,
+    request_id: Uuid,
+    proposal: MemoryProposalDto,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct MemoryProposalListResponse {
+    protocol: u32,
+    project_id: ProjectId,
+    proposals: Vec<MemoryProposalDto>,
+}
+
+fn sanitize_memory_proposal_text(value: &str, max_bytes: usize) -> String {
+    let normalized = value
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect::<String>();
+    let normalized = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut end = normalized.len().min(max_bytes);
+    while end > 0 && !normalized.is_char_boundary(end) {
+        end -= 1;
+    }
+    normalized[..end].to_string()
+}
+
+fn memory_proposal_state_name(state: MemoryProposalState) -> &'static str {
+    match state {
+        MemoryProposalState::Suggested => "suggested",
+        MemoryProposalState::Accepted => "accepted",
+        MemoryProposalState::Rejected => "rejected",
+        MemoryProposalState::Superseded => "superseded",
+    }
+}
+
+fn memory_proposal_dto(proposal: MemoryProposal, include_content: bool) -> MemoryProposalDto {
+    MemoryProposalDto {
+        id: proposal.id,
+        project_id: proposal.project_id,
+        task_id: proposal.task_id,
+        run_id: proposal.run_id,
+        bot_id: proposal.bot_id,
+        summary: sanitize_memory_proposal_text(
+            &proposal.summary,
+            MAX_MEMORY_PROPOSAL_SUMMARY_BYTES,
+        ),
+        content: include_content.then(|| {
+            sanitize_memory_proposal_text(&proposal.content, MAX_MEMORY_PROPOSAL_CONTENT_BYTES)
+        }),
+        content_hash: sanitize_memory_proposal_text(&proposal.content_hash, 64),
+        source_start: proposal.source_start,
+        source_end: proposal.source_end,
+        source_marker: proposal.source_marker.map(|marker| {
+            sanitize_memory_proposal_text(&marker, MAX_MEMORY_PROPOSAL_SOURCE_MARKER_BYTES)
+        }),
+        state: memory_proposal_state_name(proposal.state),
+        request_id: sanitize_memory_proposal_text(&proposal.request_id, 128),
+        version: proposal.version,
+        created_at: proposal.created_at,
+        updated_at: proposal.updated_at,
+    }
+}
+
+fn memory_proposal_storage_error(error: StorageError, operation: &'static str) -> ApiError {
+    match error {
+        StorageError::VersionConflict { expected, actual, .. } => ApiError::Conflict(format!(
+            "memory proposal version conflict: expected_version={expected}, current_version={actual}"
+        )),
+        StorageError::MemoryProposalRequestConflict { .. } => ApiError::Conflict(
+            "memory proposal request_id conflict: request ID is already used for another proposal scope"
+                .to_string(),
+        ),
+        StorageError::InvalidIdentifier(reason) if reason == "invalid proposal transition" => {
+            ApiError::Conflict("memory proposal transition is not allowed".to_string())
+        }
+        StorageError::InvalidIdentifier(_)
+        | StorageError::InvalidBotMemory { .. }
+        | StorageError::BotMemoryTooLarge { .. }
+        | StorageError::Database(_) => {
+            ApiError::BadRequest(format!("invalid memory proposal {operation} request"))
+        }
+        other => ApiError::Storage(other),
+    }
+}
+
+fn ensure_memory_proposal_project(
+    proposal: &MemoryProposal,
+    project_id: ProjectId,
+    client: &AuthClient,
+) -> Result<(), ApiError> {
+    if proposal.project_id != project_id
+        || proposal
+            .host_id
+            .is_some_and(|host_id| host_id != client.host_id)
+    {
+        return Err(ApiError::Forbidden);
+    }
+    Ok(())
+}
+
+fn validate_memory_proposal_references(
+    state: &AppState,
+    project_id: ProjectId,
+    bot_id: Uuid,
+    task_id: Option<Uuid>,
+    run_id: Option<Uuid>,
+) -> Result<(), ApiError> {
+    let bot = state
+        .database
+        .get_bot(bot_id)
+        .map_err(|error| memory_proposal_storage_error(error, "create"))?;
+    if bot.project_id != project_id {
+        return Err(ApiError::Forbidden);
+    }
+    if let Some(task_id) = task_id {
+        let task = state
+            .database
+            .get_task(task_id)
+            .map_err(|error| memory_proposal_storage_error(error, "create"))?;
+        if task.project_id != project_id {
+            return Err(ApiError::Forbidden);
+        }
+    }
+    if let Some(run_id) = run_id {
+        let run = state
+            .database
+            .get_run(run_id)
+            .map_err(|error| memory_proposal_storage_error(error, "create"))?;
+        if run.project_id != project_id || run.bot_id != bot_id {
+            return Err(ApiError::Forbidden);
+        }
+        if task_id.is_some_and(|task_id| run.task_id != task_id) {
+            return Err(ApiError::Forbidden);
+        }
+    }
+    Ok(())
+}
+
+fn validate_memory_proposal_record(
+    state: &AppState,
+    proposal: &MemoryProposal,
+) -> Result<(), ApiError> {
+    validate_memory_proposal_references(
+        state,
+        proposal.project_id,
+        proposal.bot_id,
+        proposal.task_id,
+        proposal.run_id,
+    )
+}
+
+fn memory_proposal_status_matches(proposal: &MemoryProposal, status: Option<&str>) -> bool {
+    status.is_none_or(|status| status == memory_proposal_state_name(proposal.state))
+}
+
+fn memory_proposal_ids(state: &AppState) -> Result<Vec<Uuid>, ApiError> {
+    let mut cursor = 0_i64;
+    let mut ids = Vec::new();
+    loop {
+        let page = state
+            .database
+            .event_page(cursor)
+            .map_err(|error| memory_proposal_storage_error(error, "list"))?;
+        if page.snapshot_required && page.events.is_empty() {
+            let floor = page.event_floor();
+            if floor <= cursor {
+                break;
+            }
+            cursor = floor;
+            continue;
+        }
+        for event in &page.events {
+            if event.name == "memory_proposal.suggested" && event.entity_kind == "memory_proposal" {
+                if let Ok(id) = Uuid::parse_str(&event.entity_id) {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+        if page.events.is_empty() || page.last_event_seq <= cursor {
+            break;
+        }
+        cursor = page
+            .events
+            .last()
+            .map_or(page.last_event_seq, |event| event.sequence);
+        if cursor >= page.last_event_seq {
+            break;
+        }
+    }
+    Ok(ids)
+}
+
+pub(crate) async fn create_memory_proposal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<ProjectId>,
+    Json(request): Json<CreateMemoryProposalRequest>,
+) -> Result<(StatusCode, Json<MemoryProposalResponse>), ApiError> {
+    let client = authenticate_any(&headers, &state, &["project:write", "run:control"])?;
+    state
+        .database
+        .get_project(project_id)
+        .map_err(|error| memory_proposal_storage_error(error, "create"))?;
+    if request.source_start.is_some_and(|value| value < 0)
+        || request.source_end.is_some_and(|value| value < 0)
+        || matches!((request.source_start, request.source_end), (Some(start), Some(end)) if end < start)
+    {
+        return Err(ApiError::BadRequest(
+            "invalid memory proposal source range".to_string(),
+        ));
+    }
+    let summary =
+        sanitize_memory_proposal_text(&request.summary, MAX_MEMORY_PROPOSAL_SUMMARY_BYTES);
+    let content =
+        sanitize_memory_proposal_text(&request.content, MAX_MEMORY_PROPOSAL_CONTENT_BYTES);
+    let source_marker = request.source_marker.as_deref().map(|marker| {
+        sanitize_memory_proposal_text(marker, MAX_MEMORY_PROPOSAL_SOURCE_MARKER_BYTES)
+    });
+    if summary.is_empty() || content.is_empty() {
+        return Err(ApiError::BadRequest(
+            "memory proposal summary and content are required".to_string(),
+        ));
+    }
+    validate_memory_proposal_references(
+        &state,
+        project_id,
+        request.bot_id,
+        request.task_id,
+        request.run_id,
+    )?;
+    let proposal = state
+        .database
+        .create_memory_proposal(MemoryProposalInput {
+            id: request.id,
+            host_id: Some(client.host_id),
+            project_id,
+            task_id: request.task_id,
+            run_id: request.run_id,
+            bot_id: request.bot_id,
+            summary,
+            content,
+            source_start: request.source_start,
+            source_end: request.source_end,
+            source_marker,
+            request_id: request.request_id.to_string(),
+        })
+        .map_err(|error| memory_proposal_storage_error(error, "create"))?;
+    ensure_memory_proposal_project(&proposal, project_id, &client)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(MemoryProposalResponse {
+            protocol: PROTOCOL_VERSION,
+            operation_id: proposal.id,
+            request_id: request.request_id,
+            proposal: memory_proposal_dto(proposal, false),
+        }),
+    ))
+}
+
+pub(crate) async fn list_memory_proposals(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<ProjectId>,
+    Query(query): Query<MemoryProposalListQuery>,
+) -> Result<Json<MemoryProposalListResponse>, ApiError> {
+    let client = authenticate(&headers, &state, "project:read")?;
+    state
+        .database
+        .get_project(project_id)
+        .map_err(|error| memory_proposal_storage_error(error, "list"))?;
+    if query.status.as_deref().is_some_and(|status| {
+        !matches!(status, "suggested" | "accepted" | "rejected" | "superseded")
+    }) {
+        return Err(ApiError::BadRequest(
+            "invalid memory proposal status".to_string(),
+        ));
+    }
+    let limit = query
+        .limit
+        .unwrap_or(MAX_MEMORY_PROPOSAL_LIST_LIMIT)
+        .min(MAX_MEMORY_PROPOSAL_LIST_LIMIT);
+    let include_content = query.include_content.unwrap_or(false);
+    let mut proposals = Vec::new();
+    let mut records = Vec::new();
+    for id in memory_proposal_ids(&state)? {
+        let Ok(proposal) = state.database.get_memory_proposal(id) else {
+            continue;
+        };
+        if proposal.project_id != project_id
+            || proposal
+                .host_id
+                .is_some_and(|host_id| host_id != client.host_id)
+            || !memory_proposal_status_matches(&proposal, query.status.as_deref())
+        {
+            continue;
+        }
+        validate_memory_proposal_record(&state, &proposal)?;
+        records.push(proposal);
+    }
+    records.sort_by_key(|proposal| proposal.created_at);
+    for proposal in records.into_iter().take(limit) {
+        proposals.push(memory_proposal_dto(proposal, include_content));
+    }
+    Ok(Json(MemoryProposalListResponse {
+        protocol: PROTOCOL_VERSION,
+        project_id,
+        proposals,
+    }))
+}
+
+pub(crate) async fn get_memory_proposal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(proposal_id): Path<Uuid>,
+    Query(query): Query<MemoryProposalListQuery>,
+) -> Result<Json<MemoryProposalResponse>, ApiError> {
+    let client = authenticate(&headers, &state, "project:read")?;
+    let proposal = state
+        .database
+        .get_memory_proposal(proposal_id)
+        .map_err(|error| memory_proposal_storage_error(error, "get"))?;
+    ensure_memory_proposal_project(&proposal, proposal.project_id, &client)?;
+    validate_memory_proposal_record(&state, &proposal)?;
+    Ok(Json(MemoryProposalResponse {
+        protocol: PROTOCOL_VERSION,
+        operation_id: proposal.id,
+        request_id: proposal.request_id.parse::<Uuid>().unwrap_or(proposal.id),
+        proposal: memory_proposal_dto(proposal, query.include_content.unwrap_or(true)),
+    }))
+}
+
+async fn transition_memory_proposal_to(
+    state: AppState,
+    headers: HeaderMap,
+    proposal_id: Uuid,
+    request: MemoryProposalTransitionRequest,
+    target: MemoryProposalState,
+) -> Result<Json<MemoryProposalResponse>, ApiError> {
+    let client = authenticate_any(&headers, &state, &["project:write", "run:control"])?;
+    if request.expected_version < 1 {
+        return Err(ApiError::BadRequest(
+            "expected_version must be positive".to_string(),
+        ));
+    }
+    let prior = state
+        .database
+        .get_memory_proposal(proposal_id)
+        .map_err(|error| memory_proposal_storage_error(error, "transition"))?;
+    ensure_memory_proposal_project(&prior, prior.project_id, &client)?;
+    validate_memory_proposal_record(&state, &prior)?;
+    let operation = claim_lifecycle_operation(
+        &state,
+        request.request_id,
+        match target {
+            MemoryProposalState::Accepted => "memory_proposal.accept",
+            MemoryProposalState::Rejected => "memory_proposal.reject",
+            MemoryProposalState::Superseded => "memory_proposal.supersede",
+            MemoryProposalState::Suggested => "memory_proposal.transition",
+        },
+        Some(prior.project_id),
+        json!({
+            "proposal_id": proposal_id,
+            "task_id": prior.task_id,
+            "run_id": prior.run_id,
+            "bot_id": prior.bot_id,
+            "expected_version": request.expected_version,
+            "state": memory_proposal_state_name(target),
+        }),
+    )?;
+    let operation_id = state
+        .database
+        .get_operation_by_request_id(request.request_id)
+        .map_err(|error| memory_proposal_storage_error(error, "transition"))?
+        .map(|operation| operation.id)
+        .unwrap_or(proposal_id);
+    if let ClaimedLifecycleOperation::Claimed(operation) = operation {
+        let result = state.database.transition_memory_proposal_with_request_id(
+            proposal_id,
+            request.expected_version,
+            target,
+            &request.request_id.to_string(),
+        );
+        if let Err(error) = result {
+            fail_lifecycle_operation(&state, &operation);
+            return Err(memory_proposal_storage_error(error, "transition"));
+        }
+        complete_lifecycle_operation(&state, &operation);
+    }
+    let proposal = state
+        .database
+        .get_memory_proposal(proposal_id)
+        .map_err(|error| memory_proposal_storage_error(error, "transition"))?;
+    ensure_memory_proposal_project(&proposal, prior.project_id, &client)?;
+    validate_memory_proposal_record(&state, &proposal)?;
+    Ok(Json(MemoryProposalResponse {
+        protocol: PROTOCOL_VERSION,
+        operation_id,
+        request_id: request.request_id,
+        proposal: memory_proposal_dto(proposal, false),
+    }))
+}
+
+pub(crate) async fn accept_memory_proposal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(proposal_id): Path<Uuid>,
+    Json(request): Json<MemoryProposalTransitionRequest>,
+) -> Result<Json<MemoryProposalResponse>, ApiError> {
+    transition_memory_proposal_to(
+        state,
+        headers,
+        proposal_id,
+        request,
+        MemoryProposalState::Accepted,
+    )
+    .await
+}
+
+pub(crate) async fn reject_memory_proposal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(proposal_id): Path<Uuid>,
+    Json(request): Json<MemoryProposalTransitionRequest>,
+) -> Result<Json<MemoryProposalResponse>, ApiError> {
+    transition_memory_proposal_to(
+        state,
+        headers,
+        proposal_id,
+        request,
+        MemoryProposalState::Rejected,
+    )
+    .await
+}
+
+pub(crate) async fn supersede_memory_proposal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(proposal_id): Path<Uuid>,
+    Json(request): Json<MemoryProposalTransitionRequest>,
+) -> Result<Json<MemoryProposalResponse>, ApiError> {
+    transition_memory_proposal_to(
+        state,
+        headers,
+        proposal_id,
+        request,
+        MemoryProposalState::Superseded,
+    )
+    .await
+}
 
 #[derive(Debug, Deserialize, Default)]
 pub(crate) struct DeliveryListQuery {

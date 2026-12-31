@@ -105,6 +105,26 @@ pub fn router_with_state(state: AppState) -> Router {
             get(list_human_decisions).post(create_human_decision),
         )
         .route(
+            "/api/v1/projects/{project_id}/memory-proposals",
+            get(list_memory_proposals).post(create_memory_proposal),
+        )
+        .route(
+            "/api/v1/memory-proposals/{proposal_id}",
+            get(get_memory_proposal),
+        )
+        .route(
+            "/api/v1/memory-proposals/{proposal_id}/accept",
+            post(accept_memory_proposal),
+        )
+        .route(
+            "/api/v1/memory-proposals/{proposal_id}/reject",
+            post(reject_memory_proposal),
+        )
+        .route(
+            "/api/v1/memory-proposals/{proposal_id}/supersede",
+            post(supersede_memory_proposal),
+        )
+        .route(
             "/api/v1/runs/{run_id}/messages",
             get(list_run_messages).post(create_run_message),
         )

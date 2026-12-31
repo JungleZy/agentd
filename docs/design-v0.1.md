@@ -1259,3 +1259,29 @@ Terminal stop 消息沿用 Run stop 的 intent 和结算规则。attach、stop �
 ### Bot memory proposals
 
 The additive memory_proposals contract stores bounded redacted proposals with stable IDs, source markers, hashes, request IDs, optimistic versions, timestamps, and suggested, accepted, rejected, or superseded states. Creation is idempotent by request ID and rejects scope conflicts. Transitions require expected versions, emit redacted events, and acceptance appends content to versioned bot memory transactionally with provenance.
+
+The authenticated HTTP surface exposes this lifecycle through
+`GET|POST /api/v1/projects/{project_id}/memory-proposals`,
+`GET /api/v1/memory-proposals/{proposal_id}`, and
+`POST /api/v1/memory-proposals/{proposal_id}/accept`, `reject`, or `supersede`.
+Project list and get requests require `project:read`. Creation and state transitions
+require `project:write` or `run:control`. Every request is authenticated and the
+proposal host, project, bot, task, and run references are checked before storage is
+called. A run reference must use the proposal bot and task references when those
+references are supplied.
+
+Create and transition bodies carry a UUID `request_id`. Transitions also carry a
+positive `expected_version`, which is passed to storage. A repeated create returns
+the original proposal for the same request scope. A repeated transition returns the
+original operation result without appending memory a second time. Mutation responses
+include `operation_id`, `request_id`, protocol version, and a bounded proposal DTO.
+For creation, `operation_id` is the stable proposal ID because creation is committed
+as one storage transaction. Transition operation IDs identify the persisted
+operation intent.
+
+List responses omit proposal content by default. An authorized get request includes
+content by default and accepts `include_content=false` to request a redacted DTO.
+Content, source text, and other unbounded input are sanitized and bounded before
+they enter a response. Lifecycle errors only expose safe version or request-scope
+conflict details. Proposal lifecycle events contain IDs, project and bot references,
+state, and version, and never contain proposal content.
