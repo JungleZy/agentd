@@ -488,8 +488,9 @@ pub(crate) fn build_snapshot(
         dependencies,
         runs,
         worktrees,
-        messages: Vec::new(),
-        artifacts: Vec::new(),
+        // Keep snapshot payloads bounded. Full history is available through paging APIs.
+        messages: messages.into_iter().take(100).collect(),
+        artifacts: artifacts.into_iter().take(100).collect(),
         events,
         event_floor: Some(event_floor),
         oldest_event_seq: Some(oldest_event_seq),
