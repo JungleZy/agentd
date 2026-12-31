@@ -12,6 +12,7 @@ pub(crate) async fn evaluate_delivery(
 ) -> Result<Json<EvaluateTaskDeliveryResponseDto>, ApiError> {
     let client = authenticate(&headers, &state, "task:write")?;
     let task = state.database.get_task(task_id)?;
+    let project = state.database.get_project(task.project_id)?;
     if task.version != request.expected_version {
         return Err(ApiError::Storage(StorageError::VersionConflict {
             kind: "task",
@@ -21,8 +22,10 @@ pub(crate) async fn evaluate_delivery(
         }));
     }
     let input = MergeEvaluationInput {
-        project_policy: request.project_policy,
-        task_policy_override: request.task_policy_override,
+        project_policy: request.project_policy.unwrap_or(project.merge_policy),
+        task_policy_override: request
+            .task_policy_override
+            .unwrap_or(task.merge_policy_override),
         task_status: task.status,
         delivery_status: task.delivery_status,
         tests_passed: request.tests_passed,

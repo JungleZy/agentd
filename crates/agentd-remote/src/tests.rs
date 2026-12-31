@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test]
 async fn control_plane_methods_build_delivery_and_tool_requests() {
     use axum::{
-        routing::{get, post},
+        routing::{get, patch, post},
         Json, Router,
     };
     use serde_json::json;
@@ -23,6 +23,18 @@ async fn control_plane_methods_build_delivery_and_tool_requests() {
         .route(
             "/api/v1/tasks/{task_id}/delivery/evaluate",
             post(|| async { Json(json!({"protocol": 1, "applied": false})) }),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/policy",
+            patch(|| async { Json(json!({"project": {"merge_policy": "manual"}})) }),
+        )
+        .route(
+            "/api/v1/tasks/{task_id}/policy",
+            patch(|| async { Json(json!({"task": {"merge_policy_override": null}})) }),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/schedule-provision",
+            post(|| async { Json(json!({"dispatched": [], "blocked": []})) }),
         )
         .route(
             "/api/v1/projects/{project_id}/tools",
@@ -62,6 +74,21 @@ async fn control_plane_methods_build_delivery_and_tool_requests() {
         .await
         .expect("task retry request succeeds");
     assert_eq!(retried["task"]["status"], "ready");
+    let project_policy = client
+        .update_project_merge_policy(project_id, 1, "manual")
+        .await
+        .expect("project policy update request succeeds");
+    assert_eq!(project_policy["project"]["merge_policy"], "manual");
+    let task_policy = client
+        .update_task_merge_policy(task_id, 1, None)
+        .await
+        .expect("task policy update request succeeds");
+    assert!(task_policy["task"]["merge_policy_override"].is_null());
+    let scheduled = client
+        .schedule_and_provision(project_id, Uuid::new_v4(), Some("main"), true)
+        .await
+        .expect("schedule provision request succeeds");
+    assert_eq!(scheduled["dispatched"].as_array().map(Vec::len), Some(0));
     let tools = client
         .list_project_tools(project_id, Some("coordinator"), None)
         .await

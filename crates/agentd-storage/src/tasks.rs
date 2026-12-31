@@ -17,6 +17,7 @@ impl Database {
             status: TaskStatus::Backlog,
             delivery_status: DeliveryStatus::None,
             assignee_bot_id,
+            merge_policy_override: None,
             created_at: now,
             updated_at: now,
             version: 1,
@@ -38,7 +39,7 @@ impl Database {
             }
         }
         transaction.execute(
-            "INSERT INTO tasks (id, project_id, title, description, status, delivery_status, assignee_bot_id, created_at, updated_at, version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO tasks (id, project_id, title, description, status, delivery_status, assignee_bot_id, merge_policy_override, created_at, updated_at, version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 task.id.to_string(),
                 task.project_id.to_string(),
@@ -47,6 +48,7 @@ impl Database {
                 encode_task_status(task.status),
                 encode_delivery_status(task.delivery_status),
                 task.assignee_bot_id.map(|id| id.to_string()),
+                task.merge_policy_override.map(encode_merge_policy),
                 task.created_at.to_rfc3339(),
                 task.updated_at.to_rfc3339(),
                 task.version,
@@ -69,11 +71,66 @@ impl Database {
     pub fn list_tasks(&self, project_id: ProjectId) -> Result<Vec<Task>, StorageError> {
         let connection = self.lock();
         let mut statement = connection.prepare(
-            "SELECT id, project_id, title, description, status, delivery_status, assignee_bot_id, created_at, updated_at, version FROM tasks WHERE project_id = ?1 ORDER BY created_at ASC",
+            "SELECT id, project_id, title, description, status, delivery_status, assignee_bot_id, merge_policy_override, created_at, updated_at, version FROM tasks WHERE project_id = ?1 ORDER BY created_at ASC",
         )?;
         let rows = statement.query_map([project_id.to_string()], map_task)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StorageError::from)
+    }
+
+    pub fn update_task_merge_policy(
+        &self,
+        task_id: TaskId,
+        expected_version: i64,
+        override_policy: Option<agentd_domain::MergePolicy>,
+    ) -> Result<Task, StorageError> {
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        let task = find_task_tx(&transaction, task_id)?.ok_or_else(|| StorageError::NotFound {
+            kind: "task",
+            id: task_id.to_string(),
+        })?;
+        if task.version != expected_version {
+            return Err(StorageError::VersionConflict {
+                kind: "task",
+                id: task_id.to_string(),
+                expected: expected_version,
+                actual: task.version,
+            });
+        }
+        let now = Utc::now();
+        let next_version = task.version + 1;
+        transaction.execute(
+            "UPDATE tasks SET merge_policy_override = ?1, updated_at = ?2, version = ?3 WHERE id = ?4 AND version = ?5",
+            params![
+                override_policy.map(encode_merge_policy),
+                now.to_rfc3339(),
+                next_version,
+                task_id.to_string(),
+                expected_version,
+            ],
+        )?;
+        let updated = Task {
+            merge_policy_override: override_policy,
+            updated_at: now,
+            version: next_version,
+            ..task
+        };
+        append_event_tx(
+            &transaction,
+            "task.policy_updated",
+            "task",
+            task_id.to_string(),
+            serde_json::json!({
+                "merge_policy_override": override_policy.map(encode_merge_policy),
+                "version": next_version,
+            }),
+            now,
+        )?;
+        transaction.commit()?;
+        drop(connection);
+        self.notify_events();
+        Ok(updated)
     }
 
     pub fn get_task(&self, task_id: TaskId) -> Result<Task, StorageError> {

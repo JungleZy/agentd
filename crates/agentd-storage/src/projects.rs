@@ -21,11 +21,12 @@ impl Database {
             created_at: now,
             updated_at: now,
             version: 1,
+            merge_policy: agentd_domain::MergePolicy::Manual,
         };
         let mut connection = self.lock();
         let transaction = connection.transaction()?;
         transaction.execute(
-            "INSERT INTO projects (id, name, root_path, created_at, updated_at, version) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO projects (id, name, root_path, created_at, updated_at, version, merge_policy) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 project.id.to_string(),
                 &project.name,
@@ -33,6 +34,7 @@ impl Database {
                 project.created_at.to_rfc3339(),
                 project.updated_at.to_rfc3339(),
                 project.version,
+                encode_merge_policy(project.merge_policy),
             ],
         )?;
         append_event_tx(
@@ -52,7 +54,7 @@ impl Database {
     pub fn list_projects(&self) -> Result<Vec<Project>, StorageError> {
         let connection = self.lock();
         let mut statement = connection.prepare(
-            "SELECT id, name, root_path, created_at, updated_at, version FROM projects ORDER BY created_at DESC",
+            "SELECT id, name, root_path, created_at, updated_at, version, merge_policy FROM projects ORDER BY created_at DESC",
         )?;
         let rows = statement.query_map([], map_project)?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -63,7 +65,7 @@ impl Database {
         let connection = self.lock();
         connection
             .query_row(
-                "SELECT id, name, root_path, created_at, updated_at, version FROM projects WHERE id = ?1",
+                "SELECT id, name, root_path, created_at, updated_at, version, merge_policy FROM projects WHERE id = ?1",
                 [project_id.to_string()],
                 map_project,
             )
@@ -72,5 +74,67 @@ impl Database {
                 kind: "project",
                 id: project_id.to_string(),
             })
+    }
+
+    pub fn update_project_merge_policy(
+        &self,
+        project_id: ProjectId,
+        expected_version: i64,
+        policy: agentd_domain::MergePolicy,
+    ) -> Result<Project, StorageError> {
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        let project = transaction
+            .query_row(
+                "SELECT id, name, root_path, created_at, updated_at, version, merge_policy FROM projects WHERE id = ?1",
+                [project_id.to_string()],
+                map_project,
+            )
+            .optional()?
+            .ok_or_else(|| StorageError::NotFound {
+                kind: "project",
+                id: project_id.to_string(),
+            })?;
+        if project.version != expected_version {
+            return Err(StorageError::VersionConflict {
+                kind: "project",
+                id: project_id.to_string(),
+                expected: expected_version,
+                actual: project.version,
+            });
+        }
+        let now = Utc::now();
+        let next_version = project.version + 1;
+        transaction.execute(
+            "UPDATE projects SET merge_policy = ?1, updated_at = ?2, version = ?3 WHERE id = ?4 AND version = ?5",
+            params![
+                encode_merge_policy(policy),
+                now.to_rfc3339(),
+                next_version,
+                project_id.to_string(),
+                expected_version,
+            ],
+        )?;
+        let updated = Project {
+            merge_policy: policy,
+            updated_at: now,
+            version: next_version,
+            ..project
+        };
+        append_event_tx(
+            &transaction,
+            "project.policy_updated",
+            "project",
+            project_id.to_string(),
+            serde_json::json!({
+                "merge_policy": encode_merge_policy(policy),
+                "version": next_version,
+            }),
+            now,
+        )?;
+        transaction.commit()?;
+        drop(connection);
+        self.notify_events();
+        Ok(updated)
     }
 }

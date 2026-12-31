@@ -62,7 +62,7 @@ Host 是文件和进程的最终所有者。客户端只能通过 Host API 操�
 ### 3.2 Project
 
 Project 是一个项目上下文和 Bot 群。它绑定一个主目录或 Git 仓库，包含 Bot、任务、
-消息、worktree、产物和运行策略。
+消息、worktree、产物和运行策略。Project 持久化 `merge_policy`，默认值为 `manual`。
 
 Project 的组织边界不等于安全沙箱。文件权限仍由 Host 的操作系统用户决定，API 只允许
 访问项目配置的工作区范围。
@@ -96,7 +96,8 @@ instance、worktree 和可选的本地进程 ID。Bot Definition 可以拥有多
 
 ### 3.6 Task
 
-Task 是项目中的工作项。Task 具备依赖关系、角色分派、执行策略、结果和交付状态。
+Task 是项目中的工作项。Task 具备依赖关系、角色分派、执行策略、结果和交付状态，并可选地
+持久化 `merge_policy_override` 覆盖 Project 默认合并策略。
 
 ### 3.7 Artifact
 
@@ -265,6 +266,12 @@ agentd/<project-slug>/<task-id>-<slug>
 ```
 
 分支名只是 Git 标识。任务和 Worktree 的关联以数据库 ID 为准，不能通过分支名推断权限。
+
+Coordinator 调度可以在创建 queued Run 后自动 provision Worktree。自动 provision 使用上述
+受管目录、`agentd/<project-slug>/<short-task-id>-<slug>` 分支名和可选的 base branch。Git
+仓库无效、路径校验失败或 Git 操作失败时，已写入的 Task/Run 状态保持不变，响应在对应的
+dispatch 项中返回不含宿主机绝对路径的 `worktree_error`。已存在活动 Worktree 的任务不会
+重复创建 Worktree。
 
 ### 5.4 Artifact 和附件
 
@@ -436,6 +443,9 @@ GET  /api/v1/agents/probe?check_version=true
 GET  /api/v1/worktrees/{worktree_id}/diff?max_bytes=262144
 GET  /api/v1/runs/{run_id}/mcp-config
 POST /api/v1/tasks/{task_id}/delivery/evaluate
+PATCH /api/v1/projects/{project_id}/policy
+PATCH /api/v1/tasks/{task_id}/policy
+POST /api/v1/projects/{project_id}/schedule-provision
 GET  /api/v1/bots/{bot_id}/soul
 PUT  /api/v1/bots/{bot_id}/soul
 GET  /api/v1/bots/{bot_id}/memory
@@ -802,6 +812,13 @@ Task 的策略覆盖 Project 默认值。协调 Bot 可以提出批准建议，�
 `wait_for_coordinator` 或带原因的 `deny`。设置 `apply_if_approved=true` 时，只有 `approve`
 会在同一版本检查下原子推进到 `approved`，过期版本返回冲突。
 
+Project 持久化 `merge_policy`，默认值为 `manual`。Task 持久化可选的
+`merge_policy_override`，省略时继承 Project 策略。`PATCH /api/v1/projects/{project_id}/policy`
+和 `PATCH /api/v1/tasks/{task_id}/policy` 都需要对应写 scope，并要求
+`expected_version`。更新会在同一事务中提升版本并写入 `project.policy_updated` 或
+`task.policy_updated` 事件。评估请求省略策略字段时读取数据库中的这两个值，显式提供的
+字段优先。
+
 ### 9.5 状态机不变量
 
 - 依赖未达到 `completed` 时，Task 不能进入 `dispatching`
@@ -919,6 +936,12 @@ Coordinator 调度都再次检查依赖，只有所有依赖处于 `completed` �
 `task.assign` 使用任务版本号设置或清除 Worker Bot。调度器要求任务已经分配 Worker Bot，原子地把任务推进到 `dispatching` 并创建一个 queued Run。已有
 active Run、没有 assignee 或依赖未完成的任务进入 `blocked`，不会创建第二个 Run。Run 启动时
 任务进入 `running`，进程正常结束进入 `review`，失败进入 `failed`。
+
+`POST /api/v1/projects/{project_id}/schedule-provision` 需要 `task:write` 和 `project:write`，
+请求包含 `coordinator_bot_id`，可选 `base_branch` 和 `auto_create_worktree`（默认 `true`）。
+服务先调用同一 CoordinatorScheduler，再为每个新 queued Run 按 Worktree 目录规则创建、记录并
+绑定 Worktree。每个 dispatch 都会保留独立的 `worktree_error` 诊断，因此单个 Git 失败不会
+回滚其他任务的已持久化调度状态。`auto_create_worktree=false` 时只执行调度，不调用 Git。
 
 `POST /api/v1/tasks/{task_id}/retry` 需要 `task:write` 和 `expected_version`，只接受 `failed`
 任务并按状态机原子推进到 `ready`。`cancelled` 不允许直接重试到 `ready`，必须先经过合法的

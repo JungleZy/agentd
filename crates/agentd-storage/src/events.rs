@@ -58,7 +58,7 @@ impl Database {
         )?;
         let projects = {
             let mut statement = transaction.prepare(
-                "SELECT id, name, root_path, created_at, updated_at, version FROM projects ORDER BY created_at DESC",
+                "SELECT id, name, root_path, created_at, updated_at, version, merge_policy FROM projects ORDER BY created_at DESC",
             )?;
             let rows = statement.query_map([], map_project)?;
             rows.collect::<Result<Vec<_>, _>>()?
@@ -72,7 +72,7 @@ impl Database {
         };
         let tasks = {
             let mut statement = transaction.prepare(
-                "SELECT id, project_id, title, description, status, delivery_status, assignee_bot_id, created_at, updated_at, version FROM tasks ORDER BY created_at ASC",
+                "SELECT id, project_id, title, description, status, delivery_status, assignee_bot_id, merge_policy_override, created_at, updated_at, version FROM tasks ORDER BY created_at ASC",
             )?;
             let rows = statement.query_map([], map_task)?;
             rows.collect::<Result<Vec<_>, _>>()?

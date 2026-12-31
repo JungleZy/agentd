@@ -52,6 +52,14 @@ pub fn router_with_state(state: AppState) -> Router {
             "/api/v1/tasks/{task_id}/delivery/evaluate",
             post(evaluate_delivery),
         )
+        .route(
+            "/api/v1/projects/{project_id}/policy",
+            axum::routing::patch(update_project_policy),
+        )
+        .route(
+            "/api/v1/tasks/{task_id}/policy",
+            axum::routing::patch(update_task_policy),
+        )
         .route("/api/v1/pair/create", post(pair_create))
         .route("/api/v1/pair/exchange", post(pair_exchange))
         .route("/api/v1/clients/{client_id}/revoke", post(revoke_client))
@@ -162,6 +170,10 @@ pub fn router_with_state(state: AppState) -> Router {
         .route(
             "/api/v1/projects/{project_id}/tools/call",
             post(call_project_tool),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/schedule-provision",
+            post(schedule_and_provision),
         )
         .route(
             "/api/v1/worktrees/{worktree_id}/remove",

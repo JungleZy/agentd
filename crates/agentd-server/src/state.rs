@@ -115,9 +115,9 @@ pub struct WorktreeDiffQuery {
 pub struct EvaluateDeliveryRequest {
     pub expected_version: i64,
     #[serde(default)]
-    pub project_policy: MergePolicy,
+    pub project_policy: Option<MergePolicy>,
     #[serde(default)]
-    pub task_policy_override: Option<MergePolicy>,
+    pub task_policy_override: Option<Option<MergePolicy>>,
     #[serde(default)]
     pub tests_passed: bool,
     #[serde(default)]
@@ -127,6 +127,33 @@ pub struct EvaluateDeliveryRequest {
     pub actor_role: MergeActorRole,
     #[serde(default)]
     pub apply_if_approved: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateProjectPolicyRequest {
+    pub expected_version: i64,
+    #[serde(alias = "policy")]
+    pub merge_policy: MergePolicy,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateTaskPolicyRequest {
+    pub expected_version: i64,
+    #[serde(default)]
+    #[serde(alias = "policy")]
+    pub merge_policy_override: Option<MergePolicy>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ScheduleProvisionRequest {
+    pub coordinator_bot_id: Uuid,
+    pub base_branch: Option<String>,
+    #[serde(default = "default_auto_create_worktree")]
+    pub auto_create_worktree: bool,
+}
+
+fn default_auto_create_worktree() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize, Default)]

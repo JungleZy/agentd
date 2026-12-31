@@ -50,7 +50,8 @@ impl Database {
                 root_path TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
-                version INTEGER NOT NULL DEFAULT 1
+                version INTEGER NOT NULL DEFAULT 1,
+                merge_policy TEXT NOT NULL DEFAULT 'manual'
             );
 
             CREATE TABLE IF NOT EXISTS host_meta (
@@ -101,7 +102,8 @@ impl Database {
                 assignee_bot_id TEXT REFERENCES bots(id) ON DELETE SET NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
-                version INTEGER NOT NULL DEFAULT 1
+                version INTEGER NOT NULL DEFAULT 1,
+                merge_policy_override TEXT
             );
 
             CREATE TABLE IF NOT EXISTS task_dependencies (
@@ -241,6 +243,8 @@ impl Database {
                 ON message_read_cursors(run_id);
             "#,
         )?;
+        ensure_project_columns(&connection)?;
+        ensure_task_columns(&connection)?;
         ensure_bot_columns(&connection)?;
         ensure_message_columns(&connection)?;
         connection.execute_batch(
@@ -276,6 +280,37 @@ impl Database {
         )?;
         Ok(())
     }
+}
+
+fn ensure_project_columns(connection: &Connection) -> Result<(), StorageError> {
+    let mut statement = connection.prepare("PRAGMA table_info(projects)")?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !columns.iter().any(|column| column == "merge_policy") {
+        connection.execute(
+            "ALTER TABLE projects ADD COLUMN merge_policy TEXT NOT NULL DEFAULT 'manual'",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn ensure_task_columns(connection: &Connection) -> Result<(), StorageError> {
+    let mut statement = connection.prepare("PRAGMA table_info(tasks)")?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !columns
+        .iter()
+        .any(|column| column == "merge_policy_override")
+    {
+        connection.execute(
+            "ALTER TABLE tasks ADD COLUMN merge_policy_override TEXT",
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 fn ensure_bot_columns(connection: &Connection) -> Result<(), StorageError> {
