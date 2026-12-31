@@ -282,6 +282,15 @@ pub fn run_run_journal(
             }
             let parsed = serde_json::from_str::<serde_json::Value>(&note.content).ok();
             let object = parsed.as_ref().and_then(|v| v.as_object());
+            let matches_uuid = |filter: Option<uuid::Uuid>, key: &str| {
+                filter.is_none_or(|id| {
+                    object.and_then(|o| o.get(key)).and_then(|v| v.as_str())
+                        == Some(id.to_string()).as_deref()
+                })
+            };
+            if !matches_uuid(task, "task_id") || !matches_uuid(run, "run_id") {
+                continue;
+            }
             let item = serde_json::json!({
                 "topic": note.topic,
                 "updated_at": note.updated_at,
@@ -306,13 +315,25 @@ pub fn run_run_journal(
         "counts": { "failure": entries.iter().filter(|e| e["failure"] == true).count(), "needs_reconcile": entries.iter().filter(|e| e["needs_reconcile"] == true).count() },
         "source_sequence": null
     });
+    let failure_count = entries.iter().filter(|e| e["failure"] == true).count();
+    let reconcile_count = entries
+        .iter()
+        .filter(|e| e["needs_reconcile"] == true)
+        .count();
     if json {
         println!("{}", serde_json::to_string(&report)?);
     } else {
-        println!("run journal: unavailable");
-        println!("entries: 0");
-        println!("failures: 0");
-        println!("needs_reconcile: 0");
+        println!(
+            "run journal: {}",
+            if bot.is_some() {
+                "available"
+            } else {
+                "unavailable"
+            }
+        );
+        println!("entries: {}", entries.len());
+        println!("failures: {failure_count}");
+        println!("needs_reconcile: {reconcile_count}");
     }
     Ok(())
 }
