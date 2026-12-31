@@ -60,8 +60,9 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          mkdir -p ci-artifacts
-          cargo test --workspace --target "${{ matrix.target }}" --all-targets 2>&1 | tee ci-artifacts/cargo-test.log
+          artifact_dir="${RUNNER_TEMP}/agentd-ci-artifacts"
+          mkdir -p "$artifact_dir"
+          cargo test --workspace --target "${{ matrix.target }}" --all-targets 2>&1 | tee "$artifact_dir/cargo-test.log"
 
       - name: Chat state helpers
         shell: bash
@@ -72,7 +73,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: test-logs-${{ matrix.target }}
-          path: ci-artifacts
+          path: ${{ runner.temp }}/agentd-ci-artifacts
           if-no-files-found: ignore
 
   chrome-e2e:
@@ -93,13 +94,14 @@ jobs:
         env:
           AGENTD_E2E_CHROME: ${{ steps.chrome.outputs.chrome-path }}
         run: |
-          mkdir -p ci-artifacts
+          artifact_dir="${RUNNER_TEMP}/agentd-chrome-e2e-artifacts"
+          mkdir -p "$artifact_dir"
           set -o pipefail
-          python3 tests/e2e_chat.py 2>&1 | tee ci-artifacts/e2e-chat.log
+          python3 tests/e2e_chat.py 2>&1 | tee "$artifact_dir/e2e-chat.log"
       - name: Upload browser E2E logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: chrome-e2e-logs
-          path: ci-artifacts
+          path: ${{ runner.temp }}/agentd-chrome-e2e-artifacts
           if-no-files-found: ignore
