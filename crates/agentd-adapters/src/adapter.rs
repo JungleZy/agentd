@@ -2,7 +2,10 @@ use agentd_domain::AgentKind;
 use std::time::Duration;
 use thiserror::Error;
 
-use crate::capabilities::{capabilities_for, AgentCapabilities, PromptDeliveryMode};
+use crate::capabilities::{
+    capabilities_for, launch_profile_for, AgentCapabilities, AgentLaunchProfile,
+    ModelInjectionMode, PromptDeliveryMode,
+};
 use crate::probe::{probe_agent_with_options, AgentProbeOptions, AgentProbeReport, ProbeStatus};
 use crate::readiness::{diagnose_launch_readiness, LaunchReadiness};
 
@@ -55,6 +58,12 @@ pub enum LaunchMode {
     #[default]
     InteractivePty,
     NonInteractivePipe,
+}
+
+impl LaunchMode {
+    pub const fn is_interactive(self) -> bool {
+        matches!(self, Self::InteractivePty)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -155,6 +164,30 @@ impl AgentLaunchOptions {
         self.ready_timeout_ms = None;
         self
     }
+
+    /// Validate these options against a static provider profile.  This method
+    /// does not inspect prompt contents and does not spawn a process.
+    pub fn validate_for_profile(
+        &self,
+        profile: &AgentLaunchProfile,
+        prompt_present: bool,
+    ) -> Result<(), AdapterError> {
+        validate_profile_options(profile, self, prompt_present)
+    }
+
+    /// Validate these options against the profile selected by an agent kind.
+    pub fn validate_for(&self, kind: AgentKind, prompt_present: bool) -> Result<(), AdapterError> {
+        let profile = launch_profile_for(kind);
+        self.validate_for_profile(&profile, prompt_present)
+    }
+
+    pub fn validate_for_kind(
+        &self,
+        kind: AgentKind,
+        prompt_present: bool,
+    ) -> Result<(), AdapterError> {
+        self.validate_for(kind, prompt_present)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,6 +200,19 @@ pub struct AgentLaunchPlan {
     /// Pure, safe diagnostics for prompt, PTY, MCP, and ready-timeout choices.
     pub readiness: LaunchReadiness,
     pub warnings: Vec<String>,
+}
+
+impl AgentLaunchPlan {
+    /// Return the static profile that produced this plan.  Dynamic launch
+    /// values remain in the command and options and are never part of a
+    /// profile.
+    pub fn profile(&self) -> AgentLaunchProfile {
+        launch_profile_for(self.kind)
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.readiness.is_ready()
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -207,6 +253,10 @@ pub enum AdapterError {
     InvalidEnvironmentKey,
     #[error("environment variable {0} contains a NUL byte")]
     EnvironmentValueContainsNul(String),
+    #[error("launch profile kind does not match request kind")]
+    LaunchProfileKindMismatch,
+    #[error("invalid launch combination: {reason}")]
+    InvalidLaunchCombination { reason: &'static str },
     #[error("agent command '{program}' is not available: {detail}")]
     ProgramNotAvailable {
         kind: AgentKind,
@@ -232,6 +282,19 @@ pub trait AgentAdapter: Send + Sync {
         options: &AgentLaunchOptions,
     ) -> Result<AgentLaunchPlan, AdapterError> {
         DefaultAgentAdapter.build_launch_plan(request, options)
+    }
+
+    /// Build a launch plan through a declarative profile and reject capability
+    /// mismatches before command construction.  The existing
+    /// `build_launch_plan` method remains diagnostic-first for source
+    /// compatibility with callers that intentionally inspect blocked plans.
+    fn build_launch_plan_with_profile(
+        &self,
+        request: &AgentLaunchRequest,
+        profile: AgentLaunchProfile,
+        options: &AgentLaunchOptions,
+    ) -> Result<AgentLaunchPlan, AdapterError> {
+        DefaultAgentAdapter.build_launch_plan_with_profile(request, profile, options)
     }
 }
 
@@ -355,6 +418,25 @@ impl AgentAdapter for DefaultAgentAdapter {
             warnings,
         })
     }
+
+    fn build_launch_plan_with_profile(
+        &self,
+        request: &AgentLaunchRequest,
+        profile: AgentLaunchProfile,
+        options: &AgentLaunchOptions,
+    ) -> Result<AgentLaunchPlan, AdapterError> {
+        if profile.kind != request.kind {
+            return Err(AdapterError::LaunchProfileKindMismatch);
+        }
+        validate_profile_launch_options(&profile, request, options)?;
+        let plan = self.build_launch_plan(request, options)?;
+        if !plan.readiness.is_ready() {
+            return Err(AdapterError::InvalidLaunchCombination {
+                reason: "launch readiness is blocked",
+            });
+        }
+        Ok(plan)
+    }
 }
 
 pub fn build_command(request: &AgentLaunchRequest) -> Result<AgentCommand, AdapterError> {
@@ -366,6 +448,53 @@ pub fn build_launch_plan(
     options: &AgentLaunchOptions,
 ) -> Result<AgentLaunchPlan, AdapterError> {
     DefaultAgentAdapter.build_launch_plan(request, options)
+}
+
+/// Build a launch plan from the provider's declarative profile.  This is the
+/// strict launch boundary for callers that are ready to spawn a process.
+pub fn build_launch_plan_with_profile(
+    request: &AgentLaunchRequest,
+    profile: AgentLaunchProfile,
+    options: &AgentLaunchOptions,
+) -> Result<AgentLaunchPlan, AdapterError> {
+    DefaultAgentAdapter.build_launch_plan_with_profile(request, profile, options)
+}
+
+/// Alias with an explicit source-of-truth name for callers migrating from
+/// provider-specific launch code.
+pub fn build_launch_plan_from_profile(
+    request: &AgentLaunchRequest,
+    profile: AgentLaunchProfile,
+    options: &AgentLaunchOptions,
+) -> Result<AgentLaunchPlan, AdapterError> {
+    build_launch_plan_with_profile(request, profile, options)
+}
+
+/// Strict profile-backed launch plan using the profile selected by `kind`.
+pub fn build_launch_plan_strict(
+    request: &AgentLaunchRequest,
+    options: &AgentLaunchOptions,
+) -> Result<AgentLaunchPlan, AdapterError> {
+    build_launch_plan_with_profile(request, launch_profile_for(request.kind), options)
+}
+
+/// Validate a launch request and options without spawning or probing a process.
+/// Prompt text is represented by a boolean to keep diagnostics and errors safe.
+pub fn validate_launch_profile(
+    request: &AgentLaunchRequest,
+    options: &AgentLaunchOptions,
+    prompt_present: bool,
+) -> Result<(), AdapterError> {
+    let profile = launch_profile_for(request.kind);
+    validate_profile_options(&profile, options, prompt_present)
+}
+
+pub fn validate_launch_options_for_profile(
+    profile: &AgentLaunchProfile,
+    options: &AgentLaunchOptions,
+    prompt_present: bool,
+) -> Result<(), AdapterError> {
+    validate_profile_options(profile, options, prompt_present)
 }
 
 pub fn prepare_launch(
@@ -511,6 +640,133 @@ fn validate_launch_options(options: &AgentLaunchOptions) -> Result<(), AdapterEr
     Ok(())
 }
 
+fn validate_profile_launch_options(
+    profile: &AgentLaunchProfile,
+    request: &AgentLaunchRequest,
+    options: &AgentLaunchOptions,
+) -> Result<(), AdapterError> {
+    validate_args_and_prompts(request)?;
+    let prompt_present = compose_prompt(
+        request.system_prompt.as_deref(),
+        request.task_prompt.as_deref(),
+    )
+    .is_some();
+    validate_profile_options(profile, options, prompt_present)
+}
+
+fn validate_profile_options(
+    profile: &AgentLaunchProfile,
+    options: &AgentLaunchOptions,
+    prompt_present: bool,
+) -> Result<(), AdapterError> {
+    validate_launch_options(options)?;
+
+    if matches!(
+        (&options.launch_mode, &options.prompt_delivery),
+        (LaunchMode::NonInteractivePipe, PromptDelivery::PtyStdin)
+    ) {
+        return Err(AdapterError::InvalidLaunchCombination {
+            reason: "PTY stdin prompt delivery requires an interactive PTY",
+        });
+    }
+
+    if matches!(
+        profile.model_injection_mode(),
+        ModelInjectionMode::Unsupported
+    ) && options.model.is_some()
+    {
+        return Err(AdapterError::InvalidLaunchCombination {
+            reason: "the selected profile does not support model selection",
+        });
+    }
+
+    if matches!(options.launch_mode, LaunchMode::InteractivePty) && !profile.pty.supports_pty {
+        return Err(AdapterError::InvalidLaunchCombination {
+            reason: "the selected profile does not support PTY launches",
+        });
+    }
+
+    if matches!(options.prompt_delivery, PromptDelivery::ProviderCli)
+        && matches!(
+            profile.prompt_mode(options.launch_mode.is_interactive()),
+            PromptDeliveryMode::PtyStdin
+        )
+        && matches!(options.launch_mode, LaunchMode::NonInteractivePipe)
+    {
+        return Err(AdapterError::InvalidLaunchCombination {
+            reason: "provider prompt fallback requires an interactive PTY",
+        });
+    }
+
+    let uses_pty_stdin = match &options.prompt_delivery {
+        PromptDelivery::PtyStdin => prompt_present,
+        PromptDelivery::ProviderCli => {
+            prompt_present
+                && matches!(
+                    profile.prompt_mode(options.launch_mode.is_interactive()),
+                    PromptDeliveryMode::PtyStdin
+                )
+        }
+        PromptDelivery::CliArg { flag } => {
+            if let Some(flag) = flag {
+                if flag.contains('\0') {
+                    return Err(AdapterError::ArgumentContainsNul);
+                }
+            }
+            false
+        }
+        PromptDelivery::Disabled => {
+            if prompt_present {
+                return Err(AdapterError::InvalidLaunchCombination {
+                    reason: "prompt delivery is disabled while a prompt is present",
+                });
+            }
+            false
+        }
+    };
+
+    if uses_pty_stdin {
+        if !profile.prompt.supports_stdin {
+            return Err(AdapterError::InvalidLaunchCombination {
+                reason: "the selected profile does not support stdin prompt delivery",
+            });
+        }
+        if matches!(options.launch_mode, LaunchMode::NonInteractivePipe) {
+            return Err(AdapterError::InvalidLaunchCombination {
+                reason: "PTY stdin prompt delivery requires an interactive PTY",
+            });
+        }
+        if profile.pty.requires_ready_timeout_for_stdin {
+            match options.ready_timeout_ms {
+                None => {
+                    return Err(AdapterError::InvalidLaunchCombination {
+                        reason: "PTY stdin prompt delivery requires a ready timeout",
+                    });
+                }
+                Some(timeout_ms) if timeout_ms < profile.pty.min_ready_timeout_ms => {
+                    return Err(AdapterError::InvalidLaunchCombination {
+                        reason: "ready timeout is below the profile minimum",
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    if matches!(
+        options.prompt_delivery,
+        PromptDelivery::CliArg { flag: None }
+    ) && !profile.prompt.supports_cli
+        && prompt_present
+    {
+        return Err(AdapterError::InvalidLaunchCombination {
+            reason: "the selected profile has no native CLI prompt mode",
+        });
+    }
+
+    Ok(())
+}
+
 fn validate_model(model: &str) -> Result<(), AdapterError> {
     if model.is_empty() || model.trim().is_empty() {
         return Err(AdapterError::EmptyModel);
@@ -565,17 +821,24 @@ fn apply_model_option(
         return;
     };
 
-    if capabilities.supports_model_flag {
-        if let Some(flag) = capabilities.model_flag {
+    match capabilities.model_injection_mode() {
+        ModelInjectionMode::CliFlag(flag) => {
             args.insert(0, model.to_string());
             args.insert(0, flag.to_string());
         }
-    } else {
-        generated_env.push(("AGENTD_MODEL".to_string(), model.to_string()));
-        warnings.push(format!(
-            "{} has no native model flag; passing the selected model through AGENTD_MODEL.",
-            capabilities.display_name
-        ));
+        ModelInjectionMode::Environment(key) => {
+            generated_env.push((key.to_string(), model.to_string()));
+            warnings.push(format!(
+                "{} has no native model flag; passing the selected model through {key}.",
+                capabilities.display_name
+            ));
+        }
+        ModelInjectionMode::Unsupported => {
+            warnings.push(format!(
+                "{} does not declare model selection support; ignoring the selected model.",
+                capabilities.display_name
+            ));
+        }
     }
 }
 
