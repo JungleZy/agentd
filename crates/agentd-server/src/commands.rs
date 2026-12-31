@@ -416,6 +416,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_command_replaces_provisional_receipt() {
+        let database = Database::open_in_memory().expect("database opens");
+        let request_id = Uuid::new_v4();
+        let provisional = json!({"status": "running", "operation_id": Uuid::new_v4()});
+        database
+            .replace_command_receipt(request_id, &provisional)
+            .expect("provisional receipt writes");
+        let terminal = json!({"status": "failed", "error_code": "command_failed"});
+        database
+            .replace_command_receipt(request_id, &terminal)
+            .expect("terminal receipt replaces provisional");
+        assert_eq!(
+            database.get_command_receipt(request_id).unwrap(),
+            Some(terminal)
+        );
+    }
+
+    #[test]
     fn duplicate_command_result_keeps_operation_identity() {
         let database = Database::open_in_memory().expect("database opens");
         let operation = database
