@@ -549,7 +549,7 @@ WebSocket URL。
 客户端切换 Host 时必须重新加载 Host-qualified snapshot，并且不能把一个 Host 的文件路径或
 权限状态应用到另一个 Host。缺少 `file:write` 时目录创建、写入、删除、复制和移动均返回 403。
 
-`snapshot` 返回 Host、项目、Bot、Task、Task dependencies、Run、Worktree、事件列表和当前客户端的 `unread_counts`。响应带有可选的 `snapshot_version`、`snapshot_seq`、`event_floor`、`event_ceiling`、`snapshot_reason` 和 `projection_flags`。floor 是最早保留事件之前的游标，ceiling 是本次读取的最高序列。`snapshot_reason` 使用 `invalid_cursor`、`cursor_too_old` 或 `cursor_ahead`。依赖关系为全量投影，未读数按 run 返回，Needs You 与 pending deliveries 只在 projection flags 中声明范围。消息和 Artifact 不嵌入快照，必须通过分页接口读取。旧 Host 可省略所有新增字段，客户端必须继续接受旧响应。
+`snapshot` 返回 Host、项目、Bot、Task、Task dependencies、Run、Worktree、事件列表和当前客户端的 `unread_counts`。响应带有可选的 `snapshot_version`、`snapshot_seq`、`event_floor`、`event_ceiling`、`snapshot_reason` 和 `projection_flags`。floor 是最早保留事件之前的游标，ceiling 是本次读取的最高序列。`snapshot_reason` 使用 `invalid_cursor`、`cursor_too_old` 或 `cursor_ahead`。依赖关系为全量投影，未读数按 run 返回，Needs You 与 pending deliveries 只在 projection flags 中声明范围。消息和 Artifact 在快照中各自最多返回 100 条，保证快照大小有界。需要完整历史时必须使用对应分页接口，`projection_flags` 中的 `messages` 和 `artifacts` 表示这些是有界投影。旧 Host 可省略所有新增字段，客户端必须继续接受旧响应。
 所有时间使用 UTC RFC 3339 字符串，所有实体 ID 使用 UUID。
 
 能力集合包含 `file_api` 和 `artifact_api` 时，客户端可以使用项目文件和 Artifact 接口。
