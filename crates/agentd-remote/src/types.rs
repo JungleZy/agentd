@@ -1046,7 +1046,6 @@ impl Default for SnapshotResponseDto {
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
 pub struct CommandResponseDto {
     pub request_id: Uuid,
     pub command: String,
@@ -1074,7 +1073,6 @@ impl Default for CommandResponseDto {
     }
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
 pub struct EventEnvelopeDto {
     pub r#type: String,
     pub protocol: u32,
@@ -1134,6 +1132,17 @@ mod correlation_tests {
         assert!(legacy.operation_id.is_none());
         let envelope: EventEnvelopeDto = serde_json::from_value(serde_json::json!({"type":"task.updated","protocol":1,"event":{"path":"private"},"future":"ignored"})).unwrap();
         assert_eq!(envelope.protocol, 1);
+        for field in ["type", "protocol", "event"] {
+            let mut value = serde_json::json!({"type":"task.updated","protocol":1,"event":{}});
+            value.as_object_mut().unwrap().remove(field);
+            assert!(
+                serde_json::from_value::<EventEnvelopeDto>(value).is_err(),
+                "missing {field}"
+            );
+        }
+        let mut missing_request =
+            serde_json::json!({"command":"run","accepted":true,"result":null});
+        assert!(serde_json::from_value::<CommandResponseDto>(missing_request.take()).is_err());
     }
     #[test]
     fn debug_redacts_payload_values() {
