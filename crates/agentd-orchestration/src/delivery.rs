@@ -275,6 +275,111 @@ pub fn plan_message_deliveries(
     planned
 }
 
+/// The durable intent returned by a dispatch executor. It contains only opaque
+/// identifiers and can therefore be safely used as an operation receipt.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DispatchExecutionReceipt {
+    pub operation_id: Uuid,
+    pub run_id: Option<Uuid>,
+    pub task_id: Option<TaskId>,
+    pub reused: bool,
+}
+
+/// Boundary for applying an accepted delivery decision. Implementations must
+/// persist an operation before creating a task or run, enforce ownership,
+/// dependencies, permissions, and active-run uniqueness atomically, and treat
+/// retries with the same request identity as the same receipt.
+pub trait DispatchExecutor {
+    type Error;
+
+    fn execute_dispatch(
+        &self,
+        input: &DispatchInput,
+        decision: &DispatchDecision,
+        delivery: &PersistedDispatchDelivery,
+    ) -> Result<DispatchExecutionReceipt, Self::Error>;
+}
+
+/// A receipt that includes the operation/run intent when execution was needed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DispatchExecutionTargetReceipt {
+    pub delivery: DispatchTargetReceipt,
+    pub execution: Option<DispatchExecutionReceipt>,
+}
+
+#[derive(Debug)]
+pub enum DispatchPlanExecutionError<P, X> {
+    Persistence(P),
+    Executor(X),
+}
+
+/// Apply and execute a plan through explicit persistence and executor
+/// boundaries. No process/provider call is made by this function. Pending and
+/// denied decisions remain pending receipts until an explicit retry invokes it.
+pub fn apply_dispatch_plan_with_executor<P, E>(
+    persistence: &P,
+    executor: &E,
+    request: &DispatchPlanRequest,
+) -> Result<Vec<DispatchExecutionTargetReceipt>, DispatchPlanExecutionError<P::Error, E::Error>>
+where
+    P: DispatchPlanPersistence,
+    E: DispatchExecutor,
+{
+    let receipts = apply_dispatch_plan(persistence, request).map_err(|error| match error {
+        DispatchPlanApplyError::Persistence(error) => {
+            DispatchPlanExecutionError::Persistence(error)
+        }
+    })?;
+    let planned = plan_message_deliveries(
+        request.project_id,
+        request.message_id,
+        request.request_id,
+        &request.mentions,
+        &request.task_targets,
+        &request.policies,
+        &request.contexts,
+    );
+    let mut out = Vec::with_capacity(receipts.len());
+    for receipt in receipts {
+        let execution = if receipt.code == DispatchReceiptCode::Accepted {
+            let item = planned.iter().find(|item| item.ordinal == receipt.ordinal);
+            if let Some(PlannedDelivery {
+                input: Some(input),
+                decision: Some(decision),
+                ..
+            }) = item
+            {
+                Some(
+                    executor
+                        .execute_dispatch(
+                            input,
+                            decision,
+                            &PersistedDispatchDelivery {
+                                delivery_id: receipt
+                                    .delivery_id
+                                    .expect("accepted delivery is persisted"),
+                                request_id: receipt
+                                    .request_id
+                                    .expect("accepted request is persisted"),
+                                reused: receipt.reused,
+                            },
+                        )
+                        .map_err(DispatchPlanExecutionError::Executor)?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        out.push(DispatchExecutionTargetReceipt {
+            delivery: receipt,
+            execution,
+        });
+    }
+    Ok(out)
+}
+
 /// Apply a pure mention plan to a delivery persistence boundary.
 ///
 /// Every resolved target is passed through `create_or_reuse_dispatch_delivery`

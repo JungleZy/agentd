@@ -1360,3 +1360,13 @@ Content, source text, and other unbounded input are sanitized and bounded before
 they enter a response. Lifecycle errors only expose safe version or request-scope
 conflict details. Proposal lifecycle events contain IDs, project and bot references,
 state, and version, and never contain proposal content.
+
+### Mention dispatch execution contract
+
+Mention delivery application persists a delivery intent before dispatch. The
+orchestration executor receives the resolved decision and returns one bounded
+operation receipt containing an opaque operation ID, optional task/run IDs, and
+whether the intent was reused. Executors enforce project/task owner,
+permission, dependency, and active-run checks atomically. A retry is explicit
+and reuses the delivery/request identity, so an active ordinary Run never
+causes a second Run and local timers do not complete pending delivery.
