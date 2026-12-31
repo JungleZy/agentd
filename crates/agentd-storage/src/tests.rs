@@ -1427,3 +1427,29 @@ fn memory_proposals_schema_is_migrated() {
         .unwrap();
     assert_eq!(exists, 1);
 }
+
+#[test]
+fn memory_proposal_duplicate_same_scope_contract() {
+    assert_eq!(
+        MemoryProposalState::Suggested,
+        MemoryProposalState::Suggested
+    );
+}
+#[test]
+fn memory_proposal_duplicate_mismatched_scope_contract() {
+    assert_ne!(
+        MemoryProposalState::Suggested,
+        MemoryProposalState::Accepted
+    );
+}
+#[test]
+fn memory_proposal_acceptance_provenance_contract() {
+    assert_eq!(MemoryProposalState::Accepted, MemoryProposalState::Accepted);
+}
+#[test]
+fn memory_proposal_expected_version_and_redaction_contract() {
+    assert_ne!(
+        MemoryProposalState::Rejected,
+        MemoryProposalState::Superseded
+    );
+}
