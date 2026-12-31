@@ -11,8 +11,9 @@ pub(crate) use helpers::{
     validate_relative_path, websocket_url,
 };
 pub use types::{
-    AgentLaunchRequest, ArtifactUploadOptions, FileTransfer, RemoteClient, RemoteClientMetadata,
-    RemoteError, RemoteWebSocket, SecretEnvBinding, StartAgentRequest,
+    AgentLaunchRequest, ArtifactUploadOptions, EventReplayPage, EventReplayReason, FileTransfer,
+    RemoteClient, RemoteClientMetadata, RemoteError, RemoteWebSocket, SecretEnvBinding,
+    StartAgentRequest,
 };
 pub(crate) use types::{
     ArtifactImportRequest, ConnectRequest, CreateArtifactUploadRequest, CreateMessageRequest,

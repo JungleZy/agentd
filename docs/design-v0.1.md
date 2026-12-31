@@ -633,7 +633,11 @@ ID、request ID、状态、attempt 和 version，不包含 intent JSON、externa
 
 HTTP `GET /api/v1/events?after=<seq>` 返回 `events`、`snapshot_required`、
 `oldest_event_seq` 和 `last_event_seq`。游标超出保留窗口时，客户端必须先获取完整 snapshot，
-再使用返回的最新序列重连。远程客户端的 `events_page` 方法保留这些字段，不在客户端推断权威状态。
+再使用返回的最新序列重连。远程客户端的 `events_page` 方法继续返回原始 JSON 以保持 Rust API
+兼容，`event_replay_page` 和 `replay_events` 提供带 `events`、序列范围、`snapshot_required` 与
+reason 的类型安全视图。客户端不推断权威状态，缺少 reason 时按事件页内容推导空页或 snapshot，
+并同时接受 `reason` 与 `snapshot_reason` 字段。分页重连会使用每页最后一条事件的 sequence 继续请求，
+直到追上服务端返回的 `last_event_seq`。
 
 #### 事件 replay 的 floor、ceiling 和兼容字段
 
