@@ -29,6 +29,12 @@
     eventReconnectTimer: null,
     eventCursor: 0,
     eventReconnectAttempts: 0,
+    eventSeenKeys: [],
+    eventRecoveryStatus: '',
+    eventRecoveryRequest: 0,
+    eventRecoveryPromise: null,
+    eventStreamGeneration: 0,
+    eventEnsureRequest: 0,
     refreshTimer: null,
     terminalSocket: null,
     terminalRunId: null,
@@ -314,6 +320,102 @@
 
   function chatStateApi() {
     return globalThis.AgentdChatState || {};
+  }
+
+  function eventRecoveryMessage(signal = 'snapshot') {
+    if (signal === 'stale') return '事件游标已过期，正在从 Host 快照恢复。';
+    if (signal === 'future') return '事件游标超出 Host 当前范围，正在从 Host 快照恢复。';
+    return '事件流需要恢复，正在从 Host 快照重新同步。';
+  }
+
+  function setEventRecoveryStatus(message = '', error = false) {
+    state.eventRecoveryStatus = String(message || '');
+    if (message) showNotice(state.eventRecoveryStatus, error);
+    else if (!state.loading) showNotice('');
+  }
+
+  function snapshotCursor(snapshot = {}) {
+    const formatter = chatStateApi();
+    if (typeof formatter.snapshotEventCursor === 'function') return formatter.snapshotEventCursor(snapshot);
+    const value = Number(snapshot?.last_event_seq ?? snapshot?.snapshot_seq ?? 0);
+    return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
+  }
+
+  function rebuildStateFromHostSnapshot(snapshot = {}) {
+    const formatter = chatStateApi();
+    const source = snapshot && typeof snapshot === 'object' ? snapshot : {};
+    const cursor = snapshotCursor(source);
+    const stream = typeof formatter.seedEventStreamState === 'function'
+      ? formatter.seedEventStreamState(source.events, 0)
+      : { events: Array.isArray(source.events) ? source.events.slice() : [], seenEventKeys: [] };
+    state.data = { ...source, events: stream.events };
+    state.eventCursor = cursor;
+    state.eventSeenKeys = Array.isArray(stream.seenEventKeys) ? stream.seenEventKeys.slice() : [];
+    const snapshotLast = Number(source.last_event_seq);
+    state.data.last_event_seq = Number.isFinite(snapshotLast)
+      ? Math.max(0, Math.floor(snapshotLast), cursor)
+      : cursor;
+    if (typeof formatter.seedCollaborationState === 'function') {
+      state.collaborationState = formatter.seedCollaborationState(state.data.events, state.data.tasks || []);
+    }
+    return state.data;
+  }
+
+  function appendEventFromStream(event) {
+    if (!state.data || !event) return false;
+    const formatter = chatStateApi();
+    const previous = {
+      events: state.data.events || [],
+      cursor: state.eventCursor || 0,
+      seenEventKeys: state.eventSeenKeys || [],
+    };
+    const merged = typeof formatter.mergeEventStreamState === 'function'
+      ? formatter.mergeEventStreamState(previous, event)
+      : { ...previous, events: [...previous.events, event], cursor: Number(event.sequence || previous.cursor), accepted: true };
+    state.eventSeenKeys = Array.isArray(merged.seenEventKeys) ? merged.seenEventKeys.slice() : state.eventSeenKeys;
+    if (!merged.accepted) return false;
+    state.data.events = merged.events;
+    state.eventCursor = Math.max(Number(state.eventCursor || 0), Number(merged.cursor || 0));
+    state.data.last_event_seq = Math.max(Number(state.data.last_event_seq || 0), state.eventCursor);
+    return true;
+  }
+
+  function eventCursorSignal(packet = {}, currentCursor = 0) {
+    const value = packet && typeof packet === 'object' ? packet : {};
+    const type = String(value.type || '').trim().toLowerCase();
+    const knownType = {
+      'events.cursor_stale': 'stale',
+      'events.cursor_too_old': 'stale',
+      'events.cursor_future': 'future',
+      'events.cursor_ahead': 'future',
+    }[type];
+    if (knownType) return knownType;
+    const status = String(value.cursor_status || value.cursorStatus || value.cursor?.status || '').trim().toLowerCase();
+    if (status === 'stale' || status === 'expired' || status === 'too_old') return 'stale';
+    if (status === 'future' || status === 'ahead') return 'future';
+    const reason = String(value.snapshot_reason || value.snapshotReason || value.cursor_reason || value.reason || '').trim().toLowerCase();
+    if (reason.includes('too_old') || reason.includes('stale') || reason.includes('expired')) return 'stale';
+    if (reason.includes('ahead') || reason.includes('future')) return 'future';
+    if (value.snapshot_required === true || type === 'events.snapshot_required') {
+      const formatter = chatStateApi();
+      if (typeof formatter.classifyEventCursor === 'function') {
+        const hasBounds = ['oldest_event_seq', 'oldestEventSeq', 'event_floor', 'eventFloor', 'last_event_seq', 'lastEventSeq', 'event_ceiling', 'eventCeiling']
+          .some((key) => value[key] !== undefined && value[key] !== null);
+        const after = value.after ?? value.cursor?.value ?? value.cursor ?? (hasBounds ? currentCursor : null);
+        if (hasBounds && after !== undefined && after !== null) {
+          const classification = formatter.classifyEventCursor(after, value);
+          if (classification === 'stale' || classification === 'future') return classification;
+        }
+      }
+      return 'snapshot';
+    }
+    const errorCode = String(value.error?.code || value.code || '').trim().toLowerCase();
+    const errorText = typeof value.error === 'string' ? value.error.trim().toLowerCase() : '';
+    if (errorCode.includes('cursor_too_old') || errorCode.includes('cursor_stale')
+      || errorText.includes('cursor_too_old') || errorText.includes('cursor_stale')) return 'stale';
+    if (errorCode.includes('cursor_ahead') || errorCode.includes('cursor_future')
+      || errorText.includes('cursor_ahead') || errorText.includes('cursor_future')) return 'future';
+    return '';
   }
 
   const MERGE_POLICY_VALUES = [
@@ -3012,9 +3114,11 @@
     return `${(size / (1024 * 1024)).toFixed(1)} MiB`;
   }
 
-  async function loadHost() {
+  async function loadHost(options = {}) {
     const host = activeHost();
     if (!host) return;
+    const recovery = options.recovery === true;
+    const throwOnError = options.throwOnError === true;
     const requestId = (state.hostLoadRequest || 0) + 1;
     state.hostLoadRequest = requestId;
     const isCurrent = () => state.hostLoadRequest === requestId && activeHost()?.id === host.id;
@@ -3023,22 +3127,30 @@
     }
     state.loading = true;
     setConnection('连接中');
-    showNotice('');
+    showNotice(state.eventRecoveryStatus || '');
     renderHosts();
     try {
       state.hello = await request(host, '/hello');
       if (!isCurrent()) return;
       if (!host.token && host.id === 'local') await pairLocal(host);
       if (!isCurrent()) return;
+      let connection = null;
       if (host.clientId) {
-        const connection = await request(host, '/connect', {
+        connection = await request(host, '/connect', {
           method: 'POST',
-          body: JSON.stringify({ protocol: 1, client_id: host.clientId, last_event_seq: state.eventCursor || 0, requested_scopes: [] }),
+          body: JSON.stringify({
+            protocol: 1,
+            client_id: host.clientId,
+            last_event_seq: recovery ? 0 : state.eventCursor || 0,
+            requested_scopes: [],
+          }),
         });
         host.grantedScopes = connection.granted_scopes || [];
       }
-      state.data = await request(host, '/snapshot');
+      const snapshot = await request(host, '/snapshot');
       if (!isCurrent()) return;
+      const replayRequired = String(connection?.event_replay || '').trim().toLowerCase() === 'snapshot_required';
+      rebuildStateFromHostSnapshot(snapshot);
       host.online = true;
       host.error = false;
       if (!state.activeProjectId || !(state.data.projects || []).some((project) => project.id === state.activeProjectId)) state.activeProjectId = state.data.projects?.[0]?.id || null;
@@ -3048,6 +3160,10 @@
       renderProjects();
       await loadAdapterProbe(false);
       if (!isCurrent()) return;
+      if (recovery || replayRequired) {
+        state.eventReconnectAttempts = 0;
+        setEventRecoveryStatus('事件状态已从 Host 快照恢复。');
+      }
       await ensureEventStream();
     } catch (error) {
       if (!isCurrent()) return;
@@ -3069,6 +3185,7 @@
           ? '无法探测适配器：当前凭据缺少 host:read 权限。请重新配对。'
           : '连接 Host 后探测适配器。');
       }
+      if (throwOnError) throw error;
       showNotice(error.message, true);
     } finally {
       if (isCurrent()) state.loading = false;
@@ -3424,39 +3541,81 @@
   function closeEventStream() {
     if (state.eventReconnectTimer) window.clearTimeout(state.eventReconnectTimer);
     state.eventReconnectTimer = null;
+    state.eventStreamGeneration = Number(state.eventStreamGeneration || 0) + 1;
+    state.eventEnsureRequest = Number(state.eventEnsureRequest || 0) + 1;
     state.eventHostId = null;
     if (state.eventSocket) state.eventSocket.close();
     state.eventSocket = null;
   }
 
   function scheduleEventReconnect(host) {
+    if (!host || activeHost()?.id !== host.id || state.eventRecoveryPromise) return;
     if (state.eventReconnectTimer) window.clearTimeout(state.eventReconnectTimer);
-    const delay = Math.min(15000, 1000 * (2 ** Math.min(state.eventReconnectAttempts, 4)));
-    state.eventReconnectAttempts += 1;
+    const formatter = chatStateApi();
+    const backoff = typeof formatter.nextEventReconnectBackoff === 'function'
+      ? formatter.nextEventReconnectBackoff(state.eventReconnectAttempts)
+      : { attempt: state.eventReconnectAttempts + 1, delay: Math.min(15000, 1000 * (2 ** Math.min(state.eventReconnectAttempts, 4))) };
+    const delay = backoff.delay;
+    state.eventReconnectAttempts = backoff.attempt;
     state.eventReconnectTimer = window.setTimeout(() => {
       state.eventReconnectTimer = null;
       if (activeHost()?.id === host.id) ensureEventStream();
     }, delay);
   }
 
+  async function recoverEventSnapshot(signal = 'snapshot') {
+    const host = activeHost();
+    if (!host) return;
+    if (state.eventRecoveryPromise) return state.eventRecoveryPromise;
+    const requestId = Number(state.eventRecoveryRequest || 0) + 1;
+    state.eventRecoveryRequest = requestId;
+    state.eventReconnectAttempts = 0;
+    setEventRecoveryStatus(eventRecoveryMessage(signal));
+    closeEventStream();
+    let recoveryPromise;
+    recoveryPromise = loadHost({ recovery: true, throwOnError: true }).then(() => {
+      if (activeHost()?.id !== host.id || state.eventRecoveryRequest !== requestId) return;
+      state.eventReconnectAttempts = 0;
+      setEventRecoveryStatus('事件状态已从 Host 快照恢复。');
+    }).catch((error) => {
+      if (activeHost()?.id !== host.id || state.eventRecoveryRequest !== requestId) return;
+      setEventRecoveryStatus('事件状态恢复失败，正在等待重试。', true);
+      if (state.eventRecoveryPromise === recoveryPromise) state.eventRecoveryPromise = null;
+      scheduleEventReconnect(host);
+      // Keep the fixed recovery message above. Server error text may contain
+      // paths or other sensitive details and must not be shown in this status.
+      return error;
+    }).finally(() => {
+      if (state.eventRecoveryPromise === recoveryPromise) state.eventRecoveryPromise = null;
+    });
+    state.eventRecoveryPromise = recoveryPromise;
+    return recoveryPromise;
+  }
+
   async function ensureEventStream() {
     const host = activeHost();
     if (!host || !state.data || (state.eventSocket && state.eventHostId === host.id && state.eventSocket.readyState < WebSocket.CLOSING)) return;
     closeEventStream();
+    const ensureRequest = Number(state.eventEnsureRequest || 0) + 1;
+    state.eventEnsureRequest = ensureRequest;
+    const generation = Number(state.eventStreamGeneration || 0);
     try {
       const ticket = await createWebSocketTicket('events');
-      const after = Number(state.data.last_event_seq || 0);
+      if (activeHost()?.id !== host.id || state.eventEnsureRequest !== ensureRequest || state.eventStreamGeneration !== generation) return;
+      const formatter = chatStateApi();
+      const after = typeof formatter.normalizeEventCursor === 'function'
+        ? formatter.normalizeEventCursor(state.eventCursor || 0)
+        : Math.max(0, Number(state.eventCursor || 0));
       const socket = new WebSocket(websocketUrl(host, `/events/ws?after=${after}&ticket=${encodeURIComponent(ticket)}`));
       state.eventSocket = socket;
       state.eventHostId = host.id;
       state.eventCursor = after;
       socket.onmessage = (message) => {
+        if (state.eventSocket !== socket || state.eventStreamGeneration !== generation) return;
         let packet;
         try { packet = JSON.parse(message.data); } catch (_) { return; }
         if (packet.type === 'event' && packet.event) {
-          state.eventCursor = packet.event.sequence;
-          state.data.last_event_seq = packet.event.sequence;
-          state.data.events = [...(state.data.events || []), packet.event].slice(-1024);
+          if (!appendEventFromStream(packet.event)) return;
           const formatter = chatStateApi();
           if (formatter.reduceCollaborationState) {
             state.collaborationState = formatter.reduceCollaborationState(state.collaborationState, packet.event);
@@ -3474,20 +3633,26 @@
             && state.projectMessagesHostId === activeHost()?.id) {
             loadProjectMessages(state.projectMessagesFilterTaskId, true);
           }
-        } else if (packet.type === 'events.snapshot_required') {
-          closeEventStream();
-          loadHost();
+        } else {
+          const signal = eventCursorSignal(packet, state.eventCursor);
+          if (signal) recoverEventSnapshot(signal);
         }
       };
-      socket.onopen = () => { state.eventReconnectAttempts = 0; };
+      socket.onopen = () => {
+        if (state.eventSocket !== socket || state.eventStreamGeneration !== generation) return;
+        state.eventReconnectAttempts = 0;
+      };
       socket.onclose = () => {
-        if (state.eventSocket !== socket || state.eventHostId !== host.id) return;
+        if (state.eventSocket !== socket || state.eventHostId !== host.id || state.eventStreamGeneration !== generation) return;
         state.eventSocket = null;
         scheduleEventReconnect(host);
       };
-      socket.onerror = () => socket.close();
+      socket.onerror = () => {
+        if (state.eventSocket === socket && state.eventStreamGeneration === generation) socket.close();
+      };
     } catch (error) {
-      showNotice(`事件流连接失败：${error.message}`, true);
+      if (activeHost()?.id !== host.id || state.eventEnsureRequest !== ensureRequest || state.eventStreamGeneration !== generation) return;
+      showNotice('事件流连接失败，正在等待重试。', true);
       scheduleEventReconnect(host);
     }
   }
