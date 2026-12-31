@@ -207,6 +207,11 @@ pub struct TransitionTaskRequest {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct RetryTaskRequest {
+    pub expected_version: i64,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct AssignTaskRequest {
     pub expected_version: i64,
     pub assignee_bot_id: Option<Uuid>,

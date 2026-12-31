@@ -13,6 +13,27 @@ pub(crate) async fn transition_task(
     Ok(Json(json!({ "task": task })))
 }
 
+pub(crate) async fn retry_task(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(task_id): Path<TaskId>,
+    Json(request): Json<RetryTaskRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    authenticate(&headers, &state, "task:write")?;
+    let task = state.database.get_task(task_id)?;
+    if task.status != TaskStatus::Failed {
+        return Err(ApiError::BadRequest(
+            "only failed tasks can be retried; cancelled tasks cannot transition directly to ready"
+                .to_string(),
+        ));
+    }
+    let task =
+        state
+            .database
+            .transition_task(task_id, request.expected_version, TaskStatus::Ready)?;
+    Ok(Json(json!({ "task": task })))
+}
+
 pub(crate) async fn transition_delivery(
     State(state): State<AppState>,
     headers: HeaderMap,

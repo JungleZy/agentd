@@ -67,6 +67,22 @@ pub struct AgentProbeListResponse {
     pub agents: Vec<AgentProbeReportDto>,
 }
 
+/// Portable stdio MCP launch parameters for one Run.
+///
+/// The response deliberately contains no host state path or credential. The
+/// caller can pass `args` directly to the `agentd` executable on the host that
+/// owns the Run.
+#[derive(Debug, Clone, Serialize)]
+pub struct RunMcpConfigResponse {
+    pub protocol: u32,
+    pub run_id: uuid::Uuid,
+    pub project_id: ProjectId,
+    pub bot_id: BotId,
+    pub role: String,
+    pub command: String,
+    pub args: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct WorktreeDiffResponse {
     pub protocol: u32,

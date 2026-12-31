@@ -29,6 +29,7 @@ pub(crate) async fn hello(State(state): State<AppState>) -> Result<Json<HelloRes
             "merge_policy",
             "project_tools",
             "bot_memory",
+            "run_mcp_config",
         ],
     }))
 }
@@ -145,6 +146,7 @@ pub(crate) fn protocol_capabilities() -> Vec<String> {
         "remote_commands",
         "task_dependencies",
         "coordinator_scheduler",
+        "run_mcp_config",
     ]
     .into_iter()
     .map(str::to_string)
