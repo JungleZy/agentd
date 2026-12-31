@@ -804,6 +804,14 @@ AGENTD_EXECUTION_OUTPUT_DRAIN_TIMEOUT_MS
 原始输出或 secret。pipe 与 PTY 使用相同的 guard 和 drain 生命周期，平台差异只存在于已有的
 Unix process-group 与 Windows process-tree/ConPTY 终止实现。
 
+停止操作还必须满足一个有界的终止契约。`stop_timeout` 覆盖 process-tree 终止和根进程
+reap 的等待，Windows 的 `taskkill /T /F` 及 PTY 原生 killer 都必须受同一个 deadline 约束，
+超时后关闭 PTY 输入句柄、取消 reader 并发布 `Stopped`，不能让 shutdown 等待未受控的外部
+命令。子进程已退出时，Host 先在 `output_drain_timeout` 内排空尾部输出，再关闭 reader；
+排空超时也必须返回并禁止晚到的输出事件。一个 Run 的 stop 请求按进程串行化，重复 stop 或
+shutdown 复用同一终态，终态只允许单向收敛一次，诊断继续只包含 PID、计数、序列和固定原因等
+安全标量。
+
 现阶段 `/start` 接口接收显式 command 和 args，方便验证本地执行链路。`/start-agent` 会根据
 Bot 的 agent_kind 选择 `codex`、`claude`、`opencode`、`agy` 或 Custom command，并把由
 `system_prompt`、`SOUL.md` 和 `MEMORY.md` 组合出的系统上下文以及任务提示通过 PTY stdin 注入。
