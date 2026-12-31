@@ -57,7 +57,10 @@ impl Database {
         let tx = c.transaction()?;
         let now = Utc::now();
         let id = Uuid::new_v4();
-        tx.execute("INSERT INTO message_deliveries(id,project_id,message_id,bot_id,task_id,status,request_id,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,'pending',?6,?7,?7)",params![id.to_string(),project_id.to_string(),message_id.to_string(),bot_id.map(|x|x.to_string()),task_id.map(|x|x.to_string()),request_id.to_string(),now.to_rfc3339()])?;
+        if tx.execute("INSERT OR IGNORE INTO message_deliveries(id,project_id,message_id,bot_id,task_id,status,request_id,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,'pending',?6,?7,?7)",params![id.to_string(),project_id.to_string(),message_id.to_string(),bot_id.map(|x|x.to_string()),task_id.map(|x|x.to_string()),request_id.to_string(),now.to_rfc3339()])? == 0 {
+            let existing: String = tx.query_row("SELECT id FROM message_deliveries WHERE request_id=?1", [request_id.to_string()], |r| r.get(0))?;
+            tx.commit()?; drop(c); return self.get_message_delivery(parse_uuid(existing)?);
+        }
         append_event_tx(
             &tx,
             "message_delivery.created",
@@ -99,6 +102,21 @@ impl Database {
                 actual: current,
             });
         }
+        let prior: String = tx.query_row(
+            "SELECT status FROM message_deliveries WHERE id=?1",
+            [id.to_string()],
+            |r| r.get(0),
+        )?;
+        let legal = matches!(
+            (prior.as_str(), status.as_str()),
+            ("pending", "accepted" | "ignored")
+                | ("accepted", "running")
+                | ("running", "done" | "failed")
+                | ("failed", "running")
+        );
+        if !legal {
+            return Err(StorageError::InvalidOperationIntent);
+        }
         let now = Utc::now();
         tx.execute("UPDATE message_deliveries SET status=?1,run_id=?2,version=version+1,updated_at=?3 WHERE id=?4",params![status.as_str(),run_id.map(|x|x.to_string()),now.to_rfc3339(),id.to_string()])?;
         append_event_tx(
@@ -112,6 +130,65 @@ impl Database {
         tx.commit()?;
         drop(c);
         self.notify_events();
+        Ok(())
+    }
+
+    pub fn bind_delivery_run(
+        &self,
+        id: Uuid,
+        run_id: RunId,
+        expected_version: i64,
+    ) -> Result<(), StorageError> {
+        self.transition_message_delivery(
+            id,
+            MessageDeliveryStatus::Running,
+            Some(run_id),
+            expected_version,
+        )
+    }
+    pub fn list_deliveries_for_message(
+        &self,
+        message_id: MessageId,
+    ) -> Result<Vec<MessageDelivery>, StorageError> {
+        self.list_deliveries("message_id", message_id.to_string())
+    }
+    pub fn list_deliveries_for_task(
+        &self,
+        task_id: TaskId,
+    ) -> Result<Vec<MessageDelivery>, StorageError> {
+        self.list_deliveries("task_id", task_id.to_string())
+    }
+    fn list_deliveries(
+        &self,
+        column: &str,
+        value: String,
+    ) -> Result<Vec<MessageDelivery>, StorageError> {
+        let c = self.lock();
+        let mut s = c.prepare(&format!(
+            "SELECT id FROM message_deliveries WHERE {column}=?1 ORDER BY created_at"
+        ))?;
+        let ids = s
+            .query_map([value], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        ids.into_iter()
+            .map(|x| self.get_message_delivery(parse_uuid(x)?))
+            .collect()
+    }
+    pub fn increment_delivery_attempt(
+        &self,
+        id: Uuid,
+        expected_version: i64,
+    ) -> Result<(), StorageError> {
+        let c = self.lock();
+        let n=c.execute("UPDATE message_deliveries SET attempt=attempt+1,version=version+1,updated_at=?1 WHERE id=?2 AND version=?3",params![Utc::now().to_rfc3339(),id.to_string(),expected_version])?;
+        if n == 0 {
+            return Err(StorageError::VersionConflict {
+                kind: "message_delivery",
+                id: id.to_string(),
+                expected: expected_version,
+                actual: expected_version + 1,
+            });
+        }
         Ok(())
     }
 }
