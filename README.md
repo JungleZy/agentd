@@ -124,6 +124,16 @@ agentd-x86_64-pc-windows-msvc.exe.sha256
 | `agentd remote task-policy HOST_ALIAS --task-id UUID --expected-version N (--policy POLICY\|--clear) [--config-dir DIR] [--data-dir DIR] [--json]` | 使用版本检查更新或清除远程任务的合并策略覆盖。 |
 | `agentd remote worktree-root HOST_ALIAS --project-id UUID --expected-version N (--path ABS_PATH\|--clear) [--config-dir DIR] [--data-dir DIR] [--json]` | 使用版本检查设置或清除远程项目的 Worktree 根目录。 |
 | `agentd remote outbox HOST_ALIAS [--status pending\|processing\|completed\|failed] [--limit N] [--config-dir DIR] [--data-dir DIR] [--json]` | 列出远程 Host 的持久化 Outbox effect，可按状态过滤。 |
+| `agentd remote delivery list HOST_ALIAS --project-id UUID [--message-id UUID] [--task-id UUID] [--json]` | 列出项目范围内的消息交付，只输出 ID、状态、尝试次数和版本等安全元数据。 |
+| `agentd remote delivery create HOST_ALIAS --project-id UUID --message-id UUID --request-id UUID [--bot-id UUID] [--task-id UUID] [--json]` | 使用 caller request ID 幂等创建消息交付。 |
+| `agentd remote delivery transition HOST_ALIAS --delivery-id UUID --status pending\|accepted\|ignored\|running\|done\|failed --expected-version N --request-id UUID [--run-id UUID] [--json]` | 使用 caller request ID 和 expected version 转移交付状态。 |
+| `agentd remote delivery bind-run HOST_ALIAS --delivery-id UUID --run-id UUID --expected-version N --request-id UUID [--json]` | 将交付转为 running 并绑定同项目的 Run。 |
+| `agentd remote delivery attempt HOST_ALIAS --delivery-id UUID --expected-version N --request-id UUID [--json]` | 使用版本检查递增交付尝试次数。 |
+| `agentd remote decision list HOST_ALIAS --project-id UUID [--status pending\|answered\|expired\|cancelled] [--json]` | 列出项目范围内的人类决定，只输出 ID、状态和版本等安全元数据。 |
+| `agentd remote decision create HOST_ALIAS --project-id UUID --question TEXT --option VALUE [--option VALUE ...] --request-id UUID [--default-option VALUE] [--json]` | 使用 caller request ID 幂等创建人类决定。决定问题和选项只发送到 Host，不会由 CLI 输出。 |
+| `agentd remote decision answer HOST_ALIAS --decision-id UUID --answer VALUE --actor-id UUID --expected-version N --request-id UUID [--json]` | 使用 actor ID、caller request ID 和 expected version 回答决定。输出不包含问题、选项或回答文本。 |
+| `agentd remote decision cancel HOST_ALIAS --decision-id UUID --actor-id UUID --expected-version N --request-id UUID [--json]` | 使用 actor ID、caller request ID 和 expected version 取消决定。 |
+| `agentd remote decision expire HOST_ALIAS --decision-id UUID --actor-id UUID --expected-version N --request-id UUID [--json]` | 使用 actor ID、caller request ID 和 expected version 使决定过期。 |
 | `agentd remote schedule-provision HOST_ALIAS --project-id UUID --coordinator-bot-id UUID [--base-branch BRANCH] [--no-worktree] [--config-dir DIR] [--data-dir DIR] [--json]` | 在远程 Host 调度任务，并按需自动创建和绑定托管 Worktree。 |
 | `agentd remote bot-soul HOST_ALIAS --bot-id UUID [--set-file PATH --expected-version N] [--config-dir DIR] [--data-dir DIR] [--json]` | 读取远程 Bot Soul 和版本，或从常规文件安全更新 Soul。符号链接会被拒绝。 |
 | `agentd remote bot-memory HOST_ALIAS --bot-id UUID [--append-fact TEXT --expected-version N]` / `[--search QUERY --limit N]` | 读取主 Memory，追加带版本检查的事实，或显示有界搜索命中。 |
@@ -160,6 +170,25 @@ agentd remote worktree-root build-host \
   --project-id PROJECT_UUID --path /var/lib/agentd/worktrees \
   --expected-version PROJECT_VERSION
 agentd remote outbox build-host --status pending --limit 50
+agentd remote delivery list build-host --project-id PROJECT_UUID --json
+agentd remote delivery create build-host --project-id PROJECT_UUID \
+  --message-id MESSAGE_UUID --request-id REQUEST_UUID
+agentd remote delivery transition build-host --delivery-id DELIVERY_UUID \
+  --status accepted --expected-version 1 --request-id REQUEST_UUID
+agentd remote delivery bind-run build-host --delivery-id DELIVERY_UUID \
+  --run-id RUN_UUID --expected-version 2 --request-id REQUEST_UUID
+agentd remote delivery attempt build-host --delivery-id DELIVERY_UUID \
+  --expected-version 3 --request-id REQUEST_UUID
+agentd remote decision list build-host --project-id PROJECT_UUID --status pending
+agentd remote decision create build-host --project-id PROJECT_UUID \
+  --question "Select release channel" --option stable --option canary \
+  --default-option stable --request-id REQUEST_UUID
+agentd remote decision answer build-host --decision-id DECISION_UUID \
+  --answer stable --actor-id CLIENT_UUID --expected-version 1 --request-id REQUEST_UUID
+agentd remote decision cancel build-host --decision-id DECISION_UUID \
+  --actor-id CLIENT_UUID --expected-version 1 --request-id REQUEST_UUID
+agentd remote decision expire build-host --decision-id DECISION_UUID \
+  --actor-id CLIENT_UUID --expected-version 1 --request-id REQUEST_UUID
 agentd remote schedule-provision build-host \
   --project-id PROJECT_UUID --coordinator-bot-id COORDINATOR_BOT_UUID \
   --base-branch main
