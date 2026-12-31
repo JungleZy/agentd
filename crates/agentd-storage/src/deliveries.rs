@@ -125,11 +125,11 @@ impl Database {
     ) -> Result<(), StorageError> {
         let mut c = self.lock();
         let tx = c.transaction()?;
-        let current: i64 = tx
+        let (project_id, current): (String, i64) = tx
             .query_row(
-                "SELECT version FROM message_deliveries WHERE id=?1",
+                "SELECT project_id,version FROM message_deliveries WHERE id=?1",
                 [id.to_string()],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(StorageError::from)?;
         if current != expected_version {
@@ -154,6 +154,18 @@ impl Database {
         );
         if !legal {
             return Err(StorageError::InvalidOperationIntent);
+        }
+        if let Some(run_id) = run_id {
+            let run_project: String = tx
+                .query_row(
+                    "SELECT project_id FROM bot_runs WHERE id=?1",
+                    [run_id.to_string()],
+                    |row| row.get(0),
+                )
+                .map_err(StorageError::from)?;
+            if run_project != project_id {
+                return Err(StorageError::InvalidOperationIntent);
+            }
         }
         let now = Utc::now();
         tx.execute("UPDATE message_deliveries SET status=?1,run_id=?2,version=version+1,updated_at=?3 WHERE id=?4",params![status.as_str(),run_id.map(|x|x.to_string()),now.to_rfc3339(),id.to_string()])?;
@@ -217,16 +229,42 @@ impl Database {
         id: Uuid,
         expected_version: i64,
     ) -> Result<(), StorageError> {
-        let c = self.lock();
-        let n=c.execute("UPDATE message_deliveries SET attempt=attempt+1,version=version+1,updated_at=?1 WHERE id=?2 AND version=?3",params![Utc::now().to_rfc3339(),id.to_string(),expected_version])?;
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        let now = Utc::now();
+        let n = tx.execute("UPDATE message_deliveries SET attempt=attempt+1,version=version+1,updated_at=?1 WHERE id=?2 AND version=?3",params![now.to_rfc3339(),id.to_string(),expected_version])?;
         if n == 0 {
+            let actual = tx
+                .query_row(
+                    "SELECT version FROM message_deliveries WHERE id=?1",
+                    [id.to_string()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .unwrap_or(expected_version);
             return Err(StorageError::VersionConflict {
                 kind: "message_delivery",
                 id: id.to_string(),
                 expected: expected_version,
-                actual: expected_version + 1,
+                actual,
             });
         }
+        let attempt: i64 = tx.query_row(
+            "SELECT attempt FROM message_deliveries WHERE id=?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )?;
+        append_event_tx(
+            &tx,
+            "message_delivery.attempted",
+            "message_delivery",
+            id.to_string(),
+            serde_json::json!({"attempt":attempt, "version":expected_version + 1}),
+            now,
+        )?;
+        tx.commit()?;
+        drop(c);
+        self.notify_events();
         Ok(())
     }
 }
