@@ -1,5 +1,8 @@
 use crate::{
-    cli::{ConfigCommand, HostsCommand, McpRole, PairCommand, RemoteCommand, SecretsCommand},
+    cli::{
+        ConfigCommand, HostsCommand, McpConfigFormat, McpRole, MergePolicyArg, PairCommand,
+        RemoteCommand, SecretsCommand,
+    },
     config_sync::{self, SyncSummary},
     doctor,
     host_config::{HostEntry, HostStore},
@@ -53,6 +56,78 @@ pub fn run_mcp(
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     crate::mcp::serve_stdio(stdin.lock(), stdout.lock(), &executor, &actor)?;
+    Ok(())
+}
+
+fn mcp_role_name(role: McpRole) -> &'static str {
+    match role {
+        McpRole::Worker => "worker",
+        McpRole::Coordinator => "coordinator",
+        McpRole::User => "user",
+    }
+}
+
+fn mcp_stdio_args(
+    project_id: ProjectId,
+    role: McpRole,
+    bot_id: Option<uuid::Uuid>,
+    scopes: &[String],
+) -> Vec<String> {
+    let mut args = vec![
+        "mcp".to_string(),
+        "--project-id".to_string(),
+        project_id.to_string(),
+        "--role".to_string(),
+        mcp_role_name(role).to_string(),
+    ];
+    if let Some(bot_id) = bot_id {
+        args.push("--bot-id".to_string());
+        args.push(bot_id.to_string());
+    }
+    if !scopes.is_empty() {
+        args.push("--scope".to_string());
+        args.extend(scopes.iter().cloned());
+    }
+    args
+}
+
+pub(crate) fn mcp_config_output(
+    project_id: ProjectId,
+    role: McpRole,
+    bot_id: Option<uuid::Uuid>,
+    scopes: Vec<String>,
+    format: McpConfigFormat,
+) -> Result<String> {
+    let args = mcp_stdio_args(project_id, role, bot_id, &scopes);
+    let server = serde_json::json!({
+        "command": "agentd",
+        "args": args,
+    });
+    match format {
+        McpConfigFormat::Json => Ok(serde_json::to_string_pretty(&server)?),
+        McpConfigFormat::ClaudeJson => Ok(serde_json::to_string_pretty(
+            &serde_json::json!({"mcpServers": {"agentd": server}}),
+        )?),
+        McpConfigFormat::CodexToml => {
+            let args = serde_json::to_string(&args)?;
+            Ok(format!(
+                "[mcp_servers.agentd]\ncommand = \"agentd\"\nargs = {args}\n"
+            ))
+        }
+    }
+}
+
+pub fn run_mcp_config(
+    project_id: ProjectId,
+    role: McpRole,
+    bot_id: Option<uuid::Uuid>,
+    scopes: Vec<String>,
+    format: McpConfigFormat,
+) -> Result<()> {
+    println!(
+        "{}",
+        mcp_config_output(project_id, role, bot_id, scopes, format)?
+    );
     Ok(())
 }
 pub fn run_probe(json: bool, skip_version: bool) -> Result<()> {
@@ -799,6 +874,171 @@ pub async fn run_remote_projects(
     Ok(())
 }
 
+fn sanitized_project_policy_output(
+    response: serde_json::Value,
+    project_id: uuid::Uuid,
+) -> Result<serde_json::Value> {
+    let project = response
+        .get("project")
+        .ok_or_else(|| anyhow!("remote project policy response was invalid"))?;
+    let returned_id = project
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow!("remote project policy response was invalid"))?;
+    if returned_id != project_id.to_string() {
+        return Err(anyhow!("remote project policy response was invalid"));
+    }
+    let merge_policy = project
+        .get("merge_policy")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow!("remote project policy response was invalid"))?;
+    let version = project
+        .get("version")
+        .and_then(serde_json::Value::as_i64)
+        .ok_or_else(|| anyhow!("remote project policy response was invalid"))?;
+    Ok(serde_json::json!({
+        "project": {
+            "id": returned_id,
+            "merge_policy": merge_policy,
+            "version": version,
+        }
+    }))
+}
+
+pub(crate) async fn remote_project_policy_output(
+    alias: &str,
+    project_id: uuid::Uuid,
+    policy: MergePolicyArg,
+    expected_version: i64,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    let client = remote_client_for_alias(alias, config_dir, data_dir, false)?;
+    let response = client
+        .update_project_merge_policy(project_id, expected_version, policy.as_str())
+        .await
+        .map_err(|_| anyhow!("remote project policy request failed"))?;
+    sanitized_project_policy_output(response, project_id)
+}
+
+pub async fn run_remote_project_policy(
+    alias: String,
+    project_id: uuid::Uuid,
+    policy: MergePolicyArg,
+    expected_version: i64,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output = remote_project_policy_output(
+        &alias,
+        project_id,
+        policy,
+        expected_version,
+        config_dir,
+        data_dir,
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        let project = output
+            .get("project")
+            .ok_or_else(|| anyhow!("remote project policy response was invalid"))?;
+        println!("project_id: {}", project["id"]);
+        println!("merge_policy: {}", project["merge_policy"]);
+        println!("version: {}", project["version"]);
+    }
+    Ok(())
+}
+
+fn sanitized_task_policy_output(
+    response: serde_json::Value,
+    task_id: uuid::Uuid,
+) -> Result<serde_json::Value> {
+    let task = response
+        .get("task")
+        .ok_or_else(|| anyhow!("remote task policy response was invalid"))?;
+    let returned_id = task
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow!("remote task policy response was invalid"))?;
+    if returned_id != task_id.to_string() {
+        return Err(anyhow!("remote task policy response was invalid"));
+    }
+    let version = task
+        .get("version")
+        .and_then(serde_json::Value::as_i64)
+        .ok_or_else(|| anyhow!("remote task policy response was invalid"))?;
+    let merge_policy_override = task
+        .get("merge_policy_override")
+        .cloned()
+        .ok_or_else(|| anyhow!("remote task policy response was invalid"))?;
+    if !merge_policy_override.is_null() && !merge_policy_override.is_string() {
+        return Err(anyhow!("remote task policy response was invalid"));
+    }
+    Ok(serde_json::json!({
+        "task": {
+            "id": returned_id,
+            "merge_policy_override": merge_policy_override,
+            "version": version,
+        }
+    }))
+}
+
+pub(crate) async fn remote_task_policy_output(
+    alias: &str,
+    task_id: uuid::Uuid,
+    expected_version: i64,
+    policy: Option<MergePolicyArg>,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    let client = remote_client_for_alias(alias, config_dir, data_dir, false)?;
+    let policy = policy.map(MergePolicyArg::as_str);
+    let response = client
+        .update_task_merge_policy(task_id, expected_version, policy)
+        .await
+        .map_err(|_| anyhow!("remote task policy request failed"))?;
+    sanitized_task_policy_output(response, task_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_remote_task_policy(
+    alias: String,
+    task_id: uuid::Uuid,
+    expected_version: i64,
+    policy: Option<MergePolicyArg>,
+    clear: bool,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    if policy.is_none() && !clear {
+        return Err(anyhow!("task policy requires --policy or --clear"));
+    }
+    let output = remote_task_policy_output(
+        &alias,
+        task_id,
+        expected_version,
+        policy,
+        config_dir,
+        data_dir,
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        let task = output
+            .get("task")
+            .ok_or_else(|| anyhow!("remote task policy response was invalid"))?;
+        println!("task_id: {}", task["id"]);
+        println!("merge_policy_override: {}", task["merge_policy_override"]);
+        println!("version: {}", task["version"]);
+    }
+    Ok(())
+}
+
 pub(crate) async fn remote_schedule_output(
     alias: &str,
     project_id: uuid::Uuid,
@@ -875,6 +1115,125 @@ pub async fn run_remote_schedule(
         println!("dispatched: {}", dispatched.len());
         for record in dispatched {
             println!("  task {} -> run {}", record["task_id"], record["run_id"]);
+        }
+        let blocked = output["blocked"].as_array().cloned().unwrap_or_default();
+        println!("blocked: {}", blocked.len());
+        for record in blocked {
+            println!("  task {}: {}", record["task_id"], record["reason"]);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn remote_schedule_provision_output(
+    alias: &str,
+    project_id: uuid::Uuid,
+    coordinator_bot_id: uuid::Uuid,
+    base_branch: Option<String>,
+    auto_create_worktree: bool,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    let client = remote_client_for_alias(alias, config_dir, data_dir, false)?;
+    let result = client
+        .schedule_and_provision(
+            project_id,
+            coordinator_bot_id,
+            base_branch.as_deref(),
+            auto_create_worktree,
+        )
+        .await
+        .map_err(|_| anyhow!("remote schedule-provision request failed"))?;
+    let dispatched = result
+        .get("dispatched")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow!("remote schedule-provision response was invalid"))?
+        .iter()
+        .map(|record| {
+            let task_id = record
+                .get("task")
+                .and_then(|task| task.get("id"))
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow!("remote schedule-provision response was invalid"))?;
+            let run_id = record
+                .get("run")
+                .and_then(|run| run.get("id"))
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow!("remote schedule-provision response was invalid"))?;
+            let mut output = serde_json::Map::new();
+            output.insert("task_id".to_string(), serde_json::json!(task_id));
+            output.insert("run_id".to_string(), serde_json::json!(run_id));
+            if let Some(error) = record
+                .get("worktree_error")
+                .and_then(serde_json::Value::as_str)
+            {
+                output.insert("worktree_error".to_string(), serde_json::json!(error));
+            }
+            Ok(serde_json::Value::Object(output))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let blocked = result
+        .get("blocked")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow!("remote schedule-provision response was invalid"))?
+        .iter()
+        .map(|record| {
+            let task_id = record
+                .get("task_id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow!("remote schedule-provision response was invalid"))?;
+            let reason = record
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow!("remote schedule-provision response was invalid"))?;
+            Ok(serde_json::json!({"task_id": task_id, "reason": reason}))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(serde_json::json!({
+        "project_id": project_id,
+        "coordinator_bot_id": coordinator_bot_id,
+        "base_branch": base_branch,
+        "auto_create_worktree": auto_create_worktree,
+        "dispatched": dispatched,
+        "blocked": blocked,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_remote_schedule_provision(
+    alias: String,
+    project_id: uuid::Uuid,
+    coordinator_bot_id: uuid::Uuid,
+    base_branch: Option<String>,
+    no_worktree: bool,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output = remote_schedule_provision_output(
+        &alias,
+        project_id,
+        coordinator_bot_id,
+        base_branch,
+        !no_worktree,
+        config_dir,
+        data_dir,
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        println!("project_id: {}", output["project_id"]);
+        println!("coordinator_bot_id: {}", output["coordinator_bot_id"]);
+        println!("base_branch: {}", output["base_branch"]);
+        println!("auto_create_worktree: {}", output["auto_create_worktree"]);
+        let dispatched = output["dispatched"].as_array().cloned().unwrap_or_default();
+        println!("dispatched: {}", dispatched.len());
+        for record in dispatched {
+            println!("  task {} -> run {}", record["task_id"], record["run_id"]);
+            if let Some(error) = record.get("worktree_error") {
+                println!("    worktree_error: {error}");
+            }
         }
         let blocked = output["blocked"].as_array().cloned().unwrap_or_default();
         println!("blocked: {}", blocked.len());
@@ -1411,6 +1770,13 @@ pub async fn dispatch(command: crate::cli::Command) -> Result<()> {
             scope,
             data_dir,
         } => run_mcp(project_id, role, bot_id, scope, data_dir),
+        crate::cli::Command::McpConfig {
+            project_id,
+            role,
+            bot_id,
+            scope,
+            format,
+        } => run_mcp_config(project_id, role, bot_id, scope, format),
         crate::cli::Command::Probe { json, skip_version } => run_probe(json, skip_version),
         crate::cli::Command::Doctor {
             data_dir,
@@ -1548,6 +1914,70 @@ pub async fn dispatch(command: crate::cli::Command) -> Result<()> {
                     host_alias,
                     project_id,
                     coordinator_bot_id,
+                    config_dir,
+                    data_dir,
+                    json,
+                )
+                .await
+            }
+            RemoteCommand::ProjectPolicy {
+                host_alias,
+                project_id,
+                policy,
+                expected_version,
+                config_dir,
+                data_dir,
+                json,
+            } => {
+                run_remote_project_policy(
+                    host_alias,
+                    project_id,
+                    policy,
+                    expected_version,
+                    config_dir,
+                    data_dir,
+                    json,
+                )
+                .await
+            }
+            RemoteCommand::TaskPolicy {
+                host_alias,
+                task_id,
+                expected_version,
+                policy,
+                clear,
+                config_dir,
+                data_dir,
+                json,
+            } => {
+                run_remote_task_policy(
+                    host_alias,
+                    task_id,
+                    expected_version,
+                    policy,
+                    clear,
+                    config_dir,
+                    data_dir,
+                    json,
+                )
+                .await
+            }
+            RemoteCommand::ScheduleProvision {
+                host_alias,
+                project_id,
+                coordinator_bot_id,
+                base_branch,
+                no_worktree,
+                config_dir,
+                data_dir,
+                json,
+            } => {
+                run_remote_schedule_provision(
+                    host_alias,
+                    project_id,
+                    coordinator_bot_id,
+                    base_branch,
+                    no_worktree,
                     config_dir,
                     data_dir,
                     json,

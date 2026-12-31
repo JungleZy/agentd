@@ -1,10 +1,11 @@
 use super::{
-    cli::Cli,
+    cli::{Cli, McpConfigFormat, McpRole, MergePolicyArg},
     commands::{
-        pair_create_output, pair_exchange_output, remote_bot_memory_output, remote_bot_soul_output,
-        remote_connect_output, remote_mcp_config_output, remote_probe_output,
-        remote_projects_output, remote_schedule_output, remote_task_retry_output,
-        remote_worktree_diff_output,
+        mcp_config_output, pair_create_output, pair_exchange_output, remote_bot_memory_output,
+        remote_bot_soul_output, remote_connect_output, remote_mcp_config_output,
+        remote_probe_output, remote_project_policy_output, remote_projects_output,
+        remote_schedule_output, remote_schedule_provision_output, remote_task_policy_output,
+        remote_task_retry_output, remote_worktree_diff_output,
     },
     config_sync,
     doctor::{build_report, CheckStatus},
@@ -184,6 +185,22 @@ fn cli_parses_commands() {
         "/tmp/agentd-state"
     ])
     .is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "mcp-config",
+        "--project-id",
+        "00000000-0000-0000-0000-000000000001",
+        "--role",
+        "worker",
+        "--bot-id",
+        "00000000-0000-0000-0000-000000000002",
+        "--scope",
+        "project:read",
+        "task:write",
+        "--format",
+        "codex-toml"
+    ])
+    .is_ok());
     assert!(Cli::try_parse_from(["agentd", "probe", "--json"]).is_ok());
     assert!(Cli::try_parse_from([
         "agentd",
@@ -193,6 +210,47 @@ fn cli_parses_commands() {
         "--config-dir",
         "/tmp/agentd-config",
         "--skip-version",
+        "--json"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "remote",
+        "project-policy",
+        "build-host",
+        "--project-id",
+        "00000000-0000-0000-0000-000000000001",
+        "--policy",
+        "auto_after_tests",
+        "--expected-version",
+        "3",
+        "--json"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "remote",
+        "task-policy",
+        "build-host",
+        "--task-id",
+        "00000000-0000-0000-0000-000000000003",
+        "--expected-version",
+        "4",
+        "--clear"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "remote",
+        "schedule-provision",
+        "build-host",
+        "--project-id",
+        "00000000-0000-0000-0000-000000000001",
+        "--coordinator-bot-id",
+        "00000000-0000-0000-0000-000000000002",
+        "--base-branch",
+        "main",
+        "--no-worktree",
         "--json"
     ])
     .is_ok());
@@ -449,10 +507,61 @@ fn cli_parses_commands() {
     .is_ok());
 }
 
+#[test]
+fn mcp_config_outputs_are_portable_and_secret_free() {
+    let project_id = Uuid::from_u128(1);
+    let bot_id = Uuid::from_u128(2);
+    let scopes = vec!["project:read".to_string(), "task:write".to_string()];
+
+    let json = mcp_config_output(
+        project_id,
+        McpRole::Worker,
+        Some(bot_id),
+        scopes.clone(),
+        McpConfigFormat::Json,
+    )
+    .unwrap();
+    let json_value: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(json_value["command"], "agentd");
+    assert_eq!(json_value["args"][0], "mcp");
+    assert!(json_value["args"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("task:write")));
+
+    let codex = mcp_config_output(
+        project_id,
+        McpRole::Coordinator,
+        None,
+        Vec::new(),
+        McpConfigFormat::CodexToml,
+    )
+    .unwrap();
+    assert!(codex.contains("[mcp_servers.agentd]"));
+    assert!(codex.contains("command = \"agentd\""));
+    assert!(!codex.contains("AGENTD_DATA_DIR"));
+    assert!(!codex.contains("refresh"));
+
+    let claude = mcp_config_output(
+        project_id,
+        McpRole::User,
+        None,
+        Vec::new(),
+        McpConfigFormat::ClaudeJson,
+    )
+    .unwrap();
+    let claude_value: Value = serde_json::from_str(&claude).unwrap();
+    assert_eq!(claude_value["mcpServers"]["agentd"]["command"], "agentd");
+    assert_eq!(claude_value["mcpServers"]["agentd"]["args"][0], "mcp");
+
+    let policy = MergePolicyArg::AutoAfterReview;
+    assert_eq!(policy.as_str(), "auto_after_review");
+}
+
 #[tokio::test]
 async fn pair_and_remote_cli_round_trip_persists_secret_and_host_without_leaking_token() {
     let database = Arc::new(Database::open_in_memory().unwrap());
-    let app = agentd_server::router(database);
+    let app = agentd_server::router(database.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -642,7 +751,7 @@ async fn remote_connect_projects_and_schedule_round_trip_without_token_output() 
             String::new(),
         )
         .unwrap();
-    let task = database
+    let mut task = database
         .create_task(
             project.id,
             "remote task".into(),
@@ -650,11 +759,11 @@ async fn remote_connect_projects_and_schedule_round_trip_without_token_output() 
             Some(worker.id),
         )
         .unwrap();
-    database
+    task = database
         .transition_task(task.id, task.version, agentd_domain::TaskStatus::Ready)
         .unwrap();
 
-    let app = agentd_server::router(database);
+    let app = agentd_server::router(database.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -669,6 +778,7 @@ async fn remote_connect_projects_and_schedule_round_trip_without_token_output() 
     let requested_scopes = vec![
         "host:read".to_string(),
         "project:read".to_string(),
+        "project:write".to_string(),
         "task:write".to_string(),
     ];
     let created = pair_create_output(
@@ -727,6 +837,49 @@ async fn remote_connect_projects_and_schedule_round_trip_without_token_output() 
     assert_eq!(projects["projects"][0]["bot_count"], 2);
     assert_eq!(projects["projects"][0]["task_count"], 1);
 
+    let project_policy = remote_project_policy_output(
+        "remote-host",
+        project.id,
+        MergePolicyArg::AutoAfterTests,
+        project.version,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(project_policy["project"]["id"], project.id.to_string());
+    assert_eq!(
+        project_policy["project"]["merge_policy"],
+        "auto_after_tests"
+    );
+
+    let task_policy = remote_task_policy_output(
+        "remote-host",
+        task.id,
+        task.version,
+        Some(MergePolicyArg::AutoAfterReview),
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        task_policy["task"]["merge_policy_override"],
+        "auto_after_review"
+    );
+    let task_policy_version = task_policy["task"]["version"].as_i64().unwrap();
+    let cleared_task_policy = remote_task_policy_output(
+        "remote-host",
+        task.id,
+        task_policy_version,
+        None,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(cleared_task_policy["task"]["merge_policy_override"].is_null());
+
     let scheduled = remote_schedule_output(
         "remote-host",
         project.id,
@@ -740,6 +893,39 @@ async fn remote_connect_projects_and_schedule_round_trip_without_token_output() 
     assert!(scheduled["blocked"].as_array().unwrap().is_empty());
     let serialized = serde_json::to_string(&scheduled).unwrap();
     assert!(!serialized.contains(&token));
+
+    let task_two = database
+        .create_task(
+            project.id,
+            "remote task two".into(),
+            "remote description two".into(),
+            Some(worker.id),
+        )
+        .unwrap();
+    database
+        .transition_task(
+            task_two.id,
+            task_two.version,
+            agentd_domain::TaskStatus::Ready,
+        )
+        .unwrap();
+    let provisioned = remote_schedule_provision_output(
+        "remote-host",
+        project.id,
+        coordinator.id,
+        Some("main".into()),
+        false,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(provisioned["base_branch"], "main");
+    assert!(!provisioned["auto_create_worktree"].as_bool().unwrap());
+    assert_eq!(provisioned["dispatched"].as_array().unwrap().len(), 1);
+    assert!(!serde_json::to_string(&provisioned)
+        .unwrap()
+        .contains(&token));
 
     server.abort();
     fs::remove_dir_all(config_dir).unwrap();
