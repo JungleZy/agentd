@@ -291,6 +291,11 @@ def main():
             "role": "developer",
             "agent_kind": "custom",
         }, token)[1]["bot"]["id"]
+        coordinator_bot_id = http_json(f"{base}/api/v1/projects/{project_id}/bots", "POST", {
+            "name": "E2E coordinator",
+            "role": "coordinator",
+            "agent_kind": "custom",
+        }, token)[1]["bot"]["id"]
         task = http_json(f"{base}/api/v1/projects/{project_id}/tasks", "POST", {
             "title": "Chat browser test",
             "description": "exercise pagination search and unread badges",
@@ -305,6 +310,29 @@ def main():
         run_id = http_json(f"{base}/api/v1/projects/{project_id}/runs", "POST", {
             "task_id": task["id"], "bot_id": bot_id,
         }, token)[1]["run"]["id"]
+        dependency_prerequisite = http_json(f"{base}/api/v1/projects/{project_id}/tasks", "POST", {
+            "title": "Dependency prerequisite browser test",
+            "description": "task used as a dependency source",
+            "assignee_bot_id": bot_id,
+        }, token)[1]["task"]
+        dependency_target = http_json(f"{base}/api/v1/projects/{project_id}/tasks", "POST", {
+            "title": "Dependency target browser test",
+            "description": "task used to exercise dependency management",
+        }, token)[1]["task"]
+        schedule_task = http_json(f"{base}/api/v1/projects/{project_id}/tasks", "POST", {
+            "title": "Coordinator schedule browser test",
+            "description": "ready task dispatched by the Coordinator toolbar",
+            "assignee_bot_id": bot_id,
+        }, token)[1]["task"]
+        schedule_task = http_json(f"{base}/api/v1/tasks/{schedule_task['id']}/transition", "POST", {
+            "expected_version": schedule_task["version"], "status": "ready",
+        }, token)[1]["task"]
+        http_json(f"{base}/api/v1/projects/{project_id}/messages", "POST", {
+            "task_id": task["id"],
+            "sender_bot_id": bot_id,
+            "recipient_bot_id": coordinator_bot_id,
+            "body": "seed project group message",
+        }, token)
         policy_task = http_json(f"{base}/api/v1/projects/{project_id}/tasks", "POST", {
             "title": "Delivery policy browser test",
             "description": "exercise delivery policy evaluation from the Web UI",
@@ -350,6 +378,47 @@ def main():
             lambda: "e2e-review" in (devtools.evaluate("document.querySelector('#worktrees-list').textContent") or ""),
             description="modified worktree rendered in Web UI",
         )
+        wait_for(
+            lambda: "seed project group message" in (devtools.evaluate("document.querySelector('#project-messages-list').textContent") or ""),
+            description="project group message rendered in Web UI",
+        )
+        devtools.evaluate("document.querySelector('#project-message-body').value = 'browser project group message'; document.querySelector('#project-message-form').requestSubmit()")
+        wait_for(
+            lambda: "browser project group message" in (devtools.evaluate("document.querySelector('#project-messages-list').textContent") or ""),
+            description="project group message sent through Web UI",
+        )
+        dependency_target_json = json.dumps(dependency_target["id"])
+        dependency_prerequisite_json = json.dumps(dependency_prerequisite["id"])
+        devtools.evaluate(f"""(() => {{
+            const target = {dependency_target_json};
+            const prerequisite = {dependency_prerequisite_json};
+            const select = document.querySelector('#task-dependency-' + target);
+            select.value = prerequisite;
+            document.querySelector('[data-action=\"add-dependency\"][data-id=\"' + target + '\"]').click();
+        }})()""")
+        wait_for(
+            lambda: "Dependency prerequisite browser test" in (devtools.evaluate(f"document.querySelector('[data-task-id=\\\"{dependency_target['id']}\\\"]')?.textContent || ''") or ""),
+            description="task dependency rendered in Web UI",
+        )
+        assignment_target_json = json.dumps(dependency_target["id"])
+        devtools.evaluate(f"""(() => {{
+            const select = document.querySelector('#task-assignee-' + {assignment_target_json});
+            select.value = {json.dumps(bot_id)};
+            select.dispatchEvent(new Event('change', {{bubbles: true}}));
+        }})()""")
+        wait_for(
+            lambda: next((item for item in http_json(f"{base}/api/v1/snapshot", token=token)[1]["tasks"] if item["id"] == dependency_target["id"]), {}).get("assignee_bot_id") == bot_id,
+            description="task Worker Bot assignment through Web UI",
+        )
+        devtools.evaluate("document.querySelector('#coordinator-schedule-button').click()")
+        wait_for(
+            lambda: next((item for item in http_json(f"{base}/api/v1/snapshot", token=token)[1]["tasks"] if item["id"] == schedule_task["id"]), {}).get("status") == "dispatching",
+            description="Coordinator schedules ready task through Web UI",
+        )
+        wait_for(
+            lambda: "已调度" in (devtools.evaluate("document.querySelector('#coordinator-schedule-summary').textContent") or ""),
+            description="Coordinator schedule result summary rendered",
+        )
         bot_id_json = json.dumps(bot_id)
         devtools.evaluate(f"document.querySelector('[data-action=\\\"bot-memory\\\"][data-id={bot_id_json}]')?.click()")
         wait_for(
@@ -358,6 +427,8 @@ def main():
             and devtools.evaluate("!document.querySelector('#bot-soul-save-button').disabled"),
             description="Bot soul and memory panel rendered",
         )
+        devtools.evaluate("document.querySelector('[data-soul-template=coordinator]').click()")
+        assert devtools.evaluate("document.querySelector('#bot-soul-editor').value.startsWith('# Coordinator Soul')") is True
         devtools.evaluate("document.querySelector('#bot-soul-editor').value = '# E2E Soul\\nBe precise'; document.querySelector('#bot-soul-save-button').click()")
         wait_for(
             lambda: http_json(f"{base}/api/v1/bots/{bot_id}/soul", token=token)[1]["soul_markdown"] == "# E2E Soul\nBe precise",

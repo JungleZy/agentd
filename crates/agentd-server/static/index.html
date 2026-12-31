@@ -12,7 +12,9 @@
       <header class="topbar">
         <div class="brand"><span class="brand-mark">A</span><div><strong>agentd</strong><small>项目智能体控制台</small></div></div>
         <div class="topbar-actions">
+          <span id="host-status" class="status-pill" aria-live="polite">Host 未连接</span>
           <span id="connection-state" class="status-pill">未连接</span>
+          <span id="global-unread" class="status-pill" hidden aria-live="polite"></span>
           <select id="host-select" aria-label="选择主机"></select>
           <button id="refresh-button" class="button ghost" type="button">刷新</button>
         </div>
@@ -101,6 +103,12 @@
 
               <section class="panel resource-panel task-panel">
                 <div class="section-heading"><div><span class="eyebrow">执行队列</span><h2>任务</h2></div><button id="new-task-button" class="button small" type="button">添加任务</button></div>
+                <div class="schedule-toolbar" aria-label="Coordinator 调度">
+                  <label>Coordinator Bot<select id="coordinator-select"><option value="">选择 Coordinator</option></select></label>
+                  <button id="coordinator-schedule-button" class="button primary small" type="button">调度 Ready 任务</button>
+                  <span id="coordinator-schedule-state" class="status-pill" aria-live="polite">等待调度</span>
+                </div>
+                <div id="coordinator-schedule-summary" class="schedule-summary" aria-live="polite"></div>
                 <form id="task-form" class="task-form" hidden>
                   <input name="title" placeholder="任务标题" required />
                   <textarea name="description" placeholder="任务说明"></textarea>
@@ -111,6 +119,19 @@
                 <div id="tasks-list" class="task-list"></div>
               </section>
             </div>
+            <section class="panel project-messages-panel" aria-live="polite">
+              <div class="section-heading"><div><span class="eyebrow">项目群协作</span><h2>项目群聊</h2></div><span id="project-messages-state" class="status-pill">加载中…</span></div>
+              <div class="project-messages-toolbar">
+                <label>查看范围<select id="project-message-task-filter"><option value="">全部项目消息</option></select></label>
+                <label>发送者<select id="project-message-sender"><option value="">用户</option></select></label>
+                <label>接收者<select id="project-message-recipient"><option value="">全体成员</option></select></label>
+              </div>
+              <div id="project-messages-list" class="project-messages-list"><p class="no-data">正在加载项目群消息。</p></div>
+              <form id="project-message-form" class="project-message-form">
+                <label class="project-message-body">消息正文<textarea id="project-message-body" rows="2" placeholder="在项目群里发送消息" required></textarea></label>
+                <button id="project-message-send-button" class="button primary" type="submit">发送群消息</button>
+              </form>
+            </section>
             <section id="bot-memory-panel" class="panel bot-memory-panel" hidden aria-live="polite">
               <div class="section-heading">
                 <div><span class="eyebrow">Bot context</span><h2>灵魂与记忆 <span id="bot-memory-bot-label" class="muted"></span></h2></div>
@@ -122,7 +143,7 @@
                 <section class="bot-memory-document">
                   <div class="bot-memory-document-heading"><div><span class="eyebrow">SOUL.md</span><h3>灵魂</h3></div><span id="bot-soul-version" class="muted"></span></div>
                   <textarea id="bot-soul-editor" rows="10" aria-label="Bot SOUL.md"></textarea>
-                  <div class="bot-memory-actions"><button id="bot-soul-save-button" class="button primary small" type="button">保存灵魂</button></div>
+                  <div class="bot-memory-actions"><button id="bot-soul-save-button" class="button primary small" type="button">保存灵魂</button><span class="soul-template-label">快捷模板</span><button id="bot-soul-template-coordinator" class="button ghost small soul-template-button" data-soul-template="coordinator" type="button">Coordinator</button><button id="bot-soul-template-developer" class="button ghost small soul-template-button" data-soul-template="developer" type="button">Developer</button><button id="bot-soul-template-reviewer" class="button ghost small soul-template-button" data-soul-template="reviewer" type="button">Reviewer</button></div>
                 </section>
                 <section class="bot-memory-document">
                   <div class="bot-memory-document-heading"><div><span class="eyebrow">MEMORY.md</span><h3>主记忆</h3></div><span id="bot-memory-version" class="muted"></span></div>
