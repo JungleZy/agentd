@@ -1568,6 +1568,10 @@ fn handshake_negative_matrix_reports_invalid_timeout_fallback_and_cancel() {
         handshake.mark_ready(ReadySignal::provider_marker("wrong-marker")),
         LaunchHandshakeResult::InvalidTransition
     );
+    assert_eq!(
+        handshake.observe_output("first output cannot replace marker"),
+        LaunchHandshakeResult::InvalidTransition
+    );
     assert_eq!(handshake.on_timeout(false), LaunchHandshakeResult::Timeout);
     assert_eq!(
         handshake.timeout_code(),
@@ -1591,9 +1595,23 @@ fn handshake_negative_matrix_reports_invalid_timeout_fallback_and_cancel() {
     assert_eq!(cancelled.on_timeout(true), LaunchHandshakeResult::Cancelled);
 
     let mut unbounded = LaunchHandshake::new(None, None);
-    assert_eq!(unbounded.on_timeout(false), LaunchHandshakeResult::Timeout);
     assert_eq!(
-        unbounded.timeout_code(),
+        unbounded.begin_waiting(),
+        Ok(LaunchHandshakeState::WaitingReady)
+    );
+    assert_eq!(
+        unbounded.observe_output("first output"),
+        LaunchHandshakeResult::Ready
+    );
+    assert_eq!(unbounded.state(), LaunchHandshakeState::Ready);
+
+    let mut timeout_only = LaunchHandshake::new(None, None);
+    assert_eq!(
+        timeout_only.on_timeout(false),
+        LaunchHandshakeResult::Timeout
+    );
+    assert_eq!(
+        timeout_only.timeout_code(),
         Some(ReadyTimeoutCode::NotConfigured)
     );
 }

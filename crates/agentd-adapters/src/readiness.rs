@@ -1149,8 +1149,12 @@ impl LaunchHandshake {
             }
             (Spawned, ReadySignal::FirstOutput { .. })
             | (WaitingReady, ReadySignal::FirstOutput { .. }) => {
-                self.state = Ready;
-                Ok(Ready)
+                if self.marker_digest.is_none() {
+                    self.state = Ready;
+                    Ok(Ready)
+                } else {
+                    Err(HandshakeError::InvalidTransition)
+                }
             }
             (Ready, ReadySignal::PromptOutput { .. }) => {
                 self.state = PromptSent;
