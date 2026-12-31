@@ -188,7 +188,9 @@ fn claim_lifecycle_operation(
         .map_err(|error| lifecycle_storage_error(error, "lifecycle"))?;
     if let Ok(existing_intent) = serde_json::from_str::<serde_json::Value>(&operation.intent_json) {
         if existing_intent != intent {
-            return Err(ApiError::Forbidden);
+            return Err(ApiError::Conflict(
+                "request ID is already used for another operation scope".into(),
+            ));
         }
     }
     match operation.status {
