@@ -4,7 +4,7 @@ use std::thread;
 use uuid::Uuid;
 
 #[test]
-fn duplicate_request_id_returns_original_and_writes_one_event() {
+fn duplicate_request_id_same_scope_returns_original_and_writes_one_event() {
     let database = Database::open_in_memory().expect("database opens");
     let request_id = Uuid::new_v4();
     let first = database
@@ -19,7 +19,7 @@ fn duplicate_request_id_returns_original_and_writes_one_event() {
     let repeated = database
         .create_or_get_operation(
             request_id,
-            "run.stop",
+            "run.start",
             serde_json::json!({"different": true}),
         )
         .expect("duplicate operation returns original");
@@ -36,6 +36,43 @@ fn duplicate_request_id_returns_original_and_writes_one_event() {
             .expect("operation exists"),
         first
     );
+}
+
+#[test]
+fn duplicate_request_id_rejects_kind_project_and_run_scope_mismatches() {
+    let database = Database::open_in_memory().expect("database opens");
+    let request_id = Uuid::new_v4();
+    database
+        .create_or_get_operation_scoped(
+            request_id,
+            "run.start",
+            serde_json::json!({}),
+            None,
+            None,
+            None,
+        )
+        .expect("operation creates");
+
+    for (kind, project_id, run_id) in [
+        ("run.stop", None, None),
+        ("run.start", Some(agentd_domain::ProjectId::new_v4()), None),
+        ("run.start", None, Some(agentd_domain::RunId::new_v4())),
+    ] {
+        let error = database
+            .create_or_get_operation_scoped(
+                request_id,
+                kind,
+                serde_json::json!({"ignored": true}),
+                project_id,
+                None,
+                run_id,
+            )
+            .expect_err("scope mismatch is rejected");
+        assert!(matches!(
+            error,
+            StorageError::OperationRequestConflict { .. }
+        ));
+    }
 }
 
 #[test]

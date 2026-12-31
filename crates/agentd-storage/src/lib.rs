@@ -128,6 +128,8 @@ pub enum StorageError {
     },
     #[error("operation intent is invalid")]
     InvalidOperationIntent,
+    #[error("operation request ID conflicts with an existing operation")]
+    OperationRequestConflict { request_id: uuid::Uuid },
     #[error("operation intent exceeds the {max_bytes} byte limit")]
     OperationIntentTooLarge { max_bytes: usize },
     #[error("operation transition is not allowed")]
