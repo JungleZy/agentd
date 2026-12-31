@@ -422,9 +422,14 @@ pub(crate) fn build_snapshot(
     after: i64,
     client_id: Option<Uuid>,
 ) -> Result<SnapshotResponse, ApiError> {
+    // Capture the event window once for both the projection and its cursor
+    // metadata.  `event_page` classifies stale and ahead cursors, so a
+    // snapshot request never presents an invalid cursor as an empty success.
+    let event_page = state.database.event_page(after)?;
     let projects = state.database.list_projects()?;
     let mut bots = Vec::new();
     let mut tasks = Vec::new();
+    let mut dependencies = Vec::new();
     let mut runs = Vec::new();
     let mut worktrees = Vec::new();
     let mut messages = Vec::new();
@@ -447,7 +452,11 @@ pub(crate) fn build_snapshot(
                     version: bot.version,
                 }),
         );
-        tasks.extend(state.database.list_tasks(project.id)?);
+        let project_tasks = state.database.list_tasks(project.id)?;
+        for task in &project_tasks {
+            dependencies.extend(state.database.list_task_dependencies(task.id)?);
+        }
+        tasks.extend(project_tasks);
         let project_runs = state.database.list_runs(project.id)?;
         if let Some(client_id) = client_id {
             for run in &project_runs {
@@ -462,18 +471,47 @@ pub(crate) fn build_snapshot(
         messages.extend(state.database.list_messages(project.id, None)?);
         artifacts.extend(state.database.list_artifacts(project.id, None)?);
     }
+    let event_floor = event_page.event_floor();
+    let oldest_event_seq = event_page.oldest_event_seq;
+    let event_ceiling = event_page.last_event_seq;
+    let snapshot_required = event_page.snapshot_required;
+    let events = event_page.events;
     Ok(SnapshotResponse {
         protocol: PROTOCOL_VERSION,
+        snapshot_version: Some(1),
+        snapshot_seq: Some(event_page.last_event_seq),
         host: state.database.host()?,
         projects,
         bots,
         tasks,
+        dependencies,
         runs,
         worktrees,
         messages,
         artifacts,
-        events: state.database.list_events_after(after)?,
-        last_event_seq: state.database.latest_event_sequence()?,
+        events,
+        event_floor: Some(event_floor),
+        oldest_event_seq: Some(oldest_event_seq),
+        event_ceiling: Some(event_ceiling),
+        snapshot_required: Some(snapshot_required),
+        last_event_seq: event_ceiling,
         unread_counts,
+        projection_flags: Some(
+            [
+                "projects",
+                "bots",
+                "tasks",
+                "dependencies",
+                "runs",
+                "worktrees",
+                "messages",
+                "artifacts",
+                "events",
+                "unread_counts",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        ),
     })
 }
