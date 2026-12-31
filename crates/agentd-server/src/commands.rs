@@ -16,17 +16,69 @@ pub(crate) async fn commands(
             .map_err(|error| ApiError::BadRequest(format!("invalid command receipt: {error}")))?;
         return Ok(Json(response));
     }
-    let result = execute_command(&state, &request).await?;
+    // Persist the command intent before any external side effect. Repeated request
+    // IDs reuse the durable operation and never execute the side effect twice.
+    let operation = state.database.create_or_get_operation(
+        request.request_id,
+        format!("command.{}", request.command),
+        serde_json::json!({"command": request.command}),
+    )?;
+    if !matches!(operation.status, agentd_storage::OperationStatus::Succeeded) {
+        if matches!(
+            operation.status,
+            agentd_storage::OperationStatus::Pending
+                | agentd_storage::OperationStatus::Failed
+                | agentd_storage::OperationStatus::NeedsReconcile
+        ) {
+            let operation = state
+                .database
+                .claim_operation(operation.id, operation.version)?;
+            match execute_command(&state, &request).await {
+                Ok(result) => {
+                    state
+                        .database
+                        .succeed_operation_without_ref(operation.id, operation.version)?;
+                    let response = CommandResponse {
+                        request_id: request.request_id,
+                        command: request.command.clone(),
+                        accepted: true,
+                        result,
+                    };
+                    state.database.save_command_receipt(
+                        request.request_id,
+                        &serde_json::to_value(&response).map_err(StorageError::from)?,
+                    )?;
+                    return Ok(Json(response));
+                }
+                Err(error) => {
+                    let _ = state.database.fail_operation(
+                        operation.id,
+                        operation.version,
+                        "command_failed",
+                    );
+                    return Err(error);
+                }
+            }
+        }
+        let response = CommandResponse {
+            request_id: request.request_id,
+            command: request.command.clone(),
+            accepted: true,
+            result: json!({"operation_id": operation.id, "status": operation.status}),
+        };
+        return Ok(Json(response));
+    }
+    if let Some(receipt) = state.database.get_command_receipt(request.request_id)? {
+        let response = serde_json::from_value(receipt)
+            .map_err(|error| ApiError::BadRequest(format!("invalid command receipt: {error}")))?;
+        return Ok(Json(response));
+    }
     let response = CommandResponse {
         request_id: request.request_id,
         command: request.command.clone(),
         accepted: true,
-        result,
+        result: json!({"operation_id": operation.id, "status": operation.status}),
     };
-    state.database.save_command_receipt(
-        request.request_id,
-        &serde_json::to_value(&response).map_err(StorageError::from)?,
-    )?;
     Ok(Json(response))
 }
 
