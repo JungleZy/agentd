@@ -587,6 +587,34 @@ Artifact 下载从 Host 状态目录读取，导入只接受项目根内的相�
 和 Coordinator Bot ID。服务把响应
 写入 `command_receipts`。重复使用同一个 request ID 返回原响应，不重复执行副作用。
 
+#### Operation intent 持久化
+
+服务在启动 Agent、停止进程、Git 操作或其他外部副作用之前，先在同一 Host 的 SQLite 中写入
+`operations`。`request_id` 是跨重试的幂等键。operation 记录的持久化字段如下。
+
+| 字段 | 约定 |
+| --- | --- |
+| `id` | operation 的 UUID 主键 |
+| `request_id` | 调用方 UUID，唯一索引，重复请求返回原记录 |
+| `host_id`、`project_id`、`task_id`、`run_id` | Host 必填，其余关联按命令需要填写 |
+| `kind`、`phase` | 安全的操作种类和当前阶段 |
+| `intent_json` | 紧凑 JSON，最多 64 KiB，拒绝控制字符和 secret-like 字段 |
+| `status` | `pending`、`running`、`succeeded`、`failed` 或 `needs_reconcile` |
+| `external_ref`、`error_code` | 外部引用和机器可读错误码，不进入状态事件 |
+| `attempt` | claim 次数，初始为 0 |
+| `created_at`、`updated_at`、`last_heartbeat`、`version` | UTC 时间和乐观并发版本 |
+
+新记录从 `pending`、版本 1 开始。worker 使用 expected version claim `pending`、`failed` 或
+`needs_reconcile` 记录，状态变为 `running`，attempt 加一，version 加一。只有持有当前 version 的
+worker 才能把 `running` 记录推进到 `succeeded`、`failed` 或 `needs_reconcile`。`failed` 和
+`needs_reconcile` 可以通过下一次 claim 重试，`succeeded` 是终态。版本冲突或不允许的状态更新
+不会写入状态事件。
+
+重复 `request_id` 使用 create-or-get 返回首次写入的 operation、intent 和状态，不新增记录或
+`operation.created` 事件。每次成功的状态推进最多写入一个对应的 operation 事件。事件只包含 operation
+ID、request ID、状态、attempt 和 version，不包含 intent JSON、external reference、错误诊断、绝对路径
+或 token。拒绝的 intent 使用不回显输入内容的错误返回。
+
 ### 7.4 WebSocket 事件和终端
 
 HTTP `GET /api/v1/events?after=<seq>` 返回 `events`、`snapshot_required`、
