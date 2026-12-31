@@ -36,6 +36,132 @@ impl McpStdioServerConfig {
     }
 }
 
+/// Portable MCP launch metadata.  A descriptor carries entity identifiers and
+/// granted scopes only.  It never contains a provider command, host path,
+/// token, credential reference, or secret.
+#[derive(Clone, PartialEq, Eq)]
+pub struct McpMountDescriptor {
+    name: String,
+    project_id: String,
+    run_id: String,
+    bot_id: String,
+    scopes: Vec<String>,
+}
+
+pub type McpLaunchDescriptor = McpMountDescriptor;
+pub type McpDescriptor = McpMountDescriptor;
+
+impl McpMountDescriptor {
+    pub fn new(
+        name: impl Into<String>,
+        project_id: impl Into<String>,
+        run_id: impl Into<String>,
+        bot_id: impl Into<String>,
+        scopes: Vec<String>,
+    ) -> Result<Self, AdapterError> {
+        let descriptor = Self {
+            name: name.into(),
+            project_id: project_id.into(),
+            run_id: run_id.into(),
+            bot_id: bot_id.into(),
+            scopes,
+        };
+        descriptor.validate()?;
+        Ok(descriptor)
+    }
+
+    pub fn validate(&self) -> Result<(), AdapterError> {
+        validate_mcp_descriptor(self)
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn project_id(&self) -> &str {
+        &self.project_id
+    }
+
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    pub fn bot_id(&self) -> &str {
+        &self.bot_id
+    }
+
+    pub fn scopes(&self) -> &[String] {
+        &self.scopes
+    }
+
+    /// Convert the portable descriptor to the fixed `agentd mcp` stdio
+    /// launcher.  The command is a bare executable name and all arguments are
+    /// identifiers or scopes from this descriptor.
+    pub fn to_stdio_config(&self) -> Result<McpStdioServerConfig, AdapterError> {
+        self.validate()?;
+        let mut args = vec![
+            "mcp".to_string(),
+            "--project-id".to_string(),
+            self.project_id.clone(),
+            "--run-id".to_string(),
+            self.run_id.clone(),
+            "--role".to_string(),
+            "worker".to_string(),
+            "--bot-id".to_string(),
+            self.bot_id.clone(),
+        ];
+        for scope in &self.scopes {
+            args.push("--scope".to_string());
+            args.push(scope.clone());
+        }
+        McpStdioServerConfig::new(self.name.clone(), "agentd", args)
+    }
+
+    pub fn to_launch_config(&self) -> Result<McpStdioServerConfig, AdapterError> {
+        self.to_stdio_config()
+    }
+
+    /// Stable JSON containing only portable IDs and scopes.
+    pub fn to_json(&self) -> String {
+        if self.validate().is_err() {
+            return r#"{"redacted":true,"reason":"invalid_mcp_descriptor"}"#.to_string();
+        }
+        let scopes = self
+            .scopes
+            .iter()
+            .map(|scope| format!("\"{}\"", escape_json_string(scope)))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{\"name\":\"{}\",\"project_id\":\"{}\",\"run_id\":\"{}\",\"bot_id\":\"{}\",\"scopes\":[{}]}}",
+            escape_json_string(&self.name),
+            escape_json_string(&self.project_id),
+            escape_json_string(&self.run_id),
+            escape_json_string(&self.bot_id),
+            scopes,
+        )
+    }
+
+    pub fn safe_json(&self) -> String {
+        self.to_json()
+    }
+}
+
+impl std::fmt::Debug for McpMountDescriptor {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("McpMountDescriptor")
+            .field("safe", &self.to_json())
+            .finish()
+    }
+}
+
+impl std::fmt::Display for McpMountDescriptor {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.to_json().as_str())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentLaunchRequest {
     pub kind: AgentKind,
@@ -69,8 +195,8 @@ impl LaunchMode {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum PromptDelivery {
     #[default]
-    PtyStdin,
     ProviderCli,
+    PtyStdin,
     CliArg {
         flag: Option<String>,
     },
@@ -133,6 +259,18 @@ impl AgentLaunchOptions {
         server.validate()?;
         self.mcp_servers.push(server);
         Ok(self)
+    }
+
+    pub fn try_with_mcp_descriptor(
+        self,
+        descriptor: McpMountDescriptor,
+    ) -> Result<Self, AdapterError> {
+        let server = descriptor.to_stdio_config()?;
+        self.try_with_mcp_server(server)
+    }
+
+    pub fn with_mcp_descriptor(self, descriptor: McpMountDescriptor) -> Result<Self, AdapterError> {
+        self.try_with_mcp_descriptor(descriptor)
     }
 
     pub fn with_preflight_probe(mut self, enabled: bool) -> Self {
@@ -213,6 +351,10 @@ impl AgentLaunchPlan {
     pub fn is_ready(&self) -> bool {
         self.readiness.is_ready()
     }
+
+    pub fn profile_digest(&self) -> String {
+        self.profile().profile_digest()
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -249,6 +391,18 @@ pub enum AdapterError {
     InvalidMcpServerCommand,
     #[error("MCP server argument contains a NUL byte")]
     McpServerArgumentContainsNul,
+    #[error("MCP descriptor project ID is empty")]
+    EmptyMcpProjectId,
+    #[error("MCP descriptor run ID is empty")]
+    EmptyMcpRunId,
+    #[error("MCP descriptor bot ID is empty")]
+    EmptyMcpBotId,
+    #[error("MCP descriptor identifier is invalid")]
+    InvalidMcpDescriptorIdentifier,
+    #[error("MCP descriptor scopes are empty")]
+    EmptyMcpScopes,
+    #[error("MCP descriptor scope is invalid")]
+    InvalidMcpScope,
     #[error("environment variable key is invalid")]
     InvalidEnvironmentKey,
     #[error("environment variable {0} contains a NUL byte")]
@@ -476,6 +630,29 @@ pub fn build_launch_plan_strict(
     options: &AgentLaunchOptions,
 ) -> Result<AgentLaunchPlan, AdapterError> {
     build_launch_plan_with_profile(request, launch_profile_for(request.kind), options)
+}
+
+/// Build a strict plan from portable MCP descriptors.  The descriptors are
+/// converted to the fixed `agentd mcp` launcher before any provider-specific
+/// command or environment values are produced.
+pub fn build_launch_plan_with_mcp_descriptors(
+    request: &AgentLaunchRequest,
+    descriptors: &[McpMountDescriptor],
+    options: &AgentLaunchOptions,
+) -> Result<AgentLaunchPlan, AdapterError> {
+    let mut options = options.clone();
+    for descriptor in descriptors {
+        options = options.try_with_mcp_descriptor(descriptor.clone())?;
+    }
+    build_launch_plan_strict(request, &options)
+}
+
+pub fn build_launch_plan_with_descriptors(
+    request: &AgentLaunchRequest,
+    descriptors: &[McpMountDescriptor],
+    options: &AgentLaunchOptions,
+) -> Result<AgentLaunchPlan, AdapterError> {
+    build_launch_plan_with_mcp_descriptors(request, descriptors, options)
 }
 
 /// Validate a launch request and options without spawning or probing a process.
@@ -726,6 +903,13 @@ fn validate_profile_options(
     };
 
     if uses_pty_stdin {
+        if !profile.prompt.requires_stdin
+            && matches!(options.prompt_delivery, PromptDelivery::PtyStdin)
+        {
+            return Err(AdapterError::InvalidLaunchCombination {
+                reason: "the selected profile has a native prompt mode",
+            });
+        }
         if !profile.prompt.supports_stdin {
             return Err(AdapterError::InvalidLaunchCombination {
                 reason: "the selected profile does not support stdin prompt delivery",
@@ -806,6 +990,58 @@ fn validate_mcp_server_config(server: &McpStdioServerConfig) -> Result<(), Adapt
     }
     if server.args.iter().any(|argument| argument.contains('\0')) {
         return Err(AdapterError::McpServerArgumentContainsNul);
+    }
+    Ok(())
+}
+
+fn validate_mcp_descriptor(descriptor: &McpMountDescriptor) -> Result<(), AdapterError> {
+    validate_mcp_name(&descriptor.name)?;
+    validate_mcp_identifier(&descriptor.project_id, AdapterError::EmptyMcpProjectId)?;
+    validate_mcp_identifier(&descriptor.run_id, AdapterError::EmptyMcpRunId)?;
+    validate_mcp_identifier(&descriptor.bot_id, AdapterError::EmptyMcpBotId)?;
+    if descriptor.scopes.is_empty() {
+        return Err(AdapterError::EmptyMcpScopes);
+    }
+    for scope in &descriptor.scopes {
+        if scope.is_empty()
+            || scope.len() > 128
+            || !scope.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'_' | b'-' | b'.')
+            })
+        {
+            return Err(AdapterError::InvalidMcpScope);
+        }
+    }
+    Ok(())
+}
+
+fn validate_mcp_name(name: &str) -> Result<(), AdapterError> {
+    if name.is_empty() {
+        return Err(AdapterError::EmptyMcpServerName);
+    }
+    if name.len() > 64 {
+        return Err(AdapterError::McpServerNameTooLong);
+    }
+    if !name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        return Err(AdapterError::InvalidMcpServerName);
+    }
+    Ok(())
+}
+
+fn validate_mcp_identifier(value: &str, empty: AdapterError) -> Result<(), AdapterError> {
+    if value.is_empty() {
+        return Err(empty);
+    }
+    if value.len() > 128
+        || value.chars().any(char::is_control)
+        || value.contains('/')
+        || value.contains('\\')
+        || value.chars().any(char::is_whitespace)
+    {
+        return Err(AdapterError::InvalidMcpDescriptorIdentifier);
     }
     Ok(())
 }

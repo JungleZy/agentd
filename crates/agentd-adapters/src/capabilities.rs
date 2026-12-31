@@ -29,6 +29,9 @@ pub enum ModelInjectionMode {
 /// Prompt capabilities declared by a provider launch profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PromptProfile {
+    /// Whether PTY stdin is required because the provider has no native prompt
+    /// argument. Providers with a native mode should use that mode by default.
+    pub requires_stdin: bool,
     pub supports_stdin: bool,
     pub supports_cli: bool,
     pub interactive: PromptDeliveryMode,
@@ -193,11 +196,12 @@ impl AgentLaunchProfile {
             .default_ready_timeout_ms
             .map_or_else(|| "null".to_string(), |timeout| timeout.to_string());
         format!(
-            "{{\"kind\":\"{}\",\"display_name\":\"{}\",\"prompt\":{{\"interactive\":\"{}\",\"non_interactive\":{},\"supports_stdin\":{},\"supports_cli\":{}}},\"pty\":{{\"supports\":{},\"prefers\":{},\"resize\":{},\"min_ready_timeout_ms\":{},\"default_ready_timeout_ms\":{},\"requires_ready_timeout_for_stdin\":{}}},\"model\":\"{}\",\"mcp\":\"{}\",\"structured_protocol\":{}}}",
+            "{{\"kind\":\"{}\",\"display_name\":\"{}\",\"prompt\":{{\"interactive\":\"{}\",\"non_interactive\":{},\"requires_stdin\":{},\"supports_stdin\":{},\"supports_cli\":{}}},\"pty\":{{\"supports\":{},\"prefers\":{},\"resize\":{},\"min_ready_timeout_ms\":{},\"default_ready_timeout_ms\":{},\"requires_ready_timeout_for_stdin\":{}}},\"model\":\"{}\",\"mcp\":\"{}\",\"structured_protocol\":{}}}",
             agent_kind_as_str(self.kind),
             escape_json(self.display_name),
             interactive_prompt,
             non_interactive_prompt,
+            self.prompt.requires_stdin,
             self.prompt.supports_stdin,
             self.prompt.supports_cli,
             self.pty.supports_pty,
@@ -218,6 +222,14 @@ impl AgentLaunchProfile {
 
     pub fn safe_summary(self) -> String {
         self.to_json()
+    }
+
+    pub fn profile_digest(self) -> String {
+        stable_profile_digest(self.to_json().as_str())
+    }
+
+    pub fn digest(self) -> String {
+        self.profile_digest()
     }
 }
 
@@ -283,6 +295,7 @@ impl AgentCapabilities {
 
     pub const fn prompt_profile(&self) -> PromptProfile {
         PromptProfile {
+            requires_stdin: matches!(self.kind, AgentKind::Custom),
             supports_stdin: self.supports_stdin_prompt,
             supports_cli: self.supports_cli_prompt,
             interactive: self.interactive_prompt_mode,
@@ -329,6 +342,7 @@ const LAUNCH_PROFILES: [AgentLaunchProfile; 5] = [
         default_program: Some("codex"),
         requires_command_override: false,
         prompt: PromptProfile {
+            requires_stdin: false,
             supports_stdin: true,
             supports_cli: true,
             interactive: PromptDeliveryMode::PositionalArg,
@@ -352,6 +366,7 @@ const LAUNCH_PROFILES: [AgentLaunchProfile; 5] = [
         default_program: Some("claude"),
         requires_command_override: false,
         prompt: PromptProfile {
+            requires_stdin: false,
             supports_stdin: true,
             supports_cli: true,
             interactive: PromptDeliveryMode::PositionalArg,
@@ -376,6 +391,7 @@ const LAUNCH_PROFILES: [AgentLaunchProfile; 5] = [
         default_program: Some("opencode"),
         requires_command_override: false,
         prompt: PromptProfile {
+            requires_stdin: false,
             supports_stdin: true,
             supports_cli: true,
             interactive: PromptDeliveryMode::FlagArg("--prompt"),
@@ -400,6 +416,7 @@ const LAUNCH_PROFILES: [AgentLaunchProfile; 5] = [
         default_program: Some("agy"),
         requires_command_override: false,
         prompt: PromptProfile {
+            requires_stdin: false,
             supports_stdin: true,
             supports_cli: true,
             interactive: PromptDeliveryMode::FlagArg("--prompt-interactive"),
@@ -423,6 +440,7 @@ const LAUNCH_PROFILES: [AgentLaunchProfile; 5] = [
         default_program: None,
         requires_command_override: true,
         prompt: PromptProfile {
+            requires_stdin: true,
             supports_stdin: true,
             supports_cli: false,
             interactive: PromptDeliveryMode::PtyStdin,
@@ -540,4 +558,13 @@ fn escape_json(value: &str) -> String {
         }
     }
     escaped
+}
+
+fn stable_profile_digest(value: &str) -> String {
+    let mut hash = 0xcbf29ce484222325_u64;
+    for byte in value.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("fnv1a:{hash:016x}")
 }
