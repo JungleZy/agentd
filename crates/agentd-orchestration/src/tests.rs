@@ -3,6 +3,7 @@ use super::*;
 use agentd_domain::{AgentKind, DeliveryStatus, TaskStatus};
 use agentd_storage::Database;
 use std::sync::Arc;
+use uuid::Uuid;
 
 fn policy_input(
     project_policy: MergePolicy,
@@ -86,6 +87,129 @@ fn merge_policy_rejects_worker_and_invalid_states() {
     assert!(matches!(
         evaluate_merge_policy(&input),
         MergeDecision::Deny { .. }
+    ));
+}
+
+#[test]
+fn mention_parser_resolves_known_unicode_names_and_ids_only() {
+    let builder_id = Uuid::from_u128(1);
+    let review_id = Uuid::from_u128(2);
+    let bots = vec![
+        KnownBot::new(builder_id, "构建者"),
+        KnownBot::new(review_id, "Review"),
+        KnownBot::new(Uuid::from_u128(3), "Review Bot"),
+    ];
+    let body = format!(
+        "请 @构建者 修复，@Review Bot 看看，@Review，@{}，@未知，foo@Review。",
+        builder_id
+    );
+
+    let parsed = parse_bot_mentions(&body, &bots);
+    assert_eq!(parsed.mentions.len(), 4);
+    assert_eq!(parsed.mentions[0].bot_id, builder_id);
+    assert_eq!(parsed.mentions[0].syntax, "@构建者");
+    assert_eq!(parsed.mentions[1].name, "Review Bot");
+    assert_eq!(parsed.mentions[2].name, "Review");
+    assert_eq!(parsed.mentions[3].bot_id, builder_id);
+    assert!(parsed
+        .segments
+        .iter()
+        .any(|segment| matches!(segment, MentionSegment::Text { text } if text.contains("@未知"))));
+    assert!(parsed.segments.iter().any(
+        |segment| matches!(segment, MentionSegment::Text { text } if text.contains("foo@Review"))
+    ));
+}
+
+#[test]
+fn mention_parser_enforces_unicode_boundaries_and_keeps_duplicates() {
+    let bot_id = Uuid::from_u128(10);
+    let bots = vec![KnownBot::new(bot_id, "机器人")];
+    let parsed = parse_bot_mentions("@机器人 @机器人！ @机器人2 x@机器人 _@机器人", &bots);
+    assert_eq!(parsed.mentions.len(), 2);
+    assert_eq!(parsed.mentions[0].ordinal, 0);
+    assert_eq!(parsed.mentions[1].ordinal, 1);
+    assert_eq!(parsed.mentions[0].syntax, "@机器人");
+    assert_eq!(parsed.mentions[1].syntax, "@机器人");
+    assert!(parsed.segments.iter().any(
+        |segment| matches!(segment, MentionSegment::Text { text } if text.contains("@机器人2"))
+    ));
+}
+
+fn dispatch_input(policy: WakePolicy, task_id: Option<Uuid>) -> DispatchInput {
+    DispatchInput::new(
+        Uuid::from_u128(100),
+        Uuid::from_u128(101),
+        Uuid::from_u128(102),
+        task_id,
+        Uuid::from_u128(103),
+        policy,
+    )
+}
+
+#[test]
+fn dispatch_policy_handles_never_idle_and_create_task() {
+    let never = decide_dispatch(&dispatch_input(
+        WakePolicy::Never,
+        Some(Uuid::from_u128(104)),
+    ));
+    assert!(matches!(
+        never,
+        DispatchDecision::Ignored {
+            reason: DispatchReason::PolicyNever,
+            ..
+        }
+    ));
+
+    let idle = decide_dispatch(&dispatch_input(
+        WakePolicy::WhenIdle,
+        Some(Uuid::from_u128(104)),
+    ));
+    assert!(matches!(idle, DispatchDecision::StartRun { .. }));
+
+    let create = decide_dispatch(&dispatch_input(WakePolicy::CreateTask, None));
+    assert!(matches!(create, DispatchDecision::CreateTask { .. }));
+}
+
+#[test]
+fn dispatch_decision_is_idempotent_and_does_not_start_second_active_run() {
+    let input = dispatch_input(WakePolicy::WhenIdle, Some(Uuid::from_u128(104)));
+    let duplicate = input.clone();
+    assert_eq!(decide_dispatch(&input), decide_dispatch(&duplicate));
+    assert_eq!(
+        decide_dispatches(&[input.clone(), duplicate]),
+        vec![decide_dispatch(&input)]
+    );
+
+    let active = input.with_active_run(true);
+    assert!(matches!(
+        decide_dispatch(&active),
+        DispatchDecision::Pending {
+            reason: DispatchReason::ActiveRun,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn dispatch_decision_rejects_missing_permission_and_blocked_dependencies() {
+    let denied =
+        dispatch_input(WakePolicy::CreateTask, None).with_permission(DispatchPermission::Denied);
+    assert!(matches!(
+        decide_dispatch(&denied),
+        DispatchDecision::Denied {
+            reason: DispatchReason::PermissionDenied,
+            ..
+        }
+    ));
+
+    let blocked = dispatch_input(WakePolicy::WhenIdle, Some(Uuid::from_u128(104)))
+        .with_dependencies_satisfied(false);
+    assert!(matches!(
+        decide_dispatch(&blocked),
+        DispatchDecision::Pending {
+            reason: DispatchReason::DependenciesBlocked,
+            ..
+        }
     ));
 }
 
