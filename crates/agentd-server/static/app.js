@@ -84,6 +84,14 @@
     mergeEvaluationRequest: 0,
     launchWarnings: [],
     launchWarningRunId: null,
+    launchWizardRunId: null,
+    launchWizardModel: '',
+    launchWizardCommandOverride: '',
+    launchWizardAutoAttachMcp: false,
+    launchWizardReadiness: null,
+    launchWizardResult: null,
+    launchWizardError: '',
+    launchWizardSubmitting: false,
     diffHostId: null,
     diffProjectId: null,
     diffWorktreeId: null,
@@ -472,6 +480,19 @@
     state.mergeEvaluationLoading = {};
     state.mergePolicySelections = {};
     state.mergeEvaluationRequest = Number(state.mergeEvaluationRequest || 0) + 1;
+    const launchWizardClearer = chatStateApi().clearLaunchWizardState;
+    if (launchWizardClearer) Object.assign(state, launchWizardClearer(state));
+    else {
+      state.launchWizardRunId = null;
+      state.launchWizardModel = '';
+      state.launchWizardCommandOverride = '';
+      state.launchWizardAutoAttachMcp = false;
+      state.launchWizardReadiness = null;
+      state.launchWizardResult = null;
+      state.launchWizardError = '';
+      state.launchWizardSubmitting = false;
+    }
+    closeLaunchWizard();
     if ($('coordinator-auto-worktree')) $('coordinator-auto-worktree').checked = true;
     if ($('coordinator-base-branch')) $('coordinator-base-branch').value = '';
     clearMcpConfigState();
@@ -2591,6 +2612,155 @@
     element.innerHTML = `<strong>${runLabel} 启动提示</strong><ul>${state.launchWarnings.map((warning) => `<li>${escapeHtml(warning)}</li>`).join('')}</ul>`;
   }
 
+  function launchWizardRuns(project = selectedProject()) {
+    if (!project) return [];
+    return (state.data?.runs || []).filter((run) => run.project_id === project.id
+      && ['queued', 'completed', 'failed', 'cancelled'].includes(String(run.status || '').toLowerCase()));
+  }
+
+  function launchWizardRun(runId = state.launchWizardRunId) {
+    return (state.data?.runs || []).find((run) => run.id === runId) || null;
+  }
+
+  function launchWizardBot(run) {
+    return run ? (state.data?.bots || []).find((bot) => bot.id === run.bot_id) || null : null;
+  }
+
+  function launchWizardRequiredScopes() {
+    const scopes = (state.projectTools || []).flatMap((tool) => Array.isArray(tool?.required_scopes)
+      ? tool.required_scopes
+      : []);
+    return [...new Set(scopes.map((scope) => String(scope || '').trim()).filter(Boolean))];
+  }
+
+  function launchWizardAdapter(run) {
+    if (!run || !Array.isArray(state.adapterProbe)) return null;
+    return state.adapterProbe.find((report) => report.kind === run.agent_kind) || null;
+  }
+
+  function launchWizardAction(run) {
+    return run && run.status === 'queued' ? 'start' : 'restart';
+  }
+
+  function renderLaunchWizardRunOptions(project = selectedProject(), tasks = projectTasks(project), bots = projectBots(project)) {
+    const select = $('launch-wizard-run');
+    if (!select) return;
+    const runs = launchWizardRuns(project);
+    const previous = state.launchWizardRunId;
+    select.innerHTML = runs.length ? runs.slice().reverse().map((run) => {
+      const task = tasks.find((item) => item.id === run.task_id);
+      const bot = bots.find((item) => item.id === run.bot_id);
+      const action = launchWizardAction(run) === 'restart' ? '重启' : '启动';
+      return `<option value="${escapeHtml(run.id)}">${escapeHtml(task?.title || run.task_id)} · ${escapeHtml(bot?.name || run.bot_id)} · ${escapeHtml(run.status)} · ${action}</option>`;
+    }).join('') : '<option value="">没有可启动的 Run</option>';
+    const selected = runs.some((run) => run.id === previous) ? previous : runs[0]?.id || '';
+    select.value = selected;
+    if (selected !== state.launchWizardRunId) {
+      state.launchWizardRunId = selected || null;
+      state.launchWizardReadiness = null;
+      state.launchWizardResult = null;
+      state.launchWizardError = '';
+    }
+  }
+
+  function renderLaunchWizard() {
+    const dialog = $('launch-wizard-dialog');
+    const select = $('launch-wizard-run');
+    const readinessElement = $('launch-wizard-readiness');
+    const scopesElement = $('launch-wizard-scopes');
+    const resultElement = $('launch-wizard-result');
+    const errorElement = $('launch-wizard-error');
+    const submit = $('launch-wizard-submit-button');
+    const retry = $('launch-wizard-retry-button');
+    const modelSelect = $('launch-wizard-model');
+    const customModelField = $('launch-wizard-custom-model-field');
+    const customModel = $('launch-wizard-custom-model');
+    const commandOverride = $('launch-wizard-command-override');
+    const autoAttach = $('launch-wizard-auto-attach-mcp');
+    if (!dialog || !select || !readinessElement || !scopesElement || !resultElement || !errorElement || !submit || !retry || !modelSelect || !customModelField || !customModel || !commandOverride || !autoAttach) return;
+    const run = launchWizardRun();
+    const bot = launchWizardBot(run);
+    const host = activeHost();
+    const requiredScopes = launchWizardRequiredScopes();
+    const grantedScopes = Array.isArray(host?.grantedScopes) ? host.grantedScopes : null;
+    const adapter = launchWizardAdapter(run);
+    const modelChoices = new Set([...modelSelect.options].map((option) => option.value).filter(Boolean));
+    const selectedCustomModel = modelSelect.value === 'custom';
+    if (state.launchWizardModel && !modelChoices.has(state.launchWizardModel)) {
+      modelSelect.value = 'custom';
+      customModel.value = state.launchWizardModel;
+    } else if (!state.launchWizardModel && selectedCustomModel) {
+      modelSelect.value = 'custom';
+    } else {
+      modelSelect.value = state.launchWizardModel || '';
+      if (modelSelect.value === 'custom') customModel.value = state.launchWizardModel === 'custom' ? '' : state.launchWizardModel;
+    }
+    customModelField.hidden = modelSelect.value !== 'custom';
+    commandOverride.value = state.launchWizardCommandOverride;
+    autoAttach.checked = Boolean(state.launchWizardAutoAttachMcp);
+    scopesElement.textContent = chatStateApi().formatLaunchWizardScopeSummary
+      ? chatStateApi().formatLaunchWizardScopeSummary(grantedScopes, requiredScopes)
+      : `当前 Host scope：${grantedScopes?.join(', ') || '未读取'}`;
+
+    const readiness = chatStateApi().assessLaunchReadiness
+      ? chatStateApi().assessLaunchReadiness({
+        run,
+        bot,
+        adapter,
+        model: state.launchWizardModel,
+        autoAttachMcp: state.launchWizardAutoAttachMcp,
+        commandOverride: state.launchWizardCommandOverride,
+        grantedScopes,
+        requiredScopes,
+      })
+      : { status: 'ready', ready: true, warnings: [], errors: [] };
+    state.launchWizardReadiness = readiness;
+    const statusLabel = readiness.status === 'blocked'
+      ? '需要处理安全检查'
+      : readiness.status === 'ready_with_warnings' ? '可以启动，但有提示' : '已通过安全检查';
+    const messages = [...(readiness.errors || []), ...(readiness.warnings || [])];
+    readinessElement.className = `launch-wizard-readiness ${readiness.status === 'blocked' ? 'blocked' : readiness.status === 'ready_with_warnings' ? 'warning' : ''}`;
+    readinessElement.innerHTML = `<strong>Readiness · ${escapeHtml(statusLabel)}</strong>${messages.length ? `<ul>${messages.map((message) => `<li>${escapeHtml(message)}</li>`).join('')}</ul>` : '<p>适配器、Run 状态和 scope 选择可以交给 Host 执行。</p>'}`;
+    const result = state.launchWizardResult;
+    resultElement.hidden = !result;
+    if (result) {
+      const warningList = result.warnings?.length ? `<ul>${result.warnings.map((warning) => `<li>${escapeHtml(warning)}</li>`).join('')}</ul>` : '';
+      resultElement.className = `launch-wizard-result${result.warnings?.length ? ' warning' : ''}`;
+      resultElement.innerHTML = `<strong>${escapeHtml(result.label || 'Run 已更新')}</strong><p>状态：${escapeHtml(result.status || 'starting')}${result.processId ? ` · process ${escapeHtml(result.processId)}` : ''}</p>${warningList}`;
+    }
+    errorElement.hidden = !state.launchWizardError;
+    errorElement.textContent = state.launchWizardError || '';
+    retry.hidden = !state.launchWizardError;
+    submit.disabled = state.launchWizardSubmitting || !readiness.ready || !run;
+    submit.textContent = state.launchWizardSubmitting ? '正在启动…' : launchWizardAction(run) === 'restart' ? '重启 Run' : '启动 Run';
+  }
+
+  function openLaunchWizard(runId = null) {
+    const runs = launchWizardRuns();
+    const selected = runs.find((run) => run.id === runId) || runs[0] || null;
+    if (!selected) {
+      showNotice('没有可启动的 Run，请先创建并调度一个 Run。', true);
+      return;
+    }
+    state.launchWizardRunId = selected.id;
+    state.launchWizardModel = '';
+    state.launchWizardCommandOverride = '';
+    state.launchWizardAutoAttachMcp = false;
+    state.launchWizardReadiness = null;
+    state.launchWizardResult = null;
+    state.launchWizardError = '';
+    state.launchWizardSubmitting = false;
+    renderLaunchWizardRunOptions();
+    renderLaunchWizard();
+    const dialog = $('launch-wizard-dialog');
+    if (!dialog.open) dialog.showModal();
+  }
+
+  function closeLaunchWizard() {
+    const dialog = $('launch-wizard-dialog');
+    if (dialog?.open) dialog.close();
+  }
+
   function renderTerminalMcpButton(runId = $('terminal-run-select')?.value || '') {
     const button = $('terminal-mcp-button');
     if (!button) return;
@@ -2608,6 +2778,7 @@
       return `<option value="${escapeHtml(run.id)}">${escapeHtml(task?.title || run.task_id)} · ${escapeHtml(run.status)}</option>`;
     }).join('')}`;
     if (runs.some((run) => run.id === currentTerminalRun)) terminalSelect.value = currentTerminalRun;
+    renderLaunchWizardRunOptions(project, tasks, bots);
     $('runs-list').innerHTML = runs.length ? runs.slice().reverse().map((run) => {
       const task = tasks.find((item) => item.id === run.task_id);
       const bot = bots.find((item) => item.id === run.bot_id);
@@ -2617,9 +2788,11 @@
       const unread = Number(state.data?.unread_counts?.[run.id] || 0);
       const recoveryReason = runRecoveryReason(run.id);
       const canViewMcp = hasGrantedScope('run:control');
-      return `<article class="task-row" data-run-id="${escapeHtml(run.id)}"><div class="task-row-main"><strong>${escapeHtml(task?.title || run.task_id)}</strong><small>${escapeHtml(bot?.name || run.bot_id)} · ${escapeHtml(run.agent_kind)}${run.worktree_path ? ` · ${escapeHtml(run.worktree_path)}` : ''}</small></div><div class="task-row-actions"><span class="task-status ${escapeHtml(run.status)}">${escapeHtml(run.status)}</span>${recoveryReason ? `<span class="run-recovery" title="${escapeHtml(recoveryReason)}">${escapeHtml(recoveryReason)}</span>` : ''}${unread ? `<span class="run-unread" title="未读 Agent 消息">未读 ${unread}</span>` : ''}<button class="button ghost small" data-action="mcp-config" data-id="${escapeHtml(run.id)}" ${canViewMcp ? '' : 'disabled'}>MCP 配置</button>${run.process_id ? `<button class="button ghost small" data-action="terminal-run" data-id="${escapeHtml(run.id)}">终端</button><button class="button ghost small" data-action="run-log" data-id="${escapeHtml(run.id)}">日志</button>` : ''}${canStart ? `<button class="button ghost small" data-action="start-run" data-id="${escapeHtml(run.id)}">启动</button>` : ''}${canStop ? `<button class="button ghost small" data-action="stop-run" data-id="${escapeHtml(run.id)}">停止</button>` : ''}${canRestart ? `<button class="button ghost small" data-action="restart-run" data-id="${escapeHtml(run.id)}">重启</button>` : ''}</div></article>`;
+      const canLaunchWizard = canStart || canRestart;
+      return `<article class="task-row" data-run-id="${escapeHtml(run.id)}"><div class="task-row-main"><strong>${escapeHtml(task?.title || run.task_id)}</strong><small>${escapeHtml(bot?.name || run.bot_id)} · ${escapeHtml(run.agent_kind)}${run.worktree_path ? ` · ${escapeHtml(run.worktree_path)}` : ''}</small></div><div class="task-row-actions"><span class="task-status ${escapeHtml(run.status)}">${escapeHtml(run.status)}</span>${recoveryReason ? `<span class="run-recovery" title="${escapeHtml(recoveryReason)}">${escapeHtml(recoveryReason)}</span>` : ''}${unread ? `<span class="run-unread" title="未读 Agent 消息">未读 ${unread}</span>` : ''}<button class="button ghost small" data-action="mcp-config" data-id="${escapeHtml(run.id)}" ${canViewMcp ? '' : 'disabled'}>MCP 配置</button>${run.process_id ? `<button class="button ghost small" data-action="terminal-run" data-id="${escapeHtml(run.id)}">终端</button><button class="button ghost small" data-action="run-log" data-id="${escapeHtml(run.id)}">日志</button>` : ''}${canLaunchWizard ? `<button class="button primary small" data-action="launch-wizard" data-id="${escapeHtml(run.id)}">启动向导</button>` : ''}${canStart ? `<button class="button ghost small" data-action="start-run" data-id="${escapeHtml(run.id)}">启动</button>` : ''}${canStop ? `<button class="button ghost small" data-action="stop-run" data-id="${escapeHtml(run.id)}">停止</button>` : ''}${canRestart ? `<button class="button ghost small" data-action="restart-run" data-id="${escapeHtml(run.id)}">重启</button>` : ''}</div></article>`;
     }).join('') : '<p class="no-data">还没有 Run。</p>';
     renderRunLaunchWarnings();
+    renderLaunchWizard();
     renderTerminalMcpButton(terminalSelect.value);
   }
 
@@ -2879,23 +3052,55 @@
     } catch (error) { showNotice(error.message, true); }
   }
 
-  async function startRun(id) {
+  async function launchRunWithOptions(id, action = 'start', options = {}, fromWizard = false) {
     const host = activeHost();
+    const buildRequest = chatStateApi().buildLaunchRequest;
+    const payload = buildRequest
+      ? buildRequest(options)
+      : {
+        command_override: options.command_override || null,
+        args: [],
+        task_prompt: null,
+        model: options.model || null,
+        auto_attach_mcp: options.auto_attach_mcp === true,
+      };
+    const endpoint = action === 'restart' ? `/runs/${id}/restart` : `/runs/${id}/start-agent`;
     try {
-      const response = await request(host, `/runs/${id}/start-agent`, { method: 'POST', body: JSON.stringify({ command_override: null, args: [], task_prompt: null }) });
-      if (activeHost()?.id !== host?.id) return;
-      state.launchWarnings = chatStateApi().extractLaunchWarnings?.(response) || [];
-      state.launchWarningRunId = state.launchWarnings.length ? id : null;
+      const response = await request(host, endpoint, { method: 'POST', body: JSON.stringify(payload) });
+      if (activeHost()?.id !== host?.id) return null;
+      const warnings = chatStateApi().extractLaunchWarnings?.(response) || [];
+      state.launchWarnings = warnings;
+      state.launchWarningRunId = warnings.length ? id : null;
+      if (fromWizard) {
+        state.launchWizardResult = chatStateApi().formatLaunchWizardResult
+          ? chatStateApi().formatLaunchWizardResult(response, action)
+          : { label: action === 'restart' ? 'Run 已重启' : 'Run 已启动', status: response?.run?.status || 'starting', warnings };
+        state.launchWizardError = '';
+      }
       await loadHost();
       renderRunLaunchWarnings();
-      showNotice(state.launchWarnings.length ? 'Run 已启动，适配器报告了启动提示。' : 'Run 已启动');
+      renderLaunchWizard();
+      showNotice(warnings.length
+        ? `${action === 'restart' ? 'Run 已重启' : 'Run 已启动'}，适配器报告了启动提示。`
+        : action === 'restart' ? 'Run 已重启，新的 Run 已加入队列' : 'Run 已启动');
+      return response;
     } catch (error) {
-      if (activeHost()?.id !== host?.id) return;
+      if (activeHost()?.id !== host?.id) return null;
       state.launchWarnings = [];
       state.launchWarningRunId = null;
       renderRunLaunchWarnings();
-      showNotice(`Run 启动失败：${error.message}`, true);
+      if (fromWizard) {
+        state.launchWizardError = `Run ${action === 'restart' ? '重启' : '启动'}失败：${error.message}`;
+        state.launchWizardResult = null;
+        renderLaunchWizard();
+      }
+      showNotice(`Run ${action === 'restart' ? '重启' : '启动'}失败：${error.message}`, true);
+      return null;
     }
+  }
+
+  async function startRun(id, options = {}) {
+    return launchRunWithOptions(id, 'start', options, false);
   }
 
   async function stopRun(id) {
@@ -2906,23 +3111,30 @@
     } catch (error) { showNotice(error.message, true); }
   }
 
-  async function restartRun(id) {
-    const host = activeHost();
-    try {
-      const response = await request(host, `/runs/${id}/restart`, { method: 'POST', body: JSON.stringify({ command_override: null, args: [], task_prompt: null }) });
-      if (activeHost()?.id !== host?.id) return;
-      state.launchWarnings = chatStateApi().extractLaunchWarnings?.(response) || [];
-      state.launchWarningRunId = state.launchWarnings.length ? id : null;
-      await loadHost();
-      renderRunLaunchWarnings();
-      showNotice(state.launchWarnings.length ? 'Run 已重启，适配器报告了启动提示。' : 'Run 已重启，新的 Run 已加入队列');
-    } catch (error) {
-      if (activeHost()?.id !== host?.id) return;
-      state.launchWarnings = [];
-      state.launchWarningRunId = null;
-      renderRunLaunchWarnings();
-      showNotice(`Run 重启失败：${error.message}`, true);
+  async function restartRun(id, options = {}) {
+    return launchRunWithOptions(id, 'restart', options, false);
+  }
+
+  async function submitLaunchWizard(event) {
+    event?.preventDefault();
+    const run = launchWizardRun();
+    const readiness = state.launchWizardReadiness;
+    if (!run || !readiness?.ready) {
+      state.launchWizardError = readiness?.errors?.join(' ') || '请先处理 Readiness 检查。';
+      renderLaunchWizard();
+      return;
     }
+    const action = launchWizardAction(run);
+    state.launchWizardSubmitting = true;
+    state.launchWizardError = '';
+    renderLaunchWizard();
+    await launchRunWithOptions(run.id, action, {
+      model: state.launchWizardModel,
+      commandOverride: state.launchWizardCommandOverride,
+      autoAttachMcp: state.launchWizardAutoAttachMcp,
+    }, true);
+    state.launchWizardSubmitting = false;
+    renderLaunchWizard();
   }
 
   async function loadRunLog(id = $('terminal-run-select').value) {
@@ -3505,6 +3717,40 @@
     $('project-form').addEventListener('submit', createProject);
     $('project-select').addEventListener('change', (event) => selectProject(event.target.value));
     $('project-policy-save-button').addEventListener('click', saveProjectPolicy);
+    $('launch-wizard-button').addEventListener('click', () => openLaunchWizard());
+    $('launch-wizard-close-button').addEventListener('click', closeLaunchWizard);
+    $('launch-wizard-cancel-button').addEventListener('click', closeLaunchWizard);
+    $('launch-wizard-retry-button').addEventListener('click', submitLaunchWizard);
+    $('launch-wizard-form').addEventListener('submit', submitLaunchWizard);
+    $('launch-wizard-run').addEventListener('change', (event) => {
+      state.launchWizardRunId = event.target.value || null;
+      state.launchWizardResult = null;
+      state.launchWizardError = '';
+      renderLaunchWizard();
+    });
+    $('launch-wizard-model').addEventListener('change', (event) => {
+      state.launchWizardModel = event.target.value === 'custom' ? $('launch-wizard-custom-model').value.trim() : event.target.value;
+      state.launchWizardResult = null;
+      state.launchWizardError = '';
+      renderLaunchWizard();
+    });
+    $('launch-wizard-custom-model').addEventListener('input', (event) => {
+      if ($('launch-wizard-model').value !== 'custom') return;
+      state.launchWizardModel = event.target.value.trim();
+      state.launchWizardResult = null;
+      renderLaunchWizard();
+    });
+    $('launch-wizard-command-override').addEventListener('input', (event) => {
+      state.launchWizardCommandOverride = event.target.value.trim();
+      state.launchWizardResult = null;
+      renderLaunchWizard();
+    });
+    $('launch-wizard-auto-attach-mcp').addEventListener('change', (event) => {
+      state.launchWizardAutoAttachMcp = event.target.checked;
+      state.launchWizardResult = null;
+      state.launchWizardError = '';
+      renderLaunchWizard();
+    });
     $('new-bot-button').addEventListener('click', () => { $('bot-form').hidden = false; $('bot-form').querySelector('input').focus(); });
     $('cancel-bot-button').addEventListener('click', () => { $('bot-form').reset(); $('bot-form').hidden = true; });
     $('bot-form').addEventListener('submit', createBot);
@@ -3642,7 +3888,7 @@
     $('worktrees-list').addEventListener('click', (event) => { const button = event.target.closest('[data-action]'); if (!button) return; if (button.dataset.action === 'worktree-status') inspectWorktree(button.dataset.id); if (button.dataset.action === 'worktree-diff') loadWorktreeDiff(button.dataset.id); if (button.dataset.action === 'cleanup-worktree') cleanupWorktree(button.dataset.id, button.dataset.force === 'true'); });
     $('worktree-diff-refresh-button').addEventListener('click', refreshWorktreeDiff);
     $('worktree-diff-close-button').addEventListener('click', clearWorktreeDiff);
-    $('runs-list').addEventListener('click', (event) => { const button = event.target.closest('[data-action]'); if (!button) return; if (button.dataset.action === 'mcp-config') loadRunMcpConfig(button.dataset.id); if (button.dataset.action === 'start-run') startRun(button.dataset.id); if (button.dataset.action === 'stop-run') stopRun(button.dataset.id); if (button.dataset.action === 'restart-run') restartRun(button.dataset.id); if (button.dataset.action === 'run-log') loadRunLog(button.dataset.id); });
+    $('runs-list').addEventListener('click', (event) => { const button = event.target.closest('[data-action]'); if (!button) return; if (button.dataset.action === 'mcp-config') loadRunMcpConfig(button.dataset.id); if (button.dataset.action === 'launch-wizard') openLaunchWizard(button.dataset.id); if (button.dataset.action === 'start-run') startRun(button.dataset.id); if (button.dataset.action === 'stop-run') stopRun(button.dataset.id); if (button.dataset.action === 'restart-run') restartRun(button.dataset.id); if (button.dataset.action === 'run-log') loadRunLog(button.dataset.id); });
     $('artifacts-list').addEventListener('click', (event) => { const button = event.target.closest('[data-action]'); if (!button) return; if (button.dataset.action === 'download-artifact') downloadArtifact(button.dataset.id); if (button.dataset.action === 'import-artifact') importArtifact(button.dataset.id); if (button.dataset.action === 'delete-artifact') deleteArtifact(button.dataset.id); });
     $('terminal-connect-button').addEventListener('click', () => connectTerminal());
     $('terminal-log-button').addEventListener('click', () => loadRunLog());

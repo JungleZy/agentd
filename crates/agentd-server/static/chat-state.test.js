@@ -188,6 +188,83 @@ test('extracts launch warnings from start-agent responses', () => {
   assert.deepEqual(chatState.extractLaunchWarnings({}), []);
 });
 
+test('builds an explicit safe launch request with MCP disabled by default', () => {
+  assert.deepEqual(chatState.buildLaunchRequest({}), {
+    command_override: null,
+    args: [],
+    task_prompt: null,
+    model: null,
+    auto_attach_mcp: false,
+  });
+  assert.deepEqual(chatState.buildLaunchRequest({
+    model: '  o4-mini ', commandOverride: '/usr/local/bin/agent', autoAttachMcp: true,
+    grantedScopes: ['project:read'],
+  }), {
+    command_override: '/usr/local/bin/agent',
+    args: [],
+    task_prompt: null,
+    model: 'o4-mini',
+    auto_attach_mcp: true,
+  });
+  assert.equal(JSON.stringify(chatState.buildLaunchRequest({ token: 'Bearer secret' })).includes('secret'), false);
+});
+
+test('assesses launch readiness without exposing credentials', () => {
+  const blocked = chatState.assessLaunchReadiness({
+    run: { status: 'queued', bot_id: 'bot-1' },
+    bot: { id: 'bot-1' },
+    adapter: { kind: 'custom', status: 'available', capabilities: { requires_command_override: true } },
+    autoAttachMcp: true,
+    grantedScopes: ['run:control'],
+    requiredScopes: ['project:read'],
+  });
+  assert.equal(blocked.status, 'blocked');
+  assert.equal(blocked.ready, false);
+  assert.match(blocked.errors.join(' '), /命令覆盖/);
+  assert.match(blocked.errors.join(' '), /project:read/);
+  const customOverride = chatState.assessLaunchReadiness({
+    run: { status: 'queued', bot_id: 'bot-1' },
+    bot: { id: 'bot-1' },
+    adapter: { kind: 'custom', status: 'missing_command_override', capabilities: { requires_command_override: true } },
+    commandOverride: '/bin/echo',
+    autoAttachMcp: false,
+  });
+  assert.equal(customOverride.ready, true);
+  assert.equal(customOverride.status, 'ready_with_warnings');
+  const ready = chatState.assessLaunchReadiness({
+    run: { status: 'queued', bot_id: 'bot-1' },
+    bot: { id: 'bot-1' },
+    adapter: { kind: 'codex', status: 'available', capabilities: { supports_pty: true, supports_model_flag: true } },
+    model: 'o4-mini',
+    autoAttachMcp: false,
+    grantedScopes: ['project:read'],
+  });
+  assert.equal(ready.status, 'ready');
+  assert.equal(ready.autoAttachMcp, false);
+  assert.equal(JSON.stringify(ready).includes('Bearer'), false);
+});
+
+test('formats launch scope and result summaries', () => {
+  assert.equal(
+    chatState.formatLaunchWizardScopeSummary(['project:read', 'run:control'], ['project:read']),
+    '当前 Host scope：project:read, run:control · MCP 需要：project:read',
+  );
+  const result = chatState.formatLaunchWizardResult({
+    process_id: 'process-1',
+    run: { status: 'running' },
+    launch_warnings: [' PATH fallback '],
+  }, 'restart');
+  assert.deepEqual(result, {
+    ok: true,
+    action: 'restart',
+    status: 'running',
+    label: 'Run 已重启',
+    processId: 'process-1',
+    run: { status: 'running' },
+    warnings: ['PATH fallback'],
+  });
+});
+
 test('formats host restart recovery event reasons', () => {
   assert.equal(
     chatState.formatEventReason({ payload: { reason: 'host_restarted' } }),
