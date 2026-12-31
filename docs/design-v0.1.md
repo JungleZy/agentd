@@ -624,8 +624,9 @@ worker 才能把 `running` 记录推进到 `succeeded`、`failed` 或 `needs_rec
 `needs_reconcile` 可以通过下一次 claim 重试，`succeeded` 是终态。版本冲突或不允许的状态更新
 不会写入状态事件。
 
-重复 `request_id` 使用 create-or-get 返回首次写入的 operation、intent 和状态，不新增记录或
-`operation.created` 事件。每次成功的状态推进最多写入一个对应的 operation 事件。事件只包含 operation
+重复 `request_id` 只有在 `kind`、`project_id`、`task_id` 和 `run_id` 全部与首次请求一致时，才使用
+create-or-get 返回首次写入的 operation、intent 和状态，不新增记录或 `operation.created` 事件。若任一
+字段不一致，服务返回稳定的 request-id scope conflict 错误，不执行副作用。每次成功的状态推进最多写入一个对应的 operation 事件。事件只包含 operation
 ID、request ID、状态、attempt 和 version，不包含 intent JSON、external reference、错误诊断、绝对路径
 或 token。拒绝的 intent 使用不回显输入内容的错误返回。
 

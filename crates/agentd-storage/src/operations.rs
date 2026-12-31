@@ -126,8 +126,8 @@ impl IntoOperationErrorCode for () {
 
 impl Database {
     /// Persist an operation intent, or return the original row for a repeated
-    /// request ID. The unique request ID and insert-on-conflict transaction make
-    /// this safe when independent database connections race to create it.
+    /// request ID. Reuse is idempotent only when the operation kind and scope
+    /// match the original request.
     pub fn create_or_get_operation<T: Serialize>(
         &self,
         request_id: Uuid,
@@ -170,6 +170,13 @@ impl Database {
             )
             .optional()?
         {
+            if existing.kind != kind
+                || existing.project_id != project_id
+                || existing.task_id != task_id
+                || existing.run_id != run_id
+            {
+                return Err(StorageError::OperationRequestConflict { request_id });
+            }
             transaction.commit()?;
             drop(connection);
             return Ok(existing);
