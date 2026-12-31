@@ -2,7 +2,91 @@ use super::*;
 
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
+use std::time::Duration;
 use uuid::Uuid;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn git_timeout_is_bounded_and_classified_without_stderr() {
+    let error = crate::manager::run_command_for_test(
+        "sh",
+        &["-c", "printf 'token=do-not-leak' >&2; sleep 30"],
+        Duration::from_millis(50),
+    )
+    .await
+    .expect_err("the command must time out");
+    assert!(matches!(
+        error,
+        WorktreeError::GitCommandTimedOut { ref operation }
+            if operation == "test Git command"
+    ));
+    assert!(!error.to_string().contains("do-not-leak"));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn git_timeout_is_bounded_and_classified_without_stderr() {
+    let error = crate::manager::run_command_for_test(
+        "cmd",
+        &[
+            "/C",
+            "echo token=do-not-leak 1>&2 & ping -n 30 127.0.0.1 > NUL",
+        ],
+        Duration::from_millis(50),
+    )
+    .await
+    .expect_err("the command must time out");
+    assert!(matches!(
+        error,
+        WorktreeError::GitCommandTimedOut { ref operation }
+            if operation == "test Git command"
+    ));
+    assert!(!error.to_string().contains("do-not-leak"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn git_terminal_prompt_is_disabled() {
+    crate::manager::run_command_for_test(
+        "sh",
+        &["-c", "test \"$GIT_TERMINAL_PROMPT\" = 0"],
+        Duration::from_secs(1),
+    )
+    .await
+    .expect("Git subprocesses must disable terminal prompts");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn git_signal_failure_is_classified_as_cancelled() {
+    let error = crate::manager::run_command_for_test(
+        "sh",
+        &["-c", "kill -TERM $$"],
+        Duration::from_secs(1),
+    )
+    .await
+    .expect_err("the command must be terminated by SIGTERM");
+    assert!(matches!(
+        error,
+        WorktreeError::GitCommandCancelled { ref operation }
+            if operation == "test Git command"
+    ));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn git_terminal_prompt_is_disabled() {
+    crate::manager::run_command_for_test(
+        "cmd",
+        &[
+            "/C",
+            "if \"%GIT_TERMINAL_PROMPT%\"==\"0\" (exit /B 0) else (exit /B 1)",
+        ],
+        Duration::from_secs(1),
+    )
+    .await
+    .expect("Git subprocesses must disable terminal prompts");
+}
 
 fn canonical_test_root(path: &Path) -> PathBuf {
     let path = std::fs::canonicalize(path).expect("root canonicalizes");
@@ -26,6 +110,21 @@ fn protects_default_integration_branches() {
     assert!(is_protected_branch(" trunk "));
     assert!(!is_protected_branch("develop"));
     assert!(!is_protected_branch("agentd/task"));
+}
+
+#[test]
+fn supports_injected_operation_timeouts() {
+    let timeout = Duration::from_millis(17);
+    let manager = GitWorktreeManager::with_timeout(timeout);
+    assert_eq!(manager.timeouts(), GitWorktreeTimeouts::all(timeout));
+
+    let defaults = GitWorktreeManager::default_timeouts();
+    assert_eq!(defaults.status, DEFAULT_GIT_STATUS_TIMEOUT);
+    assert_eq!(defaults.diff, DEFAULT_GIT_DIFF_TIMEOUT);
+    assert_eq!(defaults.create, DEFAULT_GIT_WORKTREE_CREATE_TIMEOUT);
+    assert_eq!(defaults.remove, DEFAULT_GIT_WORKTREE_REMOVE_TIMEOUT);
+    assert_eq!(defaults.merge, DEFAULT_GIT_MERGE_TIMEOUT);
+    assert_eq!(defaults.push, DEFAULT_GIT_PUSH_TIMEOUT);
 }
 
 #[tokio::test]
