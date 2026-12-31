@@ -67,19 +67,10 @@ fn state(s: &str) -> MemoryProposalState {
 fn map_proposal(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryProposal> {
     Ok(MemoryProposal {
         id: parse_uuid(r.get::<_, String>(0)?)?,
-        host_id: r
-            .get::<_, Option<String>>(1)?
-            .map(|x| parse_uuid(x))
-            .transpose()?,
+        host_id: r.get::<_, Option<String>>(1)?.map(parse_uuid).transpose()?,
         project_id: parse_uuid(r.get::<_, String>(2)?)?,
-        task_id: r
-            .get::<_, Option<String>>(3)?
-            .map(|x| parse_uuid(x))
-            .transpose()?,
-        run_id: r
-            .get::<_, Option<String>>(4)?
-            .map(|x| parse_uuid(x))
-            .transpose()?,
+        task_id: r.get::<_, Option<String>>(3)?.map(parse_uuid).transpose()?,
+        run_id: r.get::<_, Option<String>>(4)?.map(parse_uuid).transpose()?,
         bot_id: parse_uuid(r.get::<_, String>(5)?)?,
         summary: r.get(6)?,
         content: r.get(7)?,
