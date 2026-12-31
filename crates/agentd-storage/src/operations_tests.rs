@@ -25,6 +25,13 @@ fn duplicate_request_id_same_scope_returns_original_and_writes_one_event() {
         .expect("duplicate operation returns original");
 
     assert_eq!(repeated, first);
+    // Idempotency keys identify the original operation. A changed intent is
+    // accepted when kind and scope still match, and the persisted intent stays
+    // that of the first request.
+    assert_ne!(
+        repeated.intent_json,
+        serde_json::json!({"different": true}).to_string()
+    );
     assert_eq!(
         database.list_events_after(0).expect("events list").len(),
         event_count
