@@ -57,6 +57,20 @@ fn issue_scoped_test_client(database: &Database, requested_scopes: &[&str]) -> S
     refresh_token
 }
 
+#[test]
+fn start_agent_envelope_uses_the_body_request_id_without_duplicate_fields() {
+    let request_id = Uuid::new_v4();
+    let envelope: StartAgentRunEnvelope = serde_json::from_value(serde_json::json!({
+        "request_id": request_id,
+        "command_override": "agent",
+        "args": ["run"],
+    }))
+    .expect("start-agent envelope deserializes");
+    assert_eq!(envelope.request.request_id, Some(request_id));
+    let serialized = serde_json::to_value(&envelope.request).expect("request serializes");
+    assert_eq!(serialized["request_id"], request_id.to_string());
+}
+
 #[tokio::test]
 async fn delivery_and_decision_api_round_trip_with_redaction_and_guards() {
     let database = Arc::new(Database::open_in_memory().expect("database opens"));
@@ -205,10 +219,7 @@ async fn delivery_and_decision_api_round_trip_with_redaction_and_guards() {
         )
         .await
         .expect("cross-kind response arrives");
-    assert!(matches!(
-        cross_kind.status(),
-        StatusCode::CONFLICT | StatusCode::FORBIDDEN
-    ));
+    assert_eq!(cross_kind.status(), StatusCode::CONFLICT);
     let conflict = app
         .clone()
         .oneshot(

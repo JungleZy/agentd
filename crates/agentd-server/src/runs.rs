@@ -17,9 +17,8 @@ pub(crate) struct StartRunEnvelope {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct StartAgentRunEnvelope {
-    request_id: Option<Uuid>,
     #[serde(flatten)]
-    request: StartAgentRunRequest,
+    pub(crate) request: StartAgentRunRequest,
 }
 
 #[derive(Debug, Clone)]
@@ -98,7 +97,7 @@ pub(crate) async fn start_agent_run(
     Json(request): Json<StartAgentRunEnvelope>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let client = authenticate(&headers, &state, "run:control")?;
-    let request_id = request_id_from_headers(&headers, request.request_id, Uuid::new_v4())?;
+    let request_id = request_id_from_headers(&headers, request.request.request_id, Uuid::new_v4())?;
     launch_agent_run(
         state,
         run_id,
@@ -181,7 +180,7 @@ pub(crate) async fn restart_run(
             "run must be stopped before it can restart".to_string(),
         ));
     }
-    let request_id = request_id_from_headers(&headers, request.request_id, Uuid::new_v4())?;
+    let request_id = request_id_from_headers(&headers, request.request.request_id, Uuid::new_v4())?;
     let operation = create_run_operation(
         &state.database,
         request_id,
