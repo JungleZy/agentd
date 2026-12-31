@@ -5,21 +5,30 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_chrome_e2e:
+        description: Run the opt-in Chrome browser E2E
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   check:
-    name: Check (${{ matrix.target }})
+    name: Quality gates (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - name: Linux x86_64
+            os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             rust_components: rustfmt, clippy
-          - os: windows-latest
+          - name: Windows x86_64
+            os: windows-latest
             target: x86_64-pc-windows-msvc
-            rust_components: clippy
+            rust_components: rustfmt, clippy
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -35,23 +44,61 @@ jobs:
         with:
           node-version: 20
 
-      - name: Check Rust formatting (Linux)
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
+      - name: Rust formatting
+        shell: bash
         run: cargo fmt --all -- --check
 
-      - name: Run Clippy (Linux)
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace check
+        shell: bash
+        run: cargo check --workspace --target "${{ matrix.target }}"
 
-      - name: Run Clippy (Windows x86_64)
-        if: matrix.target == 'x86_64-pc-windows-msvc'
-        run: cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+      - name: Workspace clippy
+        shell: bash
+        run: cargo clippy --workspace --all-targets --target "${{ matrix.target }}" -- -D warnings
 
-      - name: Check workspace
-        run: cargo check --workspace --target ${{ matrix.target }}
+      - name: Workspace tests
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p ci-artifacts
+          cargo test --workspace --target "${{ matrix.target }}" --all-targets 2>&1 | tee ci-artifacts/cargo-test.log
 
-      - name: Test workspace
-        run: cargo test --workspace --target ${{ matrix.target }}
-
-      - name: Test chat state helpers
+      - name: Chat state helpers
+        shell: bash
         run: node crates/agentd-server/static/chat-state.test.js
+
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-${{ matrix.target }}
+          path: ci-artifacts
+          if-no-files-found: ignore
+
+  chrome-e2e:
+    name: Opt-in Chrome E2E
+    if: github.event_name == 'workflow_dispatch' && inputs.run_chrome_e2e == true
+    runs-on: ubuntu-latest
+    needs: check
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Install Chrome
+        uses: browser-actions/setup-chrome@v1
+      - name: Run browser E2E
+        shell: bash
+        env:
+          AGENTD_E2E_CHROME: ${{ steps.chrome.outputs.chrome-path }}
+        run: |
+          mkdir -p ci-artifacts
+          set -o pipefail
+          python3 tests/e2e_chat.py 2>&1 | tee ci-artifacts/e2e-chat.log
+      - name: Upload browser E2E logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chrome-e2e-logs
+          path: ci-artifacts
+          if-no-files-found: ignore
