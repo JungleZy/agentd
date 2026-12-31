@@ -570,6 +570,20 @@ Run 对话使用 `/api/v1/runs/{run_id}/messages`，历史读取支持 `before` 
 Artifact 下载从 Host 状态目录读取，导入只接受项目根内的相对目标路径。服务拒绝绝对路径、
 `..` 穿越和符号链接，导入会创建缺失的父目录，然后使用同目录临时文件、fsync 和原子替换。
 
+#### Run reconcile 和 Bot Run Journal
+
+Host 等待 Agent 进程结束后，Run reconcile 将 `Exited(0)` 映射为 `completed`，将非零退出码或
+进程失败映射为 `failed`，将停止映射为 `cancelled`。它先持久化 Run、Task 和 Worktree 的终态，
+再调用 `record_bot_run_journal` 写入 UTC 日期主题 `journal/YYYY-MM-DD`。Journal 行包含持久化的
+Task 标题、终态、受控的退出结果摘要和 `[run:<run_id>]` 标记。摘要有界且清理控制字符，只能来自
+状态、Task 标题和受控结果字段，不得包含 prompt、token、绝对路径或原始 stderr。
+
+`[run:<run_id>]` 是 Journal 的幂等键。存储在同一事务中检查标记并更新 Note 和事件，因此重复
+reconcile 或重启不会为同一个 Run 产生第二行或第二个 Journal 事件。Journal 写入失败不改变已
+持久化的 Run 终态，服务产生固定正文 `run error: bot_run_journal_write_failed` 的 system Run
+message，并通过 `message.created` 事件通知客户端。这个错误标记同样幂等，事件和错误正文不得
+包含底层存储错误、secret 或进程输出。
+
 ### 7.3 幂等命令
 
 命令请求包含 UUID `request_id`、命令名和 JSON `payload`。
