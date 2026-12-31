@@ -272,7 +272,7 @@ pub fn run_run_journal(
     let mut entries = Vec::new();
     if let Some(bot_id) = bot {
         let dir = data_dir.unwrap_or_else(paths::default_data_dir);
-        let database = Database::open(&dir.join("agentd.sqlite3"))?;
+        let database = Database::open(dir.join("agentd.sqlite3"))?;
         for note in database.list_bot_memory_notes(bot_id)? {
             if !note.topic.starts_with("journal/") {
                 continue;
