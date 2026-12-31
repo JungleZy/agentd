@@ -10,6 +10,8 @@ use super::{
         remote_decision_expire_output, remote_decision_list_output, remote_delivery_attempt_output,
         remote_delivery_bind_run_output, remote_delivery_create_output,
         remote_delivery_list_output, remote_delivery_transition_output, remote_mcp_config_output,
+        remote_memory_proposal_accept_output, remote_memory_proposal_create_output,
+        remote_memory_proposal_list_output, remote_memory_proposal_show_output,
         remote_outbox_output, remote_probe_output, remote_project_policy_output,
         remote_projects_output, remote_schedule_output, remote_schedule_provision_output,
         remote_task_policy_output, remote_task_retry_output, remote_worktree_diff_output,
@@ -26,9 +28,22 @@ use super::{
 use agentd_domain::AgentKind;
 use agentd_orchestration::{ProjectToolExecutor, ToolActorContext, ToolActorRole};
 use agentd_storage::Database;
-use clap::Parser;
+use axum::{
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    routing::{get, post},
+    Json, Router,
+};
+use clap::{CommandFactory, Parser};
 use serde_json::{json, Value};
-use std::{fs, io::Cursor, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    fs,
+    io::Cursor,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 use tokio::net::TcpListener;
 use uuid::Uuid;
 fn temp() -> PathBuf {
@@ -668,6 +683,93 @@ fn cli_parses_commands() {
         "00000000-0000-0000-0000-000000000002"
     ])
     .is_err());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "remote",
+        "memory-proposal",
+        "list",
+        "build-host",
+        "--project-id",
+        "00000000-0000-0000-0000-000000000001",
+        "--bot-id",
+        "00000000-0000-0000-0000-000000000002",
+        "--task-id",
+        "00000000-0000-0000-0000-000000000003",
+        "--run-id",
+        "00000000-0000-0000-0000-000000000004",
+        "--json"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "remote",
+        "memory-proposal",
+        "create",
+        "build-host",
+        "--project-id",
+        "00000000-0000-0000-0000-000000000001",
+        "--bot-id",
+        "00000000-0000-0000-0000-000000000002",
+        "--task-id",
+        "00000000-0000-0000-0000-000000000003",
+        "--run-id",
+        "00000000-0000-0000-0000-000000000004",
+        "--summary",
+        "safe summary",
+        "--content",
+        "private proposal body",
+        "--source-start",
+        "10",
+        "--source-end",
+        "20",
+        "--source-marker",
+        "/private/source",
+        "--request-id",
+        "00000000-0000-0000-0000-000000000005"
+    ])
+    .is_ok());
+    for transition in ["accept", "reject", "supersede"] {
+        assert!(Cli::try_parse_from([
+            "agentd",
+            "remote",
+            "memory-proposal",
+            transition,
+            "build-host",
+            "--proposal-id",
+            "00000000-0000-0000-0000-000000000006",
+            "--project-id",
+            "00000000-0000-0000-0000-000000000001",
+            "--expected-version",
+            "1",
+            "--request-id",
+            "00000000-0000-0000-0000-000000000007",
+            "--json"
+        ])
+        .is_ok());
+    }
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "remote",
+        "memory-proposal",
+        "show",
+        "build-host",
+        "--proposal-id",
+        "00000000-0000-0000-0000-000000000006",
+        "--json"
+    ])
+    .is_ok());
+    let mut command = Cli::command();
+    let remote = command
+        .find_subcommand_mut("remote")
+        .expect("remote command is present");
+    assert!(remote.render_help().to_string().contains("memory-proposal"));
+    let memory_proposal = remote
+        .find_subcommand_mut("memory-proposal")
+        .expect("memory proposal command is present");
+    let memory_help = memory_proposal.render_help().to_string();
+    assert!(memory_help.contains("list"));
+    assert!(memory_help.contains("create"));
+    assert!(memory_help.contains("supersede"));
 }
 
 #[test]
@@ -1414,6 +1516,455 @@ async fn remote_bot_worktree_mcp_and_retry_cli_round_trip_without_token_output()
     fs::remove_dir_all(config_dir).unwrap();
     fs::remove_dir_all(data_dir).unwrap();
     fs::remove_dir_all(root).unwrap();
+}
+
+#[derive(Debug)]
+struct MockMemoryProposalState {
+    project_id: Uuid,
+    bot_id: Uuid,
+    task_id: Uuid,
+    run_id: Uuid,
+    next_id: u128,
+    proposals: HashMap<Uuid, Value>,
+    create_requests: HashMap<Uuid, Uuid>,
+    transition_requests: HashMap<Uuid, (Uuid, String, Value)>,
+}
+
+fn mock_memory_proposal_error(status: StatusCode, message: &str) -> (StatusCode, Json<Value>) {
+    (status, Json(json!({"error": message})))
+}
+
+fn mock_memory_proposal_authorized(headers: &HeaderMap) -> bool {
+    headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value == "Bearer TOKEN_DO_NOT_LEAK")
+}
+
+fn mock_memory_proposal_response(proposal: &Value) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::OK,
+        Json(json!({"protocol": 1, "proposal": proposal})),
+    )
+}
+
+async fn mock_memory_proposal_create(
+    State(state): State<Arc<Mutex<MockMemoryProposalState>>>,
+    Path(project_id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    if !mock_memory_proposal_authorized(&headers) {
+        return mock_memory_proposal_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let mut state = state.lock().unwrap();
+    if project_id != state.project_id {
+        return mock_memory_proposal_error(StatusCode::CONFLICT, "project scope conflict");
+    }
+    let request_id = body
+        .get("request_id")
+        .and_then(Value::as_str)
+        .and_then(|value| Uuid::parse_str(value).ok());
+    let bot_id = body
+        .get("bot_id")
+        .and_then(Value::as_str)
+        .and_then(|value| Uuid::parse_str(value).ok());
+    let task_id = body
+        .get("task_id")
+        .and_then(Value::as_str)
+        .and_then(|value| Uuid::parse_str(value).ok());
+    let run_id = body
+        .get("run_id")
+        .and_then(Value::as_str)
+        .and_then(|value| Uuid::parse_str(value).ok());
+    let (Some(request_id), Some(bot_id)) = (request_id, bot_id) else {
+        return mock_memory_proposal_error(StatusCode::BAD_REQUEST, "invalid request");
+    };
+    if bot_id != state.bot_id || task_id != Some(state.task_id) || run_id != Some(state.run_id) {
+        return mock_memory_proposal_error(StatusCode::CONFLICT, "reference scope conflict");
+    }
+    if let Some(proposal_id) = state.create_requests.get(&request_id).copied() {
+        let proposal = state.proposals.get(&proposal_id).cloned().unwrap();
+        if proposal["bot_id"] != bot_id.to_string()
+            || proposal["task_id"] != task_id.map(|id| id.to_string()).unwrap_or_default()
+            || proposal["run_id"] != run_id.map(|id| id.to_string()).unwrap_or_default()
+        {
+            return mock_memory_proposal_error(StatusCode::CONFLICT, "request scope conflict");
+        }
+        return mock_memory_proposal_response(&proposal);
+    }
+    let proposal_id = Uuid::from_u128(state.next_id);
+    state.next_id += 1;
+    let proposal = json!({
+        "id": proposal_id,
+        "host_id": Uuid::from_u128(0x99),
+        "project_id": project_id,
+        "task_id": task_id,
+        "run_id": run_id,
+        "bot_id": bot_id,
+        "summary": body.get("summary").cloned().unwrap_or(Value::Null),
+        "content": body.get("content").cloned().unwrap_or(Value::Null),
+        "source_marker": body.get("source_marker").cloned().unwrap_or(Value::Null),
+        "content_hash": "a".repeat(64),
+        "state": "suggested",
+        "request_id": request_id,
+        "version": 1,
+        "created_at": "2026-12-30T00:00:00Z",
+        "updated_at": "2026-12-30T00:00:00Z"
+    });
+    state.create_requests.insert(request_id, proposal_id);
+    state.proposals.insert(proposal_id, proposal.clone());
+    mock_memory_proposal_response(&proposal)
+}
+
+async fn mock_memory_proposal_list(
+    State(state): State<Arc<Mutex<MockMemoryProposalState>>>,
+    Path(project_id): Path<Uuid>,
+    headers: HeaderMap,
+    Query(filters): Query<HashMap<String, String>>,
+) -> (StatusCode, Json<Value>) {
+    if !mock_memory_proposal_authorized(&headers) {
+        return mock_memory_proposal_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let state = state.lock().unwrap();
+    if project_id != state.project_id {
+        return mock_memory_proposal_error(StatusCode::CONFLICT, "project scope conflict");
+    }
+    let matches_filter = |proposal: &Value, field: &str| {
+        filters
+            .get(field)
+            .is_none_or(|expected| proposal.get(field).and_then(Value::as_str) == Some(expected))
+    };
+    let proposals = state
+        .proposals
+        .values()
+        .filter(|proposal| {
+            matches_filter(proposal, "bot_id")
+                && matches_filter(proposal, "task_id")
+                && matches_filter(proposal, "run_id")
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    (
+        StatusCode::OK,
+        Json(json!({"protocol": 1, "project_id": project_id, "proposals": proposals})),
+    )
+}
+
+async fn mock_memory_proposal_show(
+    State(state): State<Arc<Mutex<MockMemoryProposalState>>>,
+    Path(proposal_id): Path<Uuid>,
+    headers: HeaderMap,
+    Query(filters): Query<HashMap<String, String>>,
+) -> (StatusCode, Json<Value>) {
+    if !mock_memory_proposal_authorized(&headers) {
+        return mock_memory_proposal_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let state = state.lock().unwrap();
+    if filters
+        .get("project_id")
+        .is_some_and(|project| project != &state.project_id.to_string())
+    {
+        return mock_memory_proposal_error(StatusCode::CONFLICT, "project scope conflict");
+    }
+    state
+        .proposals
+        .get(&proposal_id)
+        .map(mock_memory_proposal_response)
+        .unwrap_or_else(|| mock_memory_proposal_error(StatusCode::NOT_FOUND, "not found"))
+}
+
+async fn mock_memory_proposal_transition(
+    action: &str,
+    state: Arc<Mutex<MockMemoryProposalState>>,
+    proposal_id: Uuid,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    if !mock_memory_proposal_authorized(&headers) {
+        return mock_memory_proposal_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let mut state = state.lock().unwrap();
+    if body
+        .get("project_id")
+        .and_then(Value::as_str)
+        .is_some_and(|project| project != state.project_id.to_string())
+    {
+        return mock_memory_proposal_error(StatusCode::CONFLICT, "project scope conflict");
+    }
+    let request_id = body
+        .get("request_id")
+        .and_then(Value::as_str)
+        .and_then(|value| Uuid::parse_str(value).ok());
+    let Some(request_id) = request_id else {
+        return mock_memory_proposal_error(StatusCode::BAD_REQUEST, "invalid request");
+    };
+    if let Some((existing_id, existing_action, proposal)) =
+        state.transition_requests.get(&request_id)
+    {
+        if *existing_id == proposal_id && existing_action == action {
+            return mock_memory_proposal_response(proposal);
+        }
+        return mock_memory_proposal_error(StatusCode::CONFLICT, "request scope conflict");
+    }
+    let expected = body.get("expected_version").and_then(Value::as_i64);
+    let Some(proposal) = state.proposals.get(&proposal_id).cloned() else {
+        return mock_memory_proposal_error(StatusCode::NOT_FOUND, "not found");
+    };
+    if expected != proposal.get("version").and_then(Value::as_i64) {
+        return mock_memory_proposal_error(StatusCode::CONFLICT, "version conflict");
+    }
+    if proposal["state"] != "suggested" {
+        return mock_memory_proposal_error(StatusCode::CONFLICT, "invalid transition");
+    }
+    let mut updated = proposal;
+    updated["state"] = Value::String(match action {
+        "accept" => "accepted".to_string(),
+        "reject" => "rejected".to_string(),
+        "supersede" => "superseded".to_string(),
+        _ => return mock_memory_proposal_error(StatusCode::BAD_REQUEST, "invalid transition"),
+    });
+    updated["version"] = Value::from(updated["version"].as_i64().unwrap() + 1);
+    state.proposals.insert(proposal_id, updated.clone());
+    state.transition_requests.insert(
+        request_id,
+        (proposal_id, action.to_string(), updated.clone()),
+    );
+    mock_memory_proposal_response(&updated)
+}
+
+async fn mock_memory_proposal_accept(
+    State(state): State<Arc<Mutex<MockMemoryProposalState>>>,
+    Path(proposal_id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    mock_memory_proposal_transition("accept", state, proposal_id, headers, Json(body)).await
+}
+
+async fn mock_memory_proposal_reject(
+    State(state): State<Arc<Mutex<MockMemoryProposalState>>>,
+    Path(proposal_id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    mock_memory_proposal_transition("reject", state, proposal_id, headers, Json(body)).await
+}
+
+async fn mock_memory_proposal_supersede(
+    State(state): State<Arc<Mutex<MockMemoryProposalState>>>,
+    Path(proposal_id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    mock_memory_proposal_transition("supersede", state, proposal_id, headers, Json(body)).await
+}
+
+#[tokio::test]
+async fn remote_memory_proposal_cli_is_scoped_idempotent_versioned_and_redacted() {
+    let project_id = Uuid::from_u128(0x101);
+    let other_project_id = Uuid::from_u128(0x102);
+    let bot_id = Uuid::from_u128(0x201);
+    let task_id = Uuid::from_u128(0x301);
+    let run_id = Uuid::from_u128(0x401);
+    let mock_state = Arc::new(Mutex::new(MockMemoryProposalState {
+        project_id,
+        bot_id,
+        task_id,
+        run_id,
+        next_id: 0x501,
+        proposals: HashMap::new(),
+        create_requests: HashMap::new(),
+        transition_requests: HashMap::new(),
+    }));
+    let app = Router::new()
+        .route(
+            "/api/v1/projects/{project_id}/memory-proposals",
+            get(mock_memory_proposal_list).post(mock_memory_proposal_create),
+        )
+        .route(
+            "/api/v1/memory-proposals/{proposal_id}",
+            get(mock_memory_proposal_show),
+        )
+        .route(
+            "/api/v1/memory-proposals/{proposal_id}/accept",
+            post(mock_memory_proposal_accept),
+        )
+        .route(
+            "/api/v1/memory-proposals/{proposal_id}/reject",
+            post(mock_memory_proposal_reject),
+        )
+        .route(
+            "/api/v1/memory-proposals/{proposal_id}/supersede",
+            post(mock_memory_proposal_supersede),
+        )
+        .with_state(mock_state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let config_dir = temp();
+    let data_dir = temp();
+    HostStore::new(&config_dir)
+        .add(HostEntry {
+            name: "memory-proposal-host".into(),
+            url: format!("http://{address}"),
+            host_id: Some(Uuid::from_u128(0x601).to_string()),
+            client_id: Some(Uuid::from_u128(0x602).to_string()),
+            default_labels: Vec::new(),
+            credential_ref: Some("memory-proposal-token".into()),
+        })
+        .unwrap();
+    SecretStore::new(&data_dir)
+        .set("memory-proposal-token", "TOKEN_DO_NOT_LEAK")
+        .unwrap();
+
+    let request_id = Uuid::from_u128(0x701);
+    let created = remote_memory_proposal_create_output(
+        "memory-proposal-host",
+        project_id,
+        bot_id,
+        Some(task_id),
+        Some(run_id),
+        "DO_NOT_LEAK_SUMMARY".into(),
+        "DO_NOT_LEAK_CONTENT".into(),
+        Some(10),
+        Some(20),
+        Some("/private/source/path".into()),
+        request_id,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    let serialized = created.to_string();
+    assert!(!serialized.contains("DO_NOT_LEAK_SUMMARY"));
+    assert!(!serialized.contains("DO_NOT_LEAK_CONTENT"));
+    assert!(!serialized.contains("/private/source/path"));
+    assert!(!serialized.contains("TOKEN_DO_NOT_LEAK"));
+    assert!(created["proposal"].get("summary").is_none());
+    assert!(created["proposal"].get("content").is_none());
+
+    let duplicate = remote_memory_proposal_create_output(
+        "memory-proposal-host",
+        project_id,
+        bot_id,
+        Some(task_id),
+        Some(run_id),
+        "different summary is not returned".into(),
+        "different body is not returned".into(),
+        None,
+        None,
+        None,
+        request_id,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(duplicate["proposal"]["id"], created["proposal"]["id"]);
+    assert!(remote_memory_proposal_create_output(
+        "memory-proposal-host",
+        project_id,
+        bot_id,
+        None,
+        Some(run_id),
+        "scope conflict".into(),
+        "scope conflict".into(),
+        None,
+        None,
+        None,
+        request_id,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .is_err());
+
+    let listed = remote_memory_proposal_list_output(
+        "memory-proposal-host",
+        project_id,
+        Some(bot_id),
+        Some(task_id),
+        Some(run_id),
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed["proposals"].as_array().unwrap().len(), 1);
+    assert!(!listed.to_string().contains("DO_NOT_LEAK_CONTENT"));
+    assert!(remote_memory_proposal_list_output(
+        "memory-proposal-host",
+        other_project_id,
+        None,
+        None,
+        None,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .is_err());
+
+    let proposal_id = Uuid::parse_str(created["proposal"]["id"].as_str().unwrap()).unwrap();
+    assert!(remote_memory_proposal_show_output(
+        "memory-proposal-host",
+        proposal_id,
+        Some(other_project_id),
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .is_err());
+    assert!(remote_memory_proposal_accept_output(
+        "memory-proposal-host",
+        proposal_id,
+        Some(project_id),
+        99,
+        Uuid::from_u128(0x702),
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .is_err());
+
+    let transition_request_id = Uuid::from_u128(0x703);
+    let accepted = remote_memory_proposal_accept_output(
+        "memory-proposal-host",
+        proposal_id,
+        Some(project_id),
+        1,
+        transition_request_id,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(accepted["proposal"]["state"], "accepted");
+    assert_eq!(accepted["proposal"]["version"], 2);
+    let retried = remote_memory_proposal_accept_output(
+        "memory-proposal-host",
+        proposal_id,
+        Some(project_id),
+        1,
+        transition_request_id,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(retried, accepted);
+
+    server.abort();
+    fs::remove_dir_all(config_dir).unwrap();
+    fs::remove_dir_all(data_dir).unwrap();
 }
 
 #[tokio::test]

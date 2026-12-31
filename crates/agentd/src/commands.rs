@@ -2,7 +2,7 @@ use crate::{
     cli::{
         ConfigCommand, DecisionStatusArg, DeliveryStatusArg, HostsCommand, McpConfigFormat,
         McpRole, MergePolicyArg, OutboxStatusArg, PairCommand, RemoteCommand,
-        RemoteDecisionCommand, RemoteDeliveryCommand, SecretsCommand,
+        RemoteDecisionCommand, RemoteDeliveryCommand, RemoteMemoryProposalCommand, SecretsCommand,
     },
     config_sync::{self, SyncSummary},
     doctor,
@@ -735,6 +735,90 @@ fn remote_client_for_alias(
         token,
     )
     .map_err(|_| anyhow!("host metadata is invalid"))
+}
+
+/// Return the validated base URL and bearer token for a configured Host.
+///
+/// `agentd-remote` intentionally keeps its HTTP transport private.  The
+/// proposal API was added after that crate's public surface, so the CLI uses
+/// these fixed JSON endpoints directly while retaining the same host config
+/// and secret validation as `RemoteClient`.
+fn remote_http_context(
+    alias: &str,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<(reqwest::Url, String)> {
+    let client = remote_client_for_alias(alias, config_dir.clone(), data_dir.clone(), false)?;
+    let host_store = HostStore::new(config_dir.unwrap_or_else(paths::default_config_dir));
+    let entry = host_store
+        .list()?
+        .into_iter()
+        .find(|entry| entry.name == alias)
+        .ok_or_else(|| anyhow!("host alias not found"))?;
+    let credential_ref = entry
+        .credential_ref
+        .ok_or_else(|| anyhow!("host has no credential reference"))?;
+    let token = SecretStore::new(data_dir.unwrap_or_else(paths::default_data_dir))
+        .read(&credential_ref)
+        .map_err(|_| anyhow!("host credential could not be read"))?;
+    Ok((client.base_url().clone(), token))
+}
+
+async fn remote_memory_proposal_request_raw(
+    alias: &str,
+    path: &str,
+    query: &[(&str, String)],
+    body: Option<serde_json::Value>,
+    operation: &str,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<(reqwest::StatusCode, serde_json::Value)> {
+    let (base_url, token) = remote_http_context(alias, config_dir, data_dir)?;
+    let mut url = api_url(base_url, &format!("/api/v1{path}"));
+    if !query.is_empty() {
+        let mut pairs = url.query_pairs_mut();
+        for (name, value) in query {
+            pairs.append_pair(name, value);
+        }
+    }
+    let client = http_client()?;
+    let request = match body {
+        Some(body) => client.post(url).json(&body),
+        None => client.get(url),
+    };
+    let response = request
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|_| anyhow!("remote {operation} request failed"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Ok((status, serde_json::Value::Null));
+    }
+    let value = response
+        .json::<serde_json::Value>()
+        .await
+        .map_err(|_| anyhow!("remote {operation} response was invalid"))?;
+    Ok((status, value))
+}
+
+async fn remote_memory_proposal_request(
+    alias: &str,
+    path: &str,
+    query: &[(&str, String)],
+    body: Option<serde_json::Value>,
+    operation: &str,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    let (status, value) = remote_memory_proposal_request_raw(
+        alias, path, query, body, operation, config_dir, data_dir,
+    )
+    .await?;
+    if !status.is_success() {
+        return Err(anyhow!("remote {operation} request failed"));
+    }
+    Ok(value)
 }
 
 pub(crate) async fn remote_connect_output(
@@ -1867,6 +1951,543 @@ pub async fn run_remote_outbox(
                 "  {id} {kind} {entity_kind}:{entity_id} status={effect_status} attempts={attempts}"
             );
         }
+    }
+    Ok(())
+}
+
+fn sanitized_memory_proposal(
+    value: &serde_json::Value,
+    expected_project_id: Option<uuid::Uuid>,
+    expected_proposal_id: Option<uuid::Uuid>,
+) -> Result<serde_json::Value> {
+    let operation = "memory proposal";
+    let object = value
+        .as_object()
+        .ok_or_else(|| anyhow!("remote {operation} response was invalid"))?;
+    let id = sanitize_uuid_field(object, "id", operation)?;
+    if expected_proposal_id
+        .is_some_and(|expected| id.as_str() != Some(expected.to_string().as_str()))
+    {
+        return Err(anyhow!("remote {operation} response was invalid"));
+    }
+    let project_id = sanitize_uuid_field(object, "project_id", operation)?;
+    if expected_project_id
+        .is_some_and(|expected| project_id.as_str() != Some(expected.to_string().as_str()))
+    {
+        return Err(anyhow!("remote {operation} response was invalid"));
+    }
+    let state = sanitize_string_field(object, "state", operation)?;
+    if !matches!(
+        state.as_str(),
+        Some("suggested" | "accepted" | "rejected" | "superseded")
+    ) {
+        return Err(anyhow!("remote {operation} response was invalid"));
+    }
+    let mut output = serde_json::Map::new();
+    output.insert("id".to_string(), id);
+    output.insert("project_id".to_string(), project_id);
+    output.insert(
+        "bot_id".to_string(),
+        sanitize_uuid_field(object, "bot_id", operation)?,
+    );
+    output.insert(
+        "task_id".to_string(),
+        sanitize_optional_uuid_field(object, "task_id", operation)?,
+    );
+    output.insert(
+        "run_id".to_string(),
+        sanitize_optional_uuid_field(object, "run_id", operation)?,
+    );
+    output.insert("state".to_string(), state);
+    output.insert(
+        "content_hash".to_string(),
+        sanitize_string_field(object, "content_hash", operation)?,
+    );
+    output.insert(
+        "request_id".to_string(),
+        sanitize_string_field(object, "request_id", operation)?,
+    );
+    output.insert(
+        "version".to_string(),
+        sanitize_i64_field(object, "version", operation)?,
+    );
+    output.insert(
+        "created_at".to_string(),
+        sanitize_string_field(object, "created_at", operation)?,
+    );
+    output.insert(
+        "updated_at".to_string(),
+        sanitize_string_field(object, "updated_at", operation)?,
+    );
+    Ok(serde_json::Value::Object(output))
+}
+
+fn sanitized_memory_proposal_response(
+    response: serde_json::Value,
+    expected_project_id: Option<uuid::Uuid>,
+    expected_proposal_id: Option<uuid::Uuid>,
+) -> Result<serde_json::Value> {
+    require_lifecycle_protocol(&response, "memory proposal")?;
+    let proposal = response
+        .get("proposal")
+        .ok_or_else(|| anyhow!("remote memory proposal response was invalid"))?;
+    Ok(serde_json::json!({
+        "protocol": REMOTE_PROTOCOL_VERSION,
+        "proposal": sanitized_memory_proposal(proposal, expected_project_id, expected_proposal_id)?,
+    }))
+}
+
+fn sanitized_memory_proposal_list_response(
+    response: serde_json::Value,
+    project_id: uuid::Uuid,
+) -> Result<serde_json::Value> {
+    require_lifecycle_protocol(&response, "memory proposal list")?;
+    let returned_project_id = response
+        .get("project_id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow!("remote memory proposal list response was invalid"))?;
+    if returned_project_id != project_id.to_string() {
+        return Err(anyhow!("remote memory proposal list response was invalid"));
+    }
+    let proposals = response
+        .get("proposals")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow!("remote memory proposal list response was invalid"))?
+        .iter()
+        .map(|proposal| sanitized_memory_proposal(proposal, Some(project_id), None))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(serde_json::json!({
+        "protocol": REMOTE_PROTOCOL_VERSION,
+        "project_id": project_id,
+        "proposals": proposals,
+    }))
+}
+
+fn print_memory_proposal(proposal: &serde_json::Value) -> Result<()> {
+    println!("proposal_id: {}", proposal["id"]);
+    println!("project_id: {}", proposal["project_id"]);
+    println!("bot_id: {}", proposal["bot_id"]);
+    println!("task_id: {}", proposal["task_id"]);
+    println!("run_id: {}", proposal["run_id"]);
+    println!("state: {}", proposal["state"]);
+    println!("content_hash: {}", proposal["content_hash"]);
+    println!("request_id: {}", proposal["request_id"]);
+    println!("version: {}", proposal["version"]);
+    println!("created_at: {}", proposal["created_at"]);
+    println!("updated_at: {}", proposal["updated_at"]);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn remote_memory_proposal_list_output(
+    alias: &str,
+    project_id: uuid::Uuid,
+    bot_id: Option<uuid::Uuid>,
+    task_id: Option<uuid::Uuid>,
+    run_id: Option<uuid::Uuid>,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    let mut query = Vec::new();
+    if let Some(bot_id) = bot_id {
+        query.push(("bot_id", bot_id.to_string()));
+    }
+    if let Some(task_id) = task_id {
+        query.push(("task_id", task_id.to_string()));
+    }
+    if let Some(run_id) = run_id {
+        query.push(("run_id", run_id.to_string()));
+    }
+    let response = remote_memory_proposal_request(
+        alias,
+        &format!("/projects/{project_id}/memory-proposals"),
+        &query,
+        None,
+        "memory proposal list",
+        config_dir,
+        data_dir,
+    )
+    .await?;
+    sanitized_memory_proposal_list_response(response, project_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn remote_memory_proposal_create_output(
+    alias: &str,
+    project_id: uuid::Uuid,
+    bot_id: uuid::Uuid,
+    task_id: Option<uuid::Uuid>,
+    run_id: Option<uuid::Uuid>,
+    summary: String,
+    content: String,
+    source_start: Option<i64>,
+    source_end: Option<i64>,
+    source_marker: Option<String>,
+    request_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    if summary.trim().is_empty() {
+        return Err(anyhow!("memory proposal summary is required"));
+    }
+    if content.trim().is_empty() {
+        return Err(anyhow!("memory proposal content is required"));
+    }
+    if source_start
+        .zip(source_end)
+        .is_some_and(|(start, end)| start > end)
+    {
+        return Err(anyhow!("memory proposal source range is invalid"));
+    }
+    let response = remote_memory_proposal_request(
+        alias,
+        &format!("/projects/{project_id}/memory-proposals"),
+        &[],
+        Some(serde_json::json!({
+            "protocol": REMOTE_PROTOCOL_VERSION,
+            "request_id": request_id,
+            "bot_id": bot_id,
+            "task_id": task_id,
+            "run_id": run_id,
+            "summary": summary,
+            "content": content,
+            "source_start": source_start,
+            "source_end": source_end,
+            "source_marker": source_marker,
+        })),
+        "memory proposal create",
+        config_dir,
+        data_dir,
+    )
+    .await?;
+    sanitized_memory_proposal_response(response, Some(project_id), None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn remote_memory_proposal_show_output(
+    alias: &str,
+    proposal_id: uuid::Uuid,
+    project_id: Option<uuid::Uuid>,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    let query = project_id
+        .map(|project_id| vec![("project_id", project_id.to_string())])
+        .unwrap_or_default();
+    let response = remote_memory_proposal_request(
+        alias,
+        &format!("/memory-proposals/{proposal_id}"),
+        &query,
+        None,
+        "memory proposal show",
+        config_dir,
+        data_dir,
+    )
+    .await?;
+    sanitized_memory_proposal_response(response, project_id, Some(proposal_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn remote_memory_proposal_transition_output(
+    alias: &str,
+    proposal_id: uuid::Uuid,
+    project_id: Option<uuid::Uuid>,
+    expected_version: i64,
+    request_id: uuid::Uuid,
+    action: &str,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    if !matches!(action, "accept" | "reject" | "supersede") {
+        return Err(anyhow!("unsupported memory proposal transition"));
+    }
+    let body = serde_json::json!({
+        "protocol": REMOTE_PROTOCOL_VERSION,
+        "request_id": request_id,
+        "expected_version": expected_version,
+        "project_id": project_id,
+    });
+    let (status, mut response) = remote_memory_proposal_request_raw(
+        alias,
+        &format!("/memory-proposals/{proposal_id}/{action}"),
+        &[],
+        Some(body.clone()),
+        &format!("memory proposal {action}"),
+        config_dir.clone(),
+        data_dir.clone(),
+    )
+    .await?;
+    if status == reqwest::StatusCode::NOT_FOUND {
+        let mut transition_body = body;
+        transition_body["state"] = serde_json::Value::String(match action {
+            "accept" => "accepted".to_string(),
+            "reject" => "rejected".to_string(),
+            "supersede" => "superseded".to_string(),
+            _ => unreachable!("action was checked above"),
+        });
+        let (fallback_status, fallback_response) = remote_memory_proposal_request_raw(
+            alias,
+            &format!("/memory-proposals/{proposal_id}/transition"),
+            &[],
+            Some(transition_body),
+            &format!("memory proposal {action}"),
+            config_dir,
+            data_dir,
+        )
+        .await?;
+        if !fallback_status.is_success() {
+            return Err(anyhow!("remote memory proposal {action} request failed"));
+        }
+        response = fallback_response;
+    } else if !status.is_success() {
+        return Err(anyhow!("remote memory proposal {action} request failed"));
+    }
+    sanitized_memory_proposal_response(response, project_id, Some(proposal_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn remote_memory_proposal_accept_output(
+    alias: &str,
+    proposal_id: uuid::Uuid,
+    project_id: Option<uuid::Uuid>,
+    expected_version: i64,
+    request_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    remote_memory_proposal_transition_output(
+        alias,
+        proposal_id,
+        project_id,
+        expected_version,
+        request_id,
+        "accept",
+        config_dir,
+        data_dir,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn remote_memory_proposal_reject_output(
+    alias: &str,
+    proposal_id: uuid::Uuid,
+    project_id: Option<uuid::Uuid>,
+    expected_version: i64,
+    request_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    remote_memory_proposal_transition_output(
+        alias,
+        proposal_id,
+        project_id,
+        expected_version,
+        request_id,
+        "reject",
+        config_dir,
+        data_dir,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn remote_memory_proposal_supersede_output(
+    alias: &str,
+    proposal_id: uuid::Uuid,
+    project_id: Option<uuid::Uuid>,
+    expected_version: i64,
+    request_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    remote_memory_proposal_transition_output(
+        alias,
+        proposal_id,
+        project_id,
+        expected_version,
+        request_id,
+        "supersede",
+        config_dir,
+        data_dir,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_remote_memory_proposal_list(
+    alias: String,
+    project_id: uuid::Uuid,
+    bot_id: Option<uuid::Uuid>,
+    task_id: Option<uuid::Uuid>,
+    run_id: Option<uuid::Uuid>,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output = remote_memory_proposal_list_output(
+        &alias, project_id, bot_id, task_id, run_id, config_dir, data_dir,
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        let proposals = output["proposals"]
+            .as_array()
+            .ok_or_else(|| anyhow!("remote memory proposal list response was invalid"))?;
+        println!("project_id: {project_id}");
+        println!("proposals: {}", proposals.len());
+        for proposal in proposals {
+            print_memory_proposal(proposal)?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_remote_memory_proposal_create(
+    alias: String,
+    project_id: uuid::Uuid,
+    bot_id: uuid::Uuid,
+    task_id: Option<uuid::Uuid>,
+    run_id: Option<uuid::Uuid>,
+    summary: String,
+    content: String,
+    source_start: Option<i64>,
+    source_end: Option<i64>,
+    source_marker: Option<String>,
+    request_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output = remote_memory_proposal_create_output(
+        &alias,
+        project_id,
+        bot_id,
+        task_id,
+        run_id,
+        summary,
+        content,
+        source_start,
+        source_end,
+        source_marker,
+        request_id,
+        config_dir,
+        data_dir,
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        print_memory_proposal(&output["proposal"])?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_remote_memory_proposal_show(
+    alias: String,
+    proposal_id: uuid::Uuid,
+    project_id: Option<uuid::Uuid>,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output =
+        remote_memory_proposal_show_output(&alias, proposal_id, project_id, config_dir, data_dir)
+            .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        print_memory_proposal(&output["proposal"])?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_remote_memory_proposal_accept(
+    alias: String,
+    proposal_id: uuid::Uuid,
+    project_id: Option<uuid::Uuid>,
+    expected_version: i64,
+    request_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output = remote_memory_proposal_accept_output(
+        &alias,
+        proposal_id,
+        project_id,
+        expected_version,
+        request_id,
+        config_dir,
+        data_dir,
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        print_memory_proposal(&output["proposal"])?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_remote_memory_proposal_reject(
+    alias: String,
+    proposal_id: uuid::Uuid,
+    project_id: Option<uuid::Uuid>,
+    expected_version: i64,
+    request_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output = remote_memory_proposal_reject_output(
+        &alias,
+        proposal_id,
+        project_id,
+        expected_version,
+        request_id,
+        config_dir,
+        data_dir,
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        print_memory_proposal(&output["proposal"])?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_remote_memory_proposal_supersede(
+    alias: String,
+    proposal_id: uuid::Uuid,
+    project_id: Option<uuid::Uuid>,
+    expected_version: i64,
+    request_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output = remote_memory_proposal_supersede_output(
+        &alias,
+        proposal_id,
+        project_id,
+        expected_version,
+        request_id,
+        config_dir,
+        data_dir,
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        print_memory_proposal(&output["proposal"])?;
     }
     Ok(())
 }
@@ -3245,6 +3866,141 @@ pub async fn dispatch(command: crate::cli::Command) -> Result<()> {
                         decision_id,
                         expected_version,
                         actor_id,
+                        request_id,
+                        config_dir,
+                        data_dir,
+                        json,
+                    )
+                    .await
+                }
+            },
+            RemoteCommand::MemoryProposal { command } => match command {
+                RemoteMemoryProposalCommand::List {
+                    host_alias,
+                    project_id,
+                    bot_id,
+                    task_id,
+                    run_id,
+                    config_dir,
+                    data_dir,
+                    json,
+                } => {
+                    run_remote_memory_proposal_list(
+                        host_alias, project_id, bot_id, task_id, run_id, config_dir, data_dir, json,
+                    )
+                    .await
+                }
+                RemoteMemoryProposalCommand::Create {
+                    host_alias,
+                    project_id,
+                    bot_id,
+                    task_id,
+                    run_id,
+                    summary,
+                    content,
+                    source_start,
+                    source_end,
+                    source_marker,
+                    request_id,
+                    config_dir,
+                    data_dir,
+                    json,
+                } => {
+                    run_remote_memory_proposal_create(
+                        host_alias,
+                        project_id,
+                        bot_id,
+                        task_id,
+                        run_id,
+                        summary,
+                        content,
+                        source_start,
+                        source_end,
+                        source_marker,
+                        request_id,
+                        config_dir,
+                        data_dir,
+                        json,
+                    )
+                    .await
+                }
+                RemoteMemoryProposalCommand::Show {
+                    host_alias,
+                    proposal_id,
+                    project_id,
+                    config_dir,
+                    data_dir,
+                    json,
+                } => {
+                    run_remote_memory_proposal_show(
+                        host_alias,
+                        proposal_id,
+                        project_id,
+                        config_dir,
+                        data_dir,
+                        json,
+                    )
+                    .await
+                }
+                RemoteMemoryProposalCommand::Accept {
+                    host_alias,
+                    proposal_id,
+                    project_id,
+                    expected_version,
+                    request_id,
+                    config_dir,
+                    data_dir,
+                    json,
+                } => {
+                    run_remote_memory_proposal_accept(
+                        host_alias,
+                        proposal_id,
+                        project_id,
+                        expected_version,
+                        request_id,
+                        config_dir,
+                        data_dir,
+                        json,
+                    )
+                    .await
+                }
+                RemoteMemoryProposalCommand::Reject {
+                    host_alias,
+                    proposal_id,
+                    project_id,
+                    expected_version,
+                    request_id,
+                    config_dir,
+                    data_dir,
+                    json,
+                } => {
+                    run_remote_memory_proposal_reject(
+                        host_alias,
+                        proposal_id,
+                        project_id,
+                        expected_version,
+                        request_id,
+                        config_dir,
+                        data_dir,
+                        json,
+                    )
+                    .await
+                }
+                RemoteMemoryProposalCommand::Supersede {
+                    host_alias,
+                    proposal_id,
+                    project_id,
+                    expected_version,
+                    request_id,
+                    config_dir,
+                    data_dir,
+                    json,
+                } => {
+                    run_remote_memory_proposal_supersede(
+                        host_alias,
+                        proposal_id,
+                        project_id,
+                        expected_version,
                         request_id,
                         config_dir,
                         data_dir,

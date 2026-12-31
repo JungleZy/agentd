@@ -492,6 +492,10 @@ pub(crate) enum RemoteCommand {
         #[command(subcommand)]
         command: RemoteDecisionCommand,
     },
+    MemoryProposal {
+        #[command(subcommand)]
+        command: RemoteMemoryProposalCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -705,6 +709,141 @@ pub(crate) enum RemoteDecisionCommand {
         decision_id: Uuid,
         #[arg(long, required = true)]
         actor_id: Uuid,
+        #[arg(long, required = true)]
+        expected_version: i64,
+        /// Caller-supplied idempotency key.
+        #[arg(long, required = true)]
+        request_id: Uuid,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Remote memory proposal lifecycle operations.
+///
+/// Proposal content is accepted by `create` so a caller can submit a
+/// suggestion, but it is deliberately never rendered by the CLI.  All other
+/// commands operate on the stable proposal ID and optimistic version.
+#[derive(Debug, Subcommand)]
+pub(crate) enum RemoteMemoryProposalCommand {
+    List {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        project_id: Uuid,
+        #[arg(long)]
+        bot_id: Option<Uuid>,
+        #[arg(long)]
+        task_id: Option<Uuid>,
+        #[arg(long)]
+        run_id: Option<Uuid>,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Create {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        project_id: Uuid,
+        #[arg(long)]
+        bot_id: Uuid,
+        #[arg(long)]
+        task_id: Option<Uuid>,
+        #[arg(long)]
+        run_id: Option<Uuid>,
+        /// Short description sent to the Host. It is never printed by this CLI.
+        #[arg(long, required = true)]
+        summary: String,
+        /// Proposal body sent to the Host. It is never printed by this CLI.
+        #[arg(long, required = true)]
+        content: String,
+        #[arg(long)]
+        source_start: Option<i64>,
+        #[arg(long)]
+        source_end: Option<i64>,
+        #[arg(long)]
+        source_marker: Option<String>,
+        /// Caller-supplied idempotency key.
+        #[arg(long, required = true)]
+        request_id: Uuid,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Show {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        proposal_id: Uuid,
+        /// Optional scope assertion. A mismatched project is rejected.
+        #[arg(long)]
+        project_id: Option<Uuid>,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Accept {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        proposal_id: Uuid,
+        /// Optional scope assertion. A mismatched project is rejected.
+        #[arg(long)]
+        project_id: Option<Uuid>,
+        #[arg(long, required = true)]
+        expected_version: i64,
+        /// Caller-supplied idempotency key.
+        #[arg(long, required = true)]
+        request_id: Uuid,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Reject {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        proposal_id: Uuid,
+        /// Optional scope assertion. A mismatched project is rejected.
+        #[arg(long)]
+        project_id: Option<Uuid>,
+        #[arg(long, required = true)]
+        expected_version: i64,
+        /// Caller-supplied idempotency key.
+        #[arg(long, required = true)]
+        request_id: Uuid,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Supersede {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        proposal_id: Uuid,
+        /// Optional scope assertion. A mismatched project is rejected.
+        #[arg(long)]
+        project_id: Option<Uuid>,
         #[arg(long, required = true)]
         expected_version: i64,
         /// Caller-supplied idempotency key.

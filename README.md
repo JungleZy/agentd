@@ -134,6 +134,12 @@ agentd-x86_64-pc-windows-msvc.exe.sha256
 | `agentd remote decision answer HOST_ALIAS --decision-id UUID --answer VALUE --actor-id UUID --expected-version N --request-id UUID [--json]` | 使用 actor ID、caller request ID 和 expected version 回答决定。输出不包含问题、选项或回答文本。 |
 | `agentd remote decision cancel HOST_ALIAS --decision-id UUID --actor-id UUID --expected-version N --request-id UUID [--json]` | 使用 actor ID、caller request ID 和 expected version 取消决定。 |
 | `agentd remote decision expire HOST_ALIAS --decision-id UUID --actor-id UUID --expected-version N --request-id UUID [--json]` | 使用 actor ID、caller request ID 和 expected version 使决定过期。 |
+| `agentd remote memory-proposal list HOST_ALIAS --project-id UUID [--bot-id UUID] [--task-id UUID] [--run-id UUID] [--json]` | 列出项目范围内的 Memory proposal，只输出 ID、归属 ID、状态、哈希、request ID 和版本等安全元数据。 |
+| `agentd remote memory-proposal create HOST_ALIAS --project-id UUID --bot-id UUID --summary TEXT --content TEXT --request-id UUID [--task-id UUID] [--run-id UUID] [--json]` | 创建带 caller request ID 的 Memory proposal。内容和 source marker 只发送到 Host，不会由 CLI 输出。 |
+| `agentd remote memory-proposal show HOST_ALIAS --proposal-id UUID [--project-id UUID] [--json]` | 查看单个 Memory proposal 的脱敏元数据，可用 project ID 断言范围。 |
+| `agentd remote memory-proposal accept HOST_ALIAS --proposal-id UUID --expected-version N --request-id UUID [--project-id UUID] [--json]` | 使用 expected version 和 caller request ID 接受 proposal，Host 原子写入 Bot Memory。 |
+| `agentd remote memory-proposal reject HOST_ALIAS --proposal-id UUID --expected-version N --request-id UUID [--project-id UUID] [--json]` | 使用 expected version 和 caller request ID 拒绝 proposal。 |
+| `agentd remote memory-proposal supersede HOST_ALIAS --proposal-id UUID --expected-version N --request-id UUID [--project-id UUID] [--json]` | 使用 expected version 和 caller request ID 将 proposal 标记为 superseded。 |
 | `agentd remote schedule-provision HOST_ALIAS --project-id UUID --coordinator-bot-id UUID [--base-branch BRANCH] [--no-worktree] [--config-dir DIR] [--data-dir DIR] [--json]` | 在远程 Host 调度任务，并按需自动创建和绑定托管 Worktree。 |
 | `agentd remote bot-soul HOST_ALIAS --bot-id UUID [--set-file PATH --expected-version N] [--config-dir DIR] [--data-dir DIR] [--json]` | 读取远程 Bot Soul 和版本，或从常规文件安全更新 Soul。符号链接会被拒绝。 |
 | `agentd remote bot-memory HOST_ALIAS --bot-id UUID [--append-fact TEXT --expected-version N]` / `[--search QUERY --limit N]` | 读取主 Memory，追加带版本检查的事实，或显示有界搜索命中。 |
@@ -189,6 +195,19 @@ agentd remote decision cancel build-host --decision-id DECISION_UUID \
   --actor-id CLIENT_UUID --expected-version 1 --request-id REQUEST_UUID
 agentd remote decision expire build-host --decision-id DECISION_UUID \
   --actor-id CLIENT_UUID --expected-version 1 --request-id REQUEST_UUID
+agentd remote memory-proposal list build-host --project-id PROJECT_UUID --bot-id BOT_UUID
+agentd remote memory-proposal create build-host --project-id PROJECT_UUID \
+  --bot-id BOT_UUID --task-id TASK_UUID --run-id RUN_UUID \
+  --summary "candidate fact" --content "private proposal body" \
+  --request-id REQUEST_UUID
+agentd remote memory-proposal show build-host --proposal-id PROPOSAL_UUID \
+  --project-id PROJECT_UUID
+agentd remote memory-proposal accept build-host --proposal-id PROPOSAL_UUID \
+  --project-id PROJECT_UUID --expected-version 1 --request-id REQUEST_UUID
+agentd remote memory-proposal reject build-host --proposal-id PROPOSAL_UUID \
+  --expected-version 1 --request-id REQUEST_UUID
+agentd remote memory-proposal supersede build-host --proposal-id PROPOSAL_UUID \
+  --expected-version 1 --request-id REQUEST_UUID
 agentd remote schedule-provision build-host \
   --project-id PROJECT_UUID --coordinator-bot-id COORDINATOR_BOT_UUID \
   --base-branch main
