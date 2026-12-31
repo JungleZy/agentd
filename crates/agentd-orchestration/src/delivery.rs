@@ -1,3 +1,4 @@
+use crate::mentions::BotMention;
 use agentd_domain::{BotId, BotRun, MessageId, ProjectId, RunStatus, TaskId};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -24,6 +25,96 @@ pub type MentionDeliveryPolicy = WakePolicy;
 pub type DeliveryPolicy = WakePolicy;
 pub type DeliveryWakePolicy = WakePolicy;
 pub type DispatchWakePolicy = WakePolicy;
+
+/// A mention target supplied to the pure delivery planner. Unknown mentions
+/// are retained explicitly so callers can explain why no dispatch occurred.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum MessageMentionTarget {
+    Resolved(BotMention),
+    Unknown { syntax: String, ordinal: usize },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlannedDelivery {
+    pub ordinal: usize,
+    pub target: MessageMentionTarget,
+    pub input: Option<DispatchInput>,
+    pub decision: Option<DispatchDecision>,
+}
+
+/// Plan all deliveries for one message. This function only constructs values
+/// and evaluates decisions. It never creates tasks, starts processes, or reads
+/// storage. Missing parallel arrays use their documented defaults.
+pub fn plan_message_deliveries(
+    project_id: ProjectId,
+    message_id: MessageId,
+    request_id: Uuid,
+    mentions: &[MessageMentionTarget],
+    task_targets: &[Option<TaskId>],
+    policies: &[WakePolicy],
+    contexts: &[DispatchContext],
+) -> Vec<PlannedDelivery> {
+    let mut seen = HashSet::new();
+    let mut planned = Vec::with_capacity(mentions.len());
+    for (ordinal, target) in mentions.iter().cloned().enumerate() {
+        let MessageMentionTarget::Resolved(mention) = target.clone() else {
+            planned.push(PlannedDelivery {
+                ordinal,
+                target,
+                input: None,
+                decision: None,
+            });
+            continue;
+        };
+        let derived_request =
+            derive_dispatch_request_id(request_id, message_id, mention.bot_id, ordinal);
+        let policy = policies.get(ordinal).copied().unwrap_or_default();
+        let task_id = task_targets.get(ordinal).copied().flatten();
+        let context = contexts.get(ordinal).copied().unwrap_or_default();
+        let input = DispatchInput::new(
+            project_id,
+            message_id,
+            mention.bot_id,
+            task_id,
+            derived_request,
+            policy,
+        )
+        .with_context(context);
+        let key = input.key();
+        if !seen.insert(key) {
+            continue;
+        }
+        let decision = decide_dispatch(&input);
+        planned.push(PlannedDelivery {
+            ordinal,
+            target,
+            input: Some(input),
+            decision: Some(decision),
+        });
+    }
+    planned
+}
+
+fn derive_dispatch_request_id(
+    request_id: Uuid,
+    message_id: MessageId,
+    bot_id: BotId,
+    ordinal: usize,
+) -> Uuid {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    request_id.hash(&mut h);
+    message_id.hash(&mut h);
+    bot_id.hash(&mut h);
+    ordinal.hash(&mut h);
+    let a = h.finish();
+    let mut h2 = std::collections::hash_map::DefaultHasher::new();
+    ordinal.hash(&mut h2);
+    bot_id.hash(&mut h2);
+    message_id.hash(&mut h2);
+    request_id.hash(&mut h2);
+    Uuid::from_u128(((a as u128) << 64) | h2.finish() as u128)
+}
 
 /// Permission supplied by the transport or coordinator before dispatch.
 ///
