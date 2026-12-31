@@ -1,4 +1,6 @@
 use super::*;
+use crate::bot_memory::ensure_memory_size;
+use agentd_domain::prepend_memory_fact;
 use sha2::{Digest, Sha256};
 
 pub const MAX_PROPOSAL_SUMMARY_BYTES: usize = 1024;
@@ -176,6 +178,70 @@ impl Database {
             MemoryProposalState::Superseded => "superseded",
             _ => "suggested",
         };
+        if target == MemoryProposalState::Accepted {
+            let (project, task, run): (ProjectId, Option<TaskId>, Option<RunId>) =
+                (p.project_id, p.task_id, p.run_id);
+            if let Some(task_id) = task {
+                let owner: ProjectId = tx.query_row(
+                    "SELECT project_id FROM tasks WHERE id=?1",
+                    [task_id.to_string()],
+                    |r| r.get::<_, String>(0).map(|s| parse_uuid(s).unwrap()),
+                )?;
+                if owner != project {
+                    return Err(StorageError::InvalidIdentifier(
+                        "proposal task ownership mismatch".into(),
+                    ));
+                }
+            }
+            if let Some(run_id) = run {
+                let owner: (ProjectId, BotId) = tx.query_row(
+                    "SELECT project_id,bot_id FROM bot_runs WHERE id=?1",
+                    [run_id.to_string()],
+                    |r| {
+                        Ok((
+                            parse_uuid(r.get::<_, String>(0)?)?,
+                            parse_uuid(r.get::<_, String>(1)?)?,
+                        ))
+                    },
+                )?;
+                if owner.0 != project || owner.1 != p.bot_id {
+                    return Err(StorageError::InvalidIdentifier(
+                        "proposal run ownership mismatch".into(),
+                    ));
+                }
+            }
+            let (memory, bot_version): (String, i64) = tx
+                .query_row(
+                    "SELECT memory_markdown,version FROM bots WHERE id=?1 AND project_id=?2",
+                    params![p.bot_id.to_string(), project.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or(StorageError::NotFound {
+                    kind: "bot",
+                    id: p.bot_id.to_string(),
+                })?;
+            let fact = format!("{} [proposal:{}]", p.content, p.id);
+            let updated = prepend_memory_fact(
+                &memory,
+                &now.date_naive().format("%Y-%m-%d").to_string(),
+                &fact,
+            )
+            .map_err(|reason| StorageError::InvalidBotMemory {
+                kind: "proposal",
+                reason,
+            })?;
+            ensure_memory_size("memory", &updated)?;
+            tx.execute("UPDATE bots SET memory_markdown=?1,updated_at=?2,version=?3 WHERE id=?4 AND version=?5", params![updated,now.to_rfc3339(),bot_version+1,p.bot_id.to_string(),bot_version])?;
+            append_event_tx(
+                &tx,
+                "bot.memory_updated",
+                "bot",
+                p.bot_id.to_string(),
+                serde_json::json!({"bot_id":p.bot_id,"project_id":project,"version":bot_version+1,"proposal_id":p.id,"provenance_run_id":run}),
+                now,
+            )?;
+        }
         tx.execute("UPDATE memory_proposals SET state=?1,version=version+1,updated_at=?2 WHERE id=?3 AND version=?4",params![s,now.to_rfc3339(),id.to_string(),expected])?;
         append_event_tx(
             &tx,
