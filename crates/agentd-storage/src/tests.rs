@@ -1448,8 +1448,8 @@ fn memory_proposal_duplicate_same_scope_contract() {
         task_id: None,
         run_id: None,
         bot_id: bot.id,
-        summary: "s".into(),
-        content: "fact".into(),
+        summary: "secret /tmp/private\u{0007}".into(),
+        content: "fact secret /tmp/private\u{0007}".into(),
         source_start: None,
         source_end: None,
         source_marker: Some("m".into()),
@@ -1541,6 +1541,14 @@ fn memory_proposal_acceptance_provenance_contract() {
     assert_eq!(retried.version, 2);
     assert_eq!(db.get_bot(b.id).unwrap().memory_markdown, memory);
     assert!(memory.contains("fact"));
+    for event in db.list_events_after(0).unwrap() {
+        if event.name.starts_with("memory_proposal.") || event.name == "bot.memory_updated" {
+            let payload = event.payload.to_string();
+            assert!(!payload.contains("secret"));
+            assert!(!payload.contains("/tmp/private"));
+            assert!(!payload.chars().any(char::is_control));
+        }
+    }
 }
 #[test]
 fn memory_proposal_expected_version_and_redaction_contract() {
