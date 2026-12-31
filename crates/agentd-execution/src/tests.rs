@@ -384,6 +384,9 @@ async fn inspect_reports_pipe_lifecycle_and_output_accounting() {
     ));
     assert!(!running.is_pty);
     assert!(running.os_pid.is_some());
+    assert!(running.process_tree.root_os_pid.is_some());
+    assert!(running.process_tree.unix_process_group_id.is_some());
+    assert!(running.process_tree.windows_tree_identity.is_none());
     assert_eq!(running.buffered_bytes, 0);
     assert!(!running.output_truncated);
     assert_eq!(running.first_sequence, None);

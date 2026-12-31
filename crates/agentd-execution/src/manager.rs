@@ -462,9 +462,17 @@ impl ProcessManager {
 }
 
 fn process_identity(pid: Option<u32>) -> ProcessTreeIdentity {
+    #[cfg(unix)]
+    let unix_process_group_id = pid;
+    #[cfg(not(unix))]
+    let unix_process_group_id = None;
+    #[cfg(windows)]
+    let windows_tree_identity = pid.map(|value| format!("pid:{value}"));
+    #[cfg(not(windows))]
+    let windows_tree_identity = None;
     ProcessTreeIdentity {
         root_os_pid: pid,
-        unix_process_group_id: pid,
-        windows_tree_identity: pid.map(|value| format!("pid:{value}")),
+        unix_process_group_id,
+        windows_tree_identity,
     }
 }
