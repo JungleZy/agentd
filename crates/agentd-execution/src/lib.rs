@@ -37,7 +37,7 @@ pub(crate) use types::{
 };
 pub use types::{
     OutputChunk, OutputStream, ProcessError, ProcessEvent, ProcessId, ProcessSnapshot,
-    ProcessStatus, TerminalAttachment, TerminalSize,
+    ProcessStatus, ProcessTreeIdentity, TerminalAttachment, TerminalSize,
 };
 
 #[cfg(test)]

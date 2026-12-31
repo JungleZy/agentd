@@ -21,12 +21,20 @@ pub enum ProcessStatus {
 /// output accounting only. It never includes environment variables, stdin, or
 /// any other input-sensitive process data.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ProcessTreeIdentity {
+    pub root_os_pid: Option<u32>,
+    pub unix_process_group_id: Option<u32>,
+    pub windows_tree_identity: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ProcessSnapshot {
     pub process_id: ProcessId,
     pub run_id: Option<RunId>,
     pub status: ProcessStatus,
     pub is_pty: bool,
     pub os_pid: Option<u32>,
+    pub process_tree: ProcessTreeIdentity,
     pub buffered_bytes: usize,
     /// Whether bytes have been evicted from the bounded output window.
     pub output_truncated: bool,
@@ -174,11 +182,11 @@ impl Completion {
 pub(crate) enum ProcessStopper {
     Pipe {
         stop: watch::Sender<bool>,
-        pid: Option<u32>,
+        identity: ProcessTreeIdentity,
     },
     Pty {
         killer: Arc<StdMutex<Box<dyn ChildKiller + Send + Sync>>>,
-        pid: Option<u32>,
+        identity: ProcessTreeIdentity,
     },
 }
 
