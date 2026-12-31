@@ -352,6 +352,81 @@ fn records_a_run_journal_entry_once_and_sanitizes_summary() {
 }
 
 #[test]
+fn queries_run_journal_with_filters_limit_and_safe_legacy_failure() {
+    let database = Database::open_in_memory().expect("database opens");
+    let project = database
+        .create_project("p".into(), "/tmp/p".into())
+        .expect("project");
+    let other = database
+        .create_project("other".into(), "/tmp/other".into())
+        .expect("other project");
+    let bot = database
+        .create_bot(
+            project.id,
+            "b".into(),
+            "r".into(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot");
+    let task = database
+        .create_task(project.id, "t".into(), String::new(), Some(bot.id))
+        .expect("task");
+    let run = database
+        .create_run(project.id, task.id, bot.id, None)
+        .expect("run");
+    database
+        .record_bot_run_journal(run.id, "secret /absolute/path\n\u{0007}")
+        .expect("journal");
+    database
+        .upsert_bot_memory_note(
+            bot.id,
+            "journal/legacy",
+            format!("{{broken [run:{}]", run.id),
+            None,
+        )
+        .expect("legacy");
+    let host = database.host().expect("host");
+    let rows = database
+        .query_run_journal(RunJournalQuery {
+            project_id: Some(project.id),
+            task_id: Some(task.id),
+            run_id: Some(run.id),
+            bot_id: Some(bot.id),
+            host_id: Some(host.id),
+            limit: 1,
+        })
+        .expect("query");
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0]
+        .result
+        .as_deref()
+        .unwrap_or("")
+        .contains("/absolute/path"));
+    assert!(!rows[0]
+        .result
+        .as_deref()
+        .unwrap_or("")
+        .chars()
+        .any(char::is_control));
+    assert!(database
+        .query_run_journal(RunJournalQuery {
+            project_id: Some(other.id),
+            limit: 20,
+            ..Default::default()
+        })
+        .expect("cross project")
+        .is_empty());
+    assert!(database
+        .query_run_journal(RunJournalQuery {
+            host_id: Some(Uuid::new_v4()),
+            limit: 20,
+            ..Default::default()
+        })
+        .is_err());
+}
+
+#[test]
 fn project_worktree_root_is_versioned_without_leaking_the_path() {
     let database = Database::open_in_memory().expect("database opens");
     let project = database

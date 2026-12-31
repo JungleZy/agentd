@@ -115,6 +115,17 @@ impl Database {
                         .next()
                         .unwrap_or("");
                     let value = normalize_journal_text(value, MAX_JOURNAL_SUMMARY_BYTES);
+                    let value = value
+                        .split_whitespace()
+                        .map(|word| {
+                            if word.starts_with('/') || word.contains("\\") {
+                                "[redacted]"
+                            } else {
+                                word
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
                     if value.is_empty() {
                         (None, Some("malformed_legacy_note".into()), true)
                     } else {
