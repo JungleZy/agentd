@@ -58,6 +58,266 @@ fn issue_scoped_test_client(database: &Database, requested_scopes: &[&str]) -> S
 }
 
 #[tokio::test]
+async fn delivery_and_decision_api_round_trip_with_redaction_and_guards() {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("delivery-api".to_string(), "/tmp/delivery-api".to_string())
+        .expect("project creates");
+    let other_project = database
+        .create_project("other-api".to_string(), "/tmp/other-api".to_string())
+        .expect("other project creates");
+    let message = database
+        .create_message(project.id, None, None, None, "delivery body".to_string())
+        .expect("message creates");
+    let (client_id, token) = issue_test_client(&database);
+    let read_only = issue_scoped_test_client(&database, &["project:read"]);
+    let app = router(database.clone());
+    let request_id = Uuid::new_v4();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/deliveries", project.id))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "request_id": request_id,
+                        "message_id": message.id,
+                    })
+                    .to_string(),
+                ))
+                .expect("delivery request builds"),
+        )
+        .await
+        .expect("delivery response arrives");
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let delivery_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("delivery body reads"),
+    )
+    .expect("delivery body parses");
+    let delivery_id = delivery_body["delivery"]["id"]
+        .as_str()
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .expect("delivery id returned");
+    let duplicate = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/deliveries", project.id))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "request_id": request_id,
+                        "message_id": message.id,
+                    })
+                    .to_string(),
+                ))
+                .expect("duplicate request builds"),
+        )
+        .await
+        .expect("duplicate response arrives");
+    assert_eq!(duplicate.status(), StatusCode::CREATED);
+    let transition = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/deliveries/{delivery_id}/transition"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "request_id": Uuid::new_v4(),
+                        "expected_version": 1,
+                        "status": "accepted",
+                    })
+                    .to_string(),
+                ))
+                .expect("transition request builds"),
+        )
+        .await
+        .expect("transition response arrives");
+    assert_eq!(transition.status(), StatusCode::OK);
+    let conflict = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/deliveries/{delivery_id}/transition"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "request_id": Uuid::new_v4(),
+                        "expected_version": 1,
+                        "status": "running",
+                    })
+                    .to_string(),
+                ))
+                .expect("conflict request builds"),
+        )
+        .await
+        .expect("conflict response arrives");
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let cross_project = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/deliveries", other_project.id))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "request_id": Uuid::new_v4(),
+                        "message_id": message.id,
+                    })
+                    .to_string(),
+                ))
+                .expect("cross-project request builds"),
+        )
+        .await
+        .expect("cross-project response arrives");
+    assert_eq!(cross_project.status(), StatusCode::BAD_REQUEST);
+    let denied = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/deliveries", project.id))
+                .header("authorization", format!("Bearer {read_only}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "request_id": Uuid::new_v4(),
+                        "message_id": message.id,
+                    })
+                    .to_string(),
+                ))
+                .expect("scope request builds"),
+        )
+        .await
+        .expect("scope response arrives");
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    let question = "choose safely /tmp/private token=secret";
+    let decision_request = Uuid::new_v4();
+    let decision = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/decisions", project.id))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "request_id": decision_request,
+                        "question": question,
+                        "options": ["approve", "deny"],
+                    })
+                    .to_string(),
+                ))
+                .expect("decision request builds"),
+        )
+        .await
+        .expect("decision response arrives");
+    assert_eq!(decision.status(), StatusCode::CREATED);
+    let decision_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(decision.into_body(), usize::MAX)
+            .await
+            .expect("decision body reads"),
+    )
+    .expect("decision body parses");
+    let decision_id = decision_body["decision"]["id"]
+        .as_str()
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .expect("decision id returned");
+    let worker = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/decisions/{decision_id}/answer"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "request_id": Uuid::new_v4(),
+                        "expected_version": 1,
+                        "answer": "approve",
+                        "actor_id": client_id,
+                        "actor_role": "worker",
+                    })
+                    .to_string(),
+                ))
+                .expect("worker answer builds"),
+        )
+        .await
+        .expect("worker answer response arrives");
+    assert_eq!(worker.status(), StatusCode::FORBIDDEN);
+    let answer_request = Uuid::new_v4();
+    let answer = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/decisions/{decision_id}/answer"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "request_id": answer_request,
+                        "expected_version": 1,
+                        "answer": "approve",
+                        "actor_id": client_id,
+                    })
+                    .to_string(),
+                ))
+                .expect("answer builds"),
+        )
+        .await
+        .expect("answer response arrives");
+    assert_eq!(answer.status(), StatusCode::OK);
+    let duplicate_answer = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/decisions/{decision_id}/answer"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "request_id": answer_request,
+                        "expected_version": 1,
+                        "answer": "approve",
+                        "actor_id": client_id,
+                    })
+                    .to_string(),
+                ))
+                .expect("duplicate answer builds"),
+        )
+        .await
+        .expect("duplicate answer response arrives");
+    assert_eq!(duplicate_answer.status(), StatusCode::OK);
+    let events = database.event_page(0).expect("events read");
+    for event in events.events {
+        if event.name.starts_with("human_decision.") {
+            assert!(!event.payload.to_string().contains("private"));
+            assert!(!event.payload.to_string().contains("secret"));
+            assert!(!event.payload.to_string().contains(question));
+        }
+    }
+}
+
+#[tokio::test]
 async fn health_endpoint_is_available() {
     let app = router(Arc::new(
         Database::open_in_memory().expect("database opens"),

@@ -1,6 +1,6 @@
 use agentd_domain::{
     AgentKind, Artifact, BotId, BotMemoryNote, BotMemorySearchHit, BotRun, DomainEvent, Host,
-    Message, OutboxEffect, Project, ProjectId, Task, Worktree, WorktreeId,
+    Message, OutboxEffect, Project, ProjectId, Task, TaskId, Worktree, WorktreeId,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -234,6 +234,155 @@ pub struct ProjectToolCallResponseDto {
     pub protocol: u32,
     pub project_id: ProjectId,
     pub result: Value,
+}
+
+/// The persisted lifecycle state of one message delivery.  This mirrors the
+/// storage enum while keeping the public protocol independent of SQLite.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageDeliveryStatusDto {
+    Pending,
+    Accepted,
+    Ignored,
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MessageDeliveryDto {
+    pub id: Uuid,
+    pub project_id: ProjectId,
+    pub message_id: Uuid,
+    pub bot_id: Option<BotId>,
+    pub task_id: Option<TaskId>,
+    pub run_id: Option<Uuid>,
+    pub status: MessageDeliveryStatusDto,
+    pub attempt: i64,
+    pub request_id: Uuid,
+    pub version: i64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MessageDeliveryResponseDto {
+    pub protocol: u32,
+    pub delivery: MessageDeliveryDto,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MessageDeliveriesResponseDto {
+    pub protocol: u32,
+    pub project_id: ProjectId,
+    pub deliveries: Vec<MessageDeliveryDto>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HumanDecisionStatusDto {
+    Pending,
+    Answered,
+    Expired,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HumanDecisionDto {
+    pub id: Uuid,
+    pub project_id: ProjectId,
+    pub question: String,
+    pub options: Vec<String>,
+    pub default_option: Option<String>,
+    pub status: HumanDecisionStatusDto,
+    pub answer: Option<String>,
+    pub request_id: Uuid,
+    pub version: i64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HumanDecisionResponseDto {
+    pub protocol: u32,
+    pub decision: HumanDecisionDto,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HumanDecisionsResponseDto {
+    pub protocol: u32,
+    pub project_id: ProjectId,
+    pub decisions: Vec<HumanDecisionDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateMessageDeliveryRequestDto {
+    pub request_id: Uuid,
+    pub message_id: Uuid,
+    #[serde(default)]
+    pub bot_id: Option<BotId>,
+    #[serde(default)]
+    pub task_id: Option<TaskId>,
+    #[serde(default)]
+    pub actor_role: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransitionMessageDeliveryRequestDto {
+    pub request_id: Uuid,
+    pub expected_version: i64,
+    pub status: MessageDeliveryStatusDto,
+    #[serde(default)]
+    pub run_id: Option<Uuid>,
+    #[serde(default)]
+    pub actor_role: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BindMessageDeliveryRunRequestDto {
+    pub request_id: Uuid,
+    pub expected_version: i64,
+    pub run_id: Uuid,
+    #[serde(default)]
+    pub actor_role: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IncrementMessageDeliveryAttemptRequestDto {
+    pub request_id: Uuid,
+    pub expected_version: i64,
+    #[serde(default)]
+    pub actor_role: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateHumanDecisionRequestDto {
+    pub request_id: Uuid,
+    pub question: String,
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub default_option: Option<String>,
+    #[serde(default)]
+    pub actor_role: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AnswerHumanDecisionRequestDto {
+    pub request_id: Uuid,
+    pub expected_version: i64,
+    pub answer: String,
+    pub actor_id: Uuid,
+    #[serde(default)]
+    pub actor_role: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransitionHumanDecisionRequestDto {
+    pub request_id: Uuid,
+    pub expected_version: i64,
+    pub actor_id: Uuid,
+    #[serde(default)]
+    pub actor_role: Option<String>,
 }
 
 fn default_protocol() -> u32 {

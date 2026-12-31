@@ -12,8 +12,11 @@ pub(crate) use helpers::{
 };
 pub use types::{
     AgentLaunchRequest, ArtifactUploadOptions, ConnectResponseDto, EventReplayPage,
-    EventReplayReason, FileTransfer, HostCapabilityDto, RemoteClient, RemoteClientMetadata,
-    RemoteError, RemoteWebSocket, SecretEnvBinding, SnapshotResponseDto, StartAgentRequest,
+    EventReplayReason, FileTransfer, HostCapabilityDto, HumanDecisionDto, HumanDecisionResponseDto,
+    HumanDecisionStatusDto, HumanDecisionsResponseDto, MessageDeliveriesResponseDto,
+    MessageDeliveryDto, MessageDeliveryResponseDto, MessageDeliveryStatusDto, RemoteClient,
+    RemoteClientMetadata, RemoteError, RemoteWebSocket, SecretEnvBinding, SnapshotResponseDto,
+    StartAgentRequest,
 };
 pub(crate) use types::{
     ArtifactImportRequest, ConnectRequest, CreateArtifactUploadRequest, CreateMessageRequest,

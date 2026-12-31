@@ -1137,6 +1137,18 @@ Human decisions persist pending, answered, expired, and cancelled states. Creati
 idempotent by caller request ID. Answers, cancellation, and expiration require an actor
 and request identity, enforce optimistic versions, and emit redacted lifecycle events.
 
+The authenticated HTTP surface exposes these lifecycles through
+`POST|GET /api/v1/projects/{project_id}/deliveries`, `GET /api/v1/deliveries/{delivery_id}`
+and `POST /api/v1/deliveries/{delivery_id}/transition`. Delivery run binding and retry
+attempts use the additive `bind-run` and `attempt` endpoints. Human decisions use
+`POST|GET /api/v1/projects/{project_id}/decisions`, `GET /api/v1/decisions/{decision_id}`
+and the `answer`, `cancel`, and `expire` endpoints. Every mutation carries a caller
+`request_id`; decision mutations also carry `actor_id` and an expected version. The
+RemoteClient retains Value-returning helpers and provides `_typed` variants for the
+same routes. Reads require `project:read` (or the dedicated read scope), while writes
+require `task:write`/`project:write` (or the dedicated lifecycle scope), and all
+project-qualified views reject cross-project references.
+
 ## 15. Operation intents and crash recovery
 
 外部副作用命令先以 caller supplied request ID 写入 operation intent，再以
