@@ -82,6 +82,32 @@ fn host_guard_parser_rejects_values_above_each_bound() {
     }
 }
 
+#[test]
+fn programmatic_guard_values_are_bounded_at_runtime() {
+    let guards = ExecutionGuards::default()
+        .with_idle_timeout(Duration::MAX)
+        .with_total_wait_timeout(Duration::MAX)
+        .with_stop_timeout(Duration::MAX)
+        .with_output_drain_timeout(Duration::MAX);
+
+    assert_eq!(
+        guards.effective_idle_timeout(),
+        Some(Duration::from_millis(MAX_CONFIG_TIMEOUT_MS))
+    );
+    assert_eq!(
+        guards.effective_total_wait_timeout(),
+        Some(Duration::from_millis(MAX_CONFIG_TIMEOUT_MS))
+    );
+    assert_eq!(
+        guards.effective_stop_timeout(),
+        Duration::from_millis(MAX_CONFIG_STOP_TIMEOUT_MS)
+    );
+    assert_eq!(
+        guards.effective_output_drain_timeout(),
+        Duration::from_millis(MAX_CONFIG_OUTPUT_DRAIN_TIMEOUT_MS)
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn captures_output_and_exit_status_before_wait_returns() {
@@ -176,6 +202,118 @@ async fn stopping_a_process_during_wait_reaps_it_and_is_idempotent() {
         ProcessStatus::Stopped
     );
     assert_eq!(manager.active_count(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_stops_have_one_terminal_transition_and_keep_tail_output() {
+    let manager = ProcessManager::default();
+    let process_id = manager
+        .spawn(
+            None,
+            "sh",
+            &[
+                "-c".to_string(),
+                "printf tail-before-stop; sleep 30".to_string(),
+            ],
+            ".",
+        )
+        .await
+        .expect("process starts");
+    sleep(Duration::from_millis(20)).await;
+
+    let first = {
+        let manager = manager.clone();
+        tokio::spawn(async move { manager.stop(process_id).await })
+    };
+    let second = {
+        let manager = manager.clone();
+        tokio::spawn(async move { manager.stop(process_id).await })
+    };
+    first
+        .await
+        .expect("first stop task joins")
+        .expect("first stop succeeds");
+    second
+        .await
+        .expect("second stop task joins")
+        .expect("second stop succeeds");
+
+    assert_eq!(manager.active_count(), 0);
+    assert_eq!(
+        manager
+            .wait(process_id)
+            .await
+            .expect("terminal status reads"),
+        ProcessStatus::Stopped
+    );
+    let output = manager.output(process_id).await.expect("tail output reads");
+    assert!(output.iter().any(|chunk| chunk
+        .data
+        .windows(16)
+        .any(|value| value == b"tail-before-stop")));
+    let snapshot = manager.inspect(process_id).await.expect("snapshot reads");
+    assert_eq!(snapshot.status, ProcessStatus::Stopped);
+    assert!(snapshot.child_reaped);
+    assert!(snapshot.readers_done);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn concurrent_stops_have_one_terminal_transition_and_keep_tail_output() {
+    let manager = ProcessManager::default();
+    let process_id = manager
+        .spawn(
+            None,
+            "cmd.exe",
+            &[
+                "/C".to_string(),
+                "echo tail-before-stop & ping 127.0.0.1 -n 60 > NUL".to_string(),
+            ],
+            ".",
+        )
+        .await
+        .expect("process starts");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let first = {
+        let manager = manager.clone();
+        tokio::spawn(async move { manager.stop(process_id).await })
+    };
+    let second = {
+        let manager = manager.clone();
+        tokio::spawn(async move { manager.stop(process_id).await })
+    };
+    timeout(Duration::from_secs(3), async {
+        first
+            .await
+            .expect("first stop task joins")
+            .expect("first stop succeeds");
+        second
+            .await
+            .expect("second stop task joins")
+            .expect("second stop succeeds");
+    })
+    .await
+    .expect("concurrent stops complete");
+
+    assert_eq!(manager.active_count(), 0);
+    assert_eq!(
+        manager
+            .wait(process_id)
+            .await
+            .expect("terminal status reads"),
+        ProcessStatus::Stopped
+    );
+    let output = manager.output(process_id).await.expect("tail output reads");
+    assert!(output.iter().any(|chunk| chunk
+        .data
+        .windows(16)
+        .any(|value| value == b"tail-before-stop")));
+    let snapshot = manager.inspect(process_id).await.expect("snapshot reads");
+    assert_eq!(snapshot.status, ProcessStatus::Stopped);
+    assert!(snapshot.child_reaped);
+    assert!(snapshot.readers_done);
 }
 
 #[cfg(unix)]
@@ -613,6 +751,45 @@ async fn pty_captures_output_and_resizes() {
             && chunk.data.windows(10).any(|data| data == b"pty-output")
     }));
     assert_eq!(manager.active_count(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pty_stop_keeps_tail_output_before_bounded_drain() {
+    let manager = ProcessManager::default();
+    let process_id = manager
+        .spawn_pty_with_guards(
+            None,
+            "sh",
+            &[
+                "-c".to_string(),
+                "printf pty-tail-before-stop; sleep 30".to_string(),
+            ],
+            ".",
+            TerminalSize::default(),
+            ExecutionGuards::default().with_output_drain_timeout(Duration::from_millis(500)),
+        )
+        .await
+        .expect("PTY process starts");
+    sleep(Duration::from_millis(20)).await;
+    timeout(Duration::from_secs(3), manager.stop(process_id))
+        .await
+        .expect("PTY stop completes")
+        .expect("PTY stop succeeds");
+
+    let output = manager.output(process_id).await.expect("PTY output reads");
+    assert!(output.iter().any(|chunk| {
+        chunk.stream == OutputStream::Pty
+            && chunk
+                .data
+                .windows(20)
+                .any(|value| value == b"pty-tail-before-stop")
+    }));
+    assert_eq!(manager.active_count(), 0);
+    assert_eq!(
+        manager.wait(process_id).await.expect("PTY terminal status"),
+        ProcessStatus::Stopped
+    );
 }
 
 #[cfg(unix)]

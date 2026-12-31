@@ -213,8 +213,42 @@ impl ExecutionGuards {
         self.max_output_bytes
     }
 
+    /// Return the bounded total lifetime guard used by the runtime.
+    ///
+    /// Callers can construct this value directly, so the environment parser is
+    /// not the only input boundary.  Clamp deserialized and programmatic
+    /// values here as well so a malformed configuration can never turn a
+    /// lifecycle wait into an unbounded one.
     pub(crate) fn effective_total_wait_timeout(&self) -> Option<Duration> {
         self.total_wait_timeout
+            .map(|timeout| timeout.min(Duration::from_millis(MAX_CONFIG_TIMEOUT_MS)))
+    }
+
+    pub(crate) fn effective_idle_timeout(&self) -> Option<Duration> {
+        self.idle_timeout
+            .map(|timeout| timeout.min(Duration::from_millis(MAX_CONFIG_TIMEOUT_MS)))
+    }
+
+    pub(crate) fn effective_stop_timeout(&self) -> Duration {
+        self.stop_timeout
+            .min(Duration::from_millis(MAX_CONFIG_STOP_TIMEOUT_MS))
+    }
+
+    pub(crate) fn effective_output_drain_timeout(&self) -> Duration {
+        self.output_drain_timeout
+            .min(Duration::from_millis(MAX_CONFIG_OUTPUT_DRAIN_TIMEOUT_MS))
+    }
+
+    /// Set the bounded child-reap timeout used by stop and shutdown.
+    pub fn with_stop_timeout(mut self, stop_timeout: Duration) -> Self {
+        self.stop_timeout = stop_timeout;
+        self
+    }
+
+    /// Set the bounded output-drain timeout used after child exit.
+    pub fn with_output_drain_timeout(mut self, output_drain_timeout: Duration) -> Self {
+        self.output_drain_timeout = output_drain_timeout;
+        self
     }
 }
 
@@ -538,6 +572,10 @@ pub(crate) struct ManagedProcess {
     pub(crate) guard_signal: watch::Sender<Option<GuardTrigger>>,
     pub(crate) guard_triggered: StdMutex<Option<GuardTrigger>>,
     pub(crate) guard_task: Mutex<Option<JoinHandle<()>>>,
+    /// Serialize stop requests for one process.  A stop initiated by a
+    /// resource guard and a concurrent user/shutdown stop must share one
+    /// bounded lifecycle instead of racing to kill and finalize independently.
+    pub(crate) stop_lock: Mutex<()>,
 }
 
 pub(crate) struct OutputRedactor {
