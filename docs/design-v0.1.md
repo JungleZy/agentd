@@ -643,6 +643,16 @@ create-or-get 返回首次写入的 operation、intent 和状态，不新增记�
 ID、request ID、状态、attempt 和 version，不包含 intent JSON、external reference、错误诊断、绝对路径
 或 token。拒绝的 intent 使用不回显输入内容的错误返回。
 
+`CoordinatorScheduler` 的 caller-idempotent schedule entry point uses the
+`coordinator.schedule` operation kind with `project_id` scope and an intent
+containing only the project and coordinator IDs. It claims the operation with
+the expected version before dispatching ready Tasks. The terminal external
+reference is bounded and redacted to dispatched Task/Run IDs and fixed blocked
+reason codes, so a repeated request can return the original operation and
+summary without replaying dispatch or exposing task text, paths, credentials,
+or provider diagnostics. A request reused with a different project or
+coordinator is rejected as a request scope conflict.
+
 ### 7.4 WebSocket 事件和终端
 
 HTTP `GET /api/v1/events?after=<seq>` 返回 `events`、`snapshot_required`、
