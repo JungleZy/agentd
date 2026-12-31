@@ -185,6 +185,26 @@ impl Database {
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS message_deliveries (
+                id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE, bot_id TEXT REFERENCES bots(id) ON DELETE SET NULL,
+                task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL, run_id TEXT REFERENCES bot_runs(id) ON DELETE SET NULL,
+                status TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 0, request_id TEXT NOT NULL UNIQUE,
+                version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS message_deliveries_message_idx ON message_deliveries(message_id);
+            CREATE INDEX IF NOT EXISTS message_deliveries_task_idx ON message_deliveries(task_id);
+            CREATE INDEX IF NOT EXISTS message_deliveries_project_idx ON message_deliveries(project_id);
+            CREATE TABLE IF NOT EXISTS human_decisions (
+                id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                message_id TEXT REFERENCES messages(id) ON DELETE SET NULL, bot_id TEXT REFERENCES bots(id) ON DELETE SET NULL,
+                task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL, run_id TEXT REFERENCES bot_runs(id) ON DELETE SET NULL,
+                question TEXT NOT NULL, options TEXT NOT NULL, default_option TEXT, status TEXT NOT NULL DEFAULT 'pending',
+                answer TEXT, version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS human_decisions_project_idx ON human_decisions(project_id);
+            CREATE INDEX IF NOT EXISTS human_decisions_task_idx ON human_decisions(task_id);
+
             CREATE TABLE IF NOT EXISTS events (
                 sequence INTEGER PRIMARY KEY AUTOINCREMENT,
                 id TEXT NOT NULL UNIQUE,

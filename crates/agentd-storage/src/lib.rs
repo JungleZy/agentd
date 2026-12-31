@@ -21,6 +21,8 @@ mod auth;
 mod bot_memory;
 mod bots;
 mod database;
+mod deliveries;
+mod decisions;
 mod events;
 mod events_store;
 mod helpers;
