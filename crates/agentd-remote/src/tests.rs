@@ -1,5 +1,11 @@
 use super::*;
 use reqwest::StatusCode;
+use serde_json::json;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+use std::time::Duration;
 
 #[tokio::test]
 async fn control_plane_methods_build_delivery_and_tool_requests() {
@@ -889,7 +895,7 @@ async fn event_replay_helpers_cover_empty_stale_and_reconnect_cursors() {
         .expect("stale replay succeeds");
     assert!(stale.snapshot_required);
     assert!(stale.events.is_empty());
-    assert_eq!(stale.reason, EventReplayReason::SnapshotRequired);
+    assert_eq!(stale.reason, EventReplayReason::CursorTooOld);
     assert!(stale.oldest_event_seq > 1);
     assert!(stale.last_event_seq >= stale.oldest_event_seq);
 
@@ -953,6 +959,239 @@ async fn event_replay_helpers_report_transport_and_http_errors() {
         client.reconnect(0).await,
         Err(RemoteError::Transport)
     ));
+}
+
+#[test]
+fn event_replay_cursor_classification_and_backoff_are_bounded() {
+    let empty: EventReplayPage = serde_json::from_value(json!({
+        "events": [],
+        "snapshot_required": false,
+        "oldest_event_seq": 0,
+        "last_event_seq": 0
+    }))
+    .expect("empty page parses");
+    assert_eq!(empty.reason_for_cursor(0), EventReplayReason::Empty);
+
+    let stale: EventReplayPage = serde_json::from_value(json!({
+        "events": [],
+        "snapshot_required": true,
+        "oldest_event_seq": 10,
+        "last_event_seq": 20
+    }))
+    .expect("stale page parses");
+    assert_eq!(stale.reason_for_cursor(0), EventReplayReason::CursorTooOld);
+
+    let ahead: EventReplayPage = serde_json::from_value(json!({
+        "events": [],
+        "snapshot_required": true,
+        "oldest_event_seq": 10,
+        "last_event_seq": 20
+    }))
+    .expect("ahead page parses");
+    assert_eq!(ahead.reason_for_cursor(21), EventReplayReason::CursorAhead);
+    assert_eq!(
+        ahead.reason_for_cursor(-1),
+        EventReplayReason::InvalidCursor
+    );
+
+    assert_eq!(
+        RemoteClient::reconnect_backoff(Duration::from_millis(50), 0),
+        Duration::from_millis(50)
+    );
+    assert_eq!(
+        RemoteClient::reconnect_backoff(Duration::from_millis(50), 5),
+        Duration::from_millis(1_600)
+    );
+    assert_eq!(
+        RemoteClient::reconnect_backoff(Duration::from_secs(10), 100),
+        RemoteClient::MAX_RECONNECT_BACKOFF
+    );
+    assert!(RemoteError::HttpStatus(StatusCode::UNAUTHORIZED).is_authentication_error());
+    assert!(!RemoteError::HttpStatus(StatusCode::UNAUTHORIZED).is_retryable_reconnect_error());
+    assert!(RemoteError::HttpStatus(StatusCode::SERVICE_UNAVAILABLE).is_retryable_reconnect_error());
+}
+
+#[tokio::test]
+async fn reconnect_retries_transient_errors_without_retrying_auth() {
+    use axum::{response::IntoResponse, routing::get, Json, Router};
+    use http::Uri;
+
+    let transient_attempts = Arc::new(AtomicUsize::new(0));
+    let transient_state = transient_attempts.clone();
+    let transient_app = Router::new().route(
+        "/api/v1/events",
+        get(move || {
+            let attempt = transient_state.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt < 2 {
+                    StatusCode::SERVICE_UNAVAILABLE.into_response()
+                } else {
+                    Json(json!({
+                        "events": [{"sequence": 1, "name": "ready"}],
+                        "snapshot_required": false,
+                        "oldest_event_seq": 1,
+                        "last_event_seq": 1,
+                        "future_field": {"kept": true}
+                    }))
+                    .into_response()
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("transient listener binds");
+    let address = listener.local_addr().expect("transient address reads");
+    let transient_server = tokio::spawn(async move { axum::serve(listener, transient_app).await });
+    let transient_client = RemoteClient::from_metadata(
+        RemoteClientMetadata {
+            protocol: PROTOCOL_VERSION,
+            base_url: format!("http://127.0.0.1:{}/", address.port()),
+            client_id: Uuid::new_v4(),
+            host_id: Uuid::new_v4(),
+        },
+        "refresh-token",
+    )
+    .expect("transient metadata creates");
+    let replay = transient_client
+        .reconnect_with_backoff(0, 3, Duration::ZERO)
+        .await
+        .expect("transient reconnect eventually succeeds");
+    assert_eq!(replay.events.len(), 1);
+    assert_eq!(transient_attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(replay.extra["future_field"]["kept"], true);
+    transient_server.abort();
+    let _ = transient_server.await;
+
+    let auth_attempts = Arc::new(AtomicUsize::new(0));
+    let auth_state = auth_attempts.clone();
+    let auth_app = Router::new().route(
+        "/api/v1/events",
+        get(move || {
+            auth_state.fetch_add(1, Ordering::SeqCst);
+            async { StatusCode::UNAUTHORIZED }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("auth listener binds");
+    let address = listener.local_addr().expect("auth address reads");
+    let auth_server = tokio::spawn(async move { axum::serve(listener, auth_app).await });
+    let auth_client = RemoteClient::from_metadata(
+        RemoteClientMetadata {
+            protocol: PROTOCOL_VERSION,
+            base_url: format!("http://127.0.0.1:{}/", address.port()),
+            client_id: Uuid::new_v4(),
+            host_id: Uuid::new_v4(),
+        },
+        "refresh-token",
+    )
+    .expect("auth metadata creates");
+    let error = auth_client
+        .reconnect_with_backoff(0, 5, Duration::ZERO)
+        .await
+        .expect_err("auth reconnect fails immediately");
+    assert!(matches!(
+        error,
+        RemoteError::HttpStatus(StatusCode::UNAUTHORIZED)
+    ));
+    assert!(error.is_authentication_error());
+    assert_eq!(auth_attempts.load(Ordering::SeqCst), 1);
+    auth_server.abort();
+    let _ = auth_server.await;
+
+    let duplicate_app = Router::new().route(
+        "/api/v1/events",
+        get(|uri: Uri| async move {
+            let after = uri
+                .query()
+                .and_then(|query| query.strip_prefix("after="))
+                .unwrap_or("0");
+            let events = if after == "0" {
+                json!([
+                    {"sequence": 1, "name": "one"},
+                    {"sequence": 2, "name": "two"}
+                ])
+            } else {
+                json!([
+                    {"sequence": 2, "name": "two"},
+                    {"sequence": 3, "name": "three"}
+                ])
+            };
+            Json(json!({
+                "events": events,
+                "snapshot_required": false,
+                "oldest_event_seq": 1,
+                "last_event_seq": 3
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("duplicate listener binds");
+    let address = listener.local_addr().expect("duplicate address reads");
+    let duplicate_server = tokio::spawn(async move { axum::serve(listener, duplicate_app).await });
+    let duplicate_client = RemoteClient::from_metadata(
+        RemoteClientMetadata {
+            protocol: PROTOCOL_VERSION,
+            base_url: format!("http://127.0.0.1:{}/", address.port()),
+            client_id: Uuid::new_v4(),
+            host_id: Uuid::new_v4(),
+        },
+        "refresh-token",
+    )
+    .expect("duplicate metadata creates");
+    let replay = duplicate_client
+        .reconnect_with_backoff(0, 1, Duration::ZERO)
+        .await
+        .expect("duplicate replay succeeds");
+    let sequences = replay
+        .events
+        .iter()
+        .map(|event| event["sequence"].as_i64().expect("sequence is numeric"))
+        .collect::<Vec<_>>();
+    assert_eq!(sequences, vec![1, 2, 3]);
+    duplicate_server.abort();
+    let _ = duplicate_server.await;
+
+    let out_of_order_app = Router::new().route(
+        "/api/v1/events",
+        get(|| async {
+            Json(json!({
+                "events": [
+                    {"sequence": 2, "name": "two"},
+                    {"sequence": 1, "name": "one"}
+                ],
+                "snapshot_required": false,
+                "oldest_event_seq": 1,
+                "last_event_seq": 2
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("out-of-order listener binds");
+    let address = listener.local_addr().expect("out-of-order address reads");
+    let out_of_order_server =
+        tokio::spawn(async move { axum::serve(listener, out_of_order_app).await });
+    let out_of_order_client = RemoteClient::from_metadata(
+        RemoteClientMetadata {
+            protocol: PROTOCOL_VERSION,
+            base_url: format!("http://127.0.0.1:{}/", address.port()),
+            client_id: Uuid::new_v4(),
+            host_id: Uuid::new_v4(),
+        },
+        "refresh-token",
+    )
+    .expect("out-of-order metadata creates");
+    assert!(matches!(
+        out_of_order_client
+            .reconnect_with_backoff(0, 1, Duration::ZERO)
+            .await,
+        Err(RemoteError::InvalidResponse)
+    ));
+    out_of_order_server.abort();
+    let _ = out_of_order_server.await;
 }
 
 #[tokio::test]

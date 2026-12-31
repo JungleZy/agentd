@@ -26,6 +26,7 @@ pub enum EventReplayReason {
     SnapshotRequired,
     CursorTooOld,
     CursorAhead,
+    InvalidCursor,
     Unknown(String),
 }
 
@@ -37,6 +38,7 @@ impl EventReplayReason {
             Self::SnapshotRequired => "snapshot_required",
             Self::CursorTooOld => "cursor_too_old",
             Self::CursorAhead => "cursor_ahead",
+            Self::InvalidCursor => "invalid_cursor",
             Self::Unknown(reason) => reason,
         }
     }
@@ -50,6 +52,7 @@ impl fmt::Debug for EventReplayReason {
             Self::SnapshotRequired => "snapshot_required",
             Self::CursorTooOld => "cursor_too_old",
             Self::CursorAhead => "cursor_ahead",
+            Self::InvalidCursor => "invalid_cursor",
             Self::Unknown(_) => "unknown",
         };
         formatter
@@ -80,9 +83,23 @@ impl<'de> Deserialize<'de> for EventReplayReason {
             Some("snapshot_required") => Self::SnapshotRequired,
             Some("cursor_too_old") => Self::CursorTooOld,
             Some("cursor_ahead") => Self::CursorAhead,
+            Some("invalid_cursor") => Self::InvalidCursor,
             Some(reason) => Self::Unknown(reason.to_owned()),
             None => Self::Unknown("unknown".to_owned()),
         })
+    }
+}
+
+impl EventReplayReason {
+    pub fn is_snapshot_required(&self) -> bool {
+        matches!(
+            self,
+            Self::SnapshotRequired | Self::CursorTooOld | Self::CursorAhead | Self::InvalidCursor
+        )
+    }
+
+    pub fn is_cursor_ahead(&self) -> bool {
+        matches!(self, Self::CursorAhead)
     }
 }
 
@@ -197,6 +214,47 @@ impl EventReplayPage {
 
     pub fn last_sequence(&self) -> i64 {
         self.last_event_seq
+    }
+
+    /// Classify the supplied cursor against the bounds carried by this page.
+    ///
+    /// Hosts predating `snapshot_reason` only return `snapshot_required` and
+    /// the event bounds.  Deriving the reason here keeps those responses
+    /// distinguishable while preserving unknown reasons supplied by newer
+    /// Hosts.
+    pub fn reason_for_cursor(&self, after: i64) -> EventReplayReason {
+        if after < 0 {
+            return EventReplayReason::InvalidCursor;
+        }
+        if after > self.last_event_seq {
+            return EventReplayReason::CursorAhead;
+        }
+        let floor = self.oldest_event_seq.checked_sub(1).unwrap_or_default();
+        if self.oldest_event_seq > 0 && after < floor {
+            return EventReplayReason::CursorTooOld;
+        }
+        if self.snapshot_required {
+            match &self.reason {
+                EventReplayReason::CursorTooOld
+                | EventReplayReason::CursorAhead
+                | EventReplayReason::InvalidCursor => self.reason.clone(),
+                EventReplayReason::Unknown(_) => self.reason.clone(),
+                _ => EventReplayReason::SnapshotRequired,
+            }
+        } else if self.events.is_empty() {
+            EventReplayReason::Empty
+        } else {
+            match &self.reason {
+                EventReplayReason::Unknown(_) => self.reason.clone(),
+                _ => EventReplayReason::Available,
+            }
+        }
+    }
+
+    /// Update the derived reason for a cursor while leaving all wire fields
+    /// and unknown fields untouched.
+    pub fn classify_cursor(&mut self, after: i64) {
+        self.reason = self.reason_for_cursor(after);
     }
 }
 
@@ -661,6 +719,10 @@ pub enum RemoteError {
     InvalidResponse,
     #[error("remote response has an invalid protocol")]
     ProtocolMismatch,
+    #[error("remote reconnect attempt limit is invalid")]
+    InvalidReconnectAttempts,
+    #[error("remote event reconnect exceeded the page limit")]
+    ReconnectPageLimit,
     #[error("remote response status was {0}")]
     HttpStatus(StatusCode),
     #[error("remote request failed")]
@@ -677,6 +739,44 @@ pub enum RemoteError {
     InvalidMemoryProposalVersion,
     #[error("memory proposal source range is invalid")]
     InvalidMemoryProposalSourceRange,
+}
+
+impl RemoteError {
+    /// Return the HTTP status without exposing a response body or request
+    /// details in diagnostics.
+    pub fn http_status(&self) -> Option<StatusCode> {
+        match self {
+            Self::HttpStatus(status) => Some(*status),
+            _ => None,
+        }
+    }
+
+    /// Authentication and authorization failures are terminal for a reconnect
+    /// attempt.  Retrying with the same credential cannot repair either one.
+    pub fn is_authentication_error(&self) -> bool {
+        matches!(
+            self.http_status(),
+            Some(status) if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN
+        )
+    }
+
+    /// Transport failures and explicitly transient HTTP statuses may be
+    /// retried.  Auth, redirect, protocol, and validation failures are not.
+    pub fn is_retryable_reconnect_error(&self) -> bool {
+        match self {
+            Self::Transport => true,
+            Self::HttpStatus(status) => {
+                status.is_server_error()
+                    || matches!(
+                        *status,
+                        StatusCode::REQUEST_TIMEOUT
+                            | StatusCode::TOO_EARLY
+                            | StatusCode::TOO_MANY_REQUESTS
+                    )
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
