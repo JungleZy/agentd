@@ -4,6 +4,33 @@ use thiserror::Error;
 use crate::capabilities::{capabilities_for, AgentCapabilities, PromptDeliveryMode};
 use crate::probe::{probe_agent_with_options, AgentProbeOptions, AgentProbeReport, ProbeStatus};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpStdioServerConfig {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+}
+
+impl McpStdioServerConfig {
+    pub fn new(
+        name: impl Into<String>,
+        command: impl Into<String>,
+        args: Vec<String>,
+    ) -> Result<Self, AdapterError> {
+        let config = Self {
+            name: name.into(),
+            command: command.into(),
+            args,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<(), AdapterError> {
+        validate_mcp_server_config(self)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentLaunchRequest {
     pub kind: AgentKind,
@@ -44,6 +71,8 @@ pub struct AgentLaunchOptions {
     pub launch_mode: LaunchMode,
     pub prompt_delivery: PromptDelivery,
     pub extra_env: Vec<(String, String)>,
+    pub model: Option<String>,
+    pub mcp_servers: Vec<McpStdioServerConfig>,
     pub preflight_probe: bool,
     pub resolve_program_path: bool,
     pub probe_options: Option<AgentProbeOptions>,
@@ -63,6 +92,32 @@ impl AgentLaunchOptions {
     pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.extra_env.push((key.into(), value.into()));
         self
+    }
+
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    pub fn try_with_model(mut self, model: impl Into<String>) -> Result<Self, AdapterError> {
+        let model = model.into();
+        validate_model(&model)?;
+        self.model = Some(model);
+        Ok(self)
+    }
+
+    pub fn with_mcp_server(mut self, server: McpStdioServerConfig) -> Self {
+        self.mcp_servers.push(server);
+        self
+    }
+
+    pub fn try_with_mcp_server(
+        mut self,
+        server: McpStdioServerConfig,
+    ) -> Result<Self, AdapterError> {
+        server.validate()?;
+        self.mcp_servers.push(server);
+        Ok(self)
     }
 
     pub fn with_preflight_probe(mut self, enabled: bool) -> Self {
@@ -105,6 +160,26 @@ pub enum AdapterError {
     ArgumentContainsNul,
     #[error("agent prompt contains a NUL byte")]
     PromptContainsNul,
+    #[error("agent model is empty")]
+    EmptyModel,
+    #[error("agent model contains a NUL byte")]
+    ModelContainsNul,
+    #[error("agent model contains a control character")]
+    InvalidModel,
+    #[error("MCP server name is empty")]
+    EmptyMcpServerName,
+    #[error("MCP server name is invalid")]
+    InvalidMcpServerName,
+    #[error("MCP server name is too long")]
+    McpServerNameTooLong,
+    #[error("MCP server command is empty")]
+    EmptyMcpServerCommand,
+    #[error("MCP server command contains a NUL byte")]
+    McpServerCommandContainsNul,
+    #[error("MCP server command contains a control character")]
+    InvalidMcpServerCommand,
+    #[error("MCP server argument contains a NUL byte")]
+    McpServerArgumentContainsNul,
     #[error("environment variable key is invalid")]
     InvalidEnvironmentKey,
     #[error("environment variable {0} contains a NUL byte")]
@@ -163,6 +238,7 @@ impl AgentAdapter for DefaultAgentAdapter {
         let capabilities = self.capabilities(request.kind);
         let mut program = resolve_command_program(request)?;
         validate_args_and_prompts(request)?;
+        validate_launch_options(options)?;
         let mut warnings = Vec::new();
 
         let probe = if options.preflight_probe || options.resolve_program_path {
@@ -207,6 +283,21 @@ impl AgentAdapter for DefaultAgentAdapter {
         }
 
         let mut args = request.args.clone();
+        let mut generated_env = Vec::new();
+        apply_model_option(
+            &capabilities,
+            options,
+            &mut args,
+            &mut generated_env,
+            &mut warnings,
+        );
+        apply_mcp_options(
+            &capabilities,
+            &options.mcp_servers,
+            &mut args,
+            &mut generated_env,
+            &mut warnings,
+        );
         let prompt = compose_prompt(
             request.system_prompt.as_deref(),
             request.task_prompt.as_deref(),
@@ -220,7 +311,8 @@ impl AgentAdapter for DefaultAgentAdapter {
             &mut warnings,
         )?;
 
-        let env = build_launch_env(&capabilities, requires_pty, &options.extra_env)?;
+        generated_env.extend(options.extra_env.iter().cloned());
+        let env = build_launch_env(&capabilities, requires_pty, &generated_env)?;
 
         Ok(AgentLaunchPlan {
             kind: request.kind,
@@ -380,6 +472,204 @@ fn push_cli_prompt(args: &mut Vec<String>, prompt: &str, positional: bool) {
         args.push("--".to_string());
     }
     args.push(cli_prompt.to_string());
+}
+
+fn validate_launch_options(options: &AgentLaunchOptions) -> Result<(), AdapterError> {
+    if let Some(model) = options.model.as_deref() {
+        validate_model(model)?;
+    }
+    for server in &options.mcp_servers {
+        server.validate()?;
+    }
+    Ok(())
+}
+
+fn validate_model(model: &str) -> Result<(), AdapterError> {
+    if model.is_empty() || model.trim().is_empty() {
+        return Err(AdapterError::EmptyModel);
+    }
+    if model.contains('\0') {
+        return Err(AdapterError::ModelContainsNul);
+    }
+    if model.chars().any(char::is_control) {
+        return Err(AdapterError::InvalidModel);
+    }
+    Ok(())
+}
+
+fn validate_mcp_server_config(server: &McpStdioServerConfig) -> Result<(), AdapterError> {
+    if server.name.is_empty() {
+        return Err(AdapterError::EmptyMcpServerName);
+    }
+    if server.name.len() > 64 {
+        return Err(AdapterError::McpServerNameTooLong);
+    }
+    if !server
+        .name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        return Err(AdapterError::InvalidMcpServerName);
+    }
+
+    if server.command.is_empty() || server.command.trim().is_empty() {
+        return Err(AdapterError::EmptyMcpServerCommand);
+    }
+    if server.command.contains('\0') {
+        return Err(AdapterError::McpServerCommandContainsNul);
+    }
+    if server.command.chars().any(char::is_control) {
+        return Err(AdapterError::InvalidMcpServerCommand);
+    }
+    if server.args.iter().any(|argument| argument.contains('\0')) {
+        return Err(AdapterError::McpServerArgumentContainsNul);
+    }
+    Ok(())
+}
+
+fn apply_model_option(
+    capabilities: &AgentCapabilities,
+    options: &AgentLaunchOptions,
+    args: &mut Vec<String>,
+    generated_env: &mut Vec<(String, String)>,
+    warnings: &mut Vec<String>,
+) {
+    let Some(model) = options.model.as_deref() else {
+        return;
+    };
+
+    if capabilities.supports_model_flag {
+        if let Some(flag) = capabilities.model_flag {
+            args.insert(0, model.to_string());
+            args.insert(0, flag.to_string());
+        }
+    } else {
+        generated_env.push(("AGENTD_MODEL".to_string(), model.to_string()));
+        warnings.push(format!(
+            "{} has no native model flag; passing the selected model through AGENTD_MODEL.",
+            capabilities.display_name
+        ));
+    }
+}
+
+fn apply_mcp_options(
+    capabilities: &AgentCapabilities,
+    servers: &[McpStdioServerConfig],
+    args: &mut Vec<String>,
+    generated_env: &mut Vec<(String, String)>,
+    warnings: &mut Vec<String>,
+) {
+    if servers.is_empty() {
+        return;
+    }
+
+    match capabilities.mcp_injection_mode {
+        crate::capabilities::McpInjectionMode::CodexConfigFlag => {
+            for server in servers {
+                args.push("-c".to_string());
+                args.push(format!(
+                    "mcp_servers.{}.command=\"{}\"",
+                    server.name,
+                    escape_toml_basic(&server.command)
+                ));
+                args.push("-c".to_string());
+                let encoded_args = server
+                    .args
+                    .iter()
+                    .map(|argument| format!("\"{}\"", escape_toml_basic(argument)))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                args.push(format!(
+                    "mcp_servers.{}.args=[{}]",
+                    server.name, encoded_args
+                ));
+            }
+        }
+        crate::capabilities::McpInjectionMode::ClaudeMcpConfigJson => {
+            args.push("--mcp-config".to_string());
+            args.push(build_mcp_json(servers));
+        }
+        crate::capabilities::McpInjectionMode::EnvJsonFallback => {
+            generated_env.push((
+                "AGENTD_MCP_SERVERS_JSON".to_string(),
+                build_mcp_json(servers),
+            ));
+            warnings.push(format!(
+                "{} has no native MCP CLI flag; passing stdio MCP servers through AGENTD_MCP_SERVERS_JSON.",
+                capabilities.display_name
+            ));
+        }
+    }
+}
+
+fn build_mcp_json(servers: &[McpStdioServerConfig]) -> String {
+    let mut output = String::from("{\"mcpServers\":{");
+    for (index, server) in servers.iter().enumerate() {
+        if index > 0 {
+            output.push(',');
+        }
+        output.push('"');
+        output.push_str(&escape_json_string(&server.name));
+        output.push_str("\":{\"command\":\"");
+        output.push_str(&escape_json_string(&server.command));
+        output.push_str("\",\"args\":[");
+        for (argument_index, argument) in server.args.iter().enumerate() {
+            if argument_index > 0 {
+                output.push(',');
+            }
+            output.push('"');
+            output.push_str(&escape_json_string(argument));
+            output.push('"');
+        }
+        output.push_str("]}");
+    }
+    output.push_str("}}");
+    output
+}
+
+fn escape_json_string(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\u{08}' => escaped.push_str("\\b"),
+            '\u{0c}' => escaped.push_str("\\f"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            character if character.is_control() => push_unicode_escape(&mut escaped, character),
+            character => escaped.push(character),
+        }
+    }
+    escaped
+}
+
+fn escape_toml_basic(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\u{08}' => escaped.push_str("\\b"),
+            '\u{0c}' => escaped.push_str("\\f"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            character if character.is_control() => push_unicode_escape(&mut escaped, character),
+            character => escaped.push(character),
+        }
+    }
+    escaped
+}
+
+fn push_unicode_escape(output: &mut String, character: char) {
+    let code = character as u32;
+    if code <= 0xffff {
+        output.push_str(&format!("\\u{code:04x}"));
+    } else {
+        output.push_str(&format!("\\U{code:08x}"));
+    }
 }
 
 fn build_launch_env(
