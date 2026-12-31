@@ -340,24 +340,36 @@ fn dispatch_message_inner(
     let mentions = request
         .mentions
         .into_iter()
-        .map(|m| match m {
-            DispatchHttpMention::Bot {
-                bot_id,
-                name,
-                syntax,
-            } => agentd_orchestration::MessageMentionTarget::Resolved(
-                agentd_orchestration::BotMention {
+        .map(|m| -> Result<_, ApiError> {
+            Ok(match m {
+                DispatchHttpMention::Bot {
                     bot_id,
-                    name: name.unwrap_or_default(),
-                    syntax: syntax.unwrap_or_default(),
-                    ordinal: 0,
-                },
-            ),
-            DispatchHttpMention::Unknown { syntax, ordinal } => {
-                agentd_orchestration::MessageMentionTarget::Unknown { syntax, ordinal }
-            }
+                    name,
+                    syntax,
+                } => {
+                    if state
+                        .database
+                        .get_bot(bot_id)
+                        .map(|bot| bot.project_id != project_id)
+                        .unwrap_or(true)
+                    {
+                        return Err(ApiError::Forbidden);
+                    }
+                    agentd_orchestration::MessageMentionTarget::Resolved(
+                        agentd_orchestration::BotMention {
+                            bot_id,
+                            name: name.unwrap_or_default(),
+                            syntax: syntax.unwrap_or_default(),
+                            ordinal: 0,
+                        },
+                    )
+                }
+                DispatchHttpMention::Unknown { syntax, ordinal } => {
+                    agentd_orchestration::MessageMentionTarget::Unknown { syntax, ordinal }
+                }
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
     let plan = agentd_orchestration::DispatchPlanRequest::new(
         project_id,
         request.message_id,
