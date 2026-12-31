@@ -3,8 +3,8 @@ use super::*;
 pub type ProcessId = Uuid;
 
 pub(crate) const OUTPUT_LIMIT_BYTES: usize = 256 * 1024;
-pub(crate) const STOP_TIMEOUT: Duration = Duration::from_secs(5);
-pub(crate) const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const STOP_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 pub enum ProcessStatus {
@@ -13,6 +13,22 @@ pub enum ProcessStatus {
     Exited(Option<i32>),
     Failed,
     Stopped,
+}
+
+/// A read-only diagnostic view of a managed process.
+///
+/// This snapshot intentionally contains process identity, lifecycle state, and
+/// output accounting only. It never includes environment variables, stdin, or
+/// any other input-sensitive process data.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ProcessSnapshot {
+    pub process_id: ProcessId,
+    pub run_id: Option<RunId>,
+    pub status: ProcessStatus,
+    pub is_pty: bool,
+    pub os_pid: Option<u32>,
+    pub buffered_bytes: usize,
+    pub last_sequence: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -185,6 +201,8 @@ pub(crate) struct ManagedProcess {
     pub(crate) output_redactor: Option<Arc<StdMutex<OutputRedactor>>>,
     pub(crate) reader_tasks: Mutex<Vec<JoinHandle<()>>>,
     pub(crate) waiter_task: Mutex<Option<JoinHandle<()>>>,
+    pub(crate) active_counter: Arc<AtomicUsize>,
+    pub(crate) completion_reported: AtomicBool,
 }
 
 pub(crate) struct OutputRedactor {

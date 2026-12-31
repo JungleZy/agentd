@@ -2,8 +2,11 @@
 
 use super::*;
 
+#[cfg(any(unix, windows))]
+use tokio::time::{timeout, Duration};
+
 #[cfg(unix)]
-use tokio::time::{sleep, Duration};
+use tokio::time::sleep;
 
 #[cfg(unix)]
 #[tokio::test]
@@ -24,6 +27,12 @@ async fn captures_output_and_exit_status_before_wait_returns() {
     assert_eq!(output.len(), 1);
     assert_eq!(output[0].sequence, 1);
     assert_eq!(output[0].data, b"hello");
+    let snapshot = manager.inspect(process_id).await.expect("snapshot reads");
+    assert!(!snapshot.is_pty);
+    assert!(snapshot.os_pid.is_some());
+    assert_eq!(snapshot.buffered_bytes, 5);
+    assert_eq!(snapshot.last_sequence, 1);
+    assert_eq!(manager.active_count(), 0);
 }
 
 #[cfg(unix)]
@@ -87,6 +96,122 @@ async fn stopping_a_process_during_wait_reaps_it_and_is_idempotent() {
             .expect("wait succeeds"),
         ProcessStatus::Stopped
     );
+    assert_eq!(manager.active_count(), 0);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn stopping_a_process_during_wait_reaps_it_and_is_idempotent() {
+    let manager = ProcessManager::default();
+    let process_id = manager
+        .spawn(
+            None,
+            "cmd.exe",
+            &["/C".to_string(), "ping 127.0.0.1 -n 30 > NUL".to_string()],
+            ".",
+        )
+        .await
+        .expect("process starts");
+    let waiter = {
+        let manager = manager.clone();
+        tokio::spawn(async move { manager.wait(process_id).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    timeout(Duration::from_secs(3), manager.stop(process_id))
+        .await
+        .expect("stop returns")
+        .expect("process stops");
+    manager
+        .stop(process_id)
+        .await
+        .expect("second stop succeeds");
+    assert_eq!(
+        waiter
+            .await
+            .expect("wait task joins")
+            .expect("wait succeeds"),
+        ProcessStatus::Stopped
+    );
+    assert_eq!(manager.active_count(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inspect_reports_pipe_lifecycle_and_output_accounting() {
+    let manager = ProcessManager::default();
+    assert_eq!(manager.active_count(), 0);
+    let process_id = manager
+        .spawn(
+            None,
+            "sh",
+            &["-c".to_string(), "while :; do sleep 1; done".to_string()],
+            ".",
+        )
+        .await
+        .expect("process starts");
+    assert_eq!(manager.active_count(), 1);
+    let running = manager.inspect(process_id).await.expect("snapshot reads");
+    assert_eq!(running.process_id, process_id);
+    assert_eq!(running.run_id, None);
+    assert!(matches!(
+        running.status,
+        ProcessStatus::Starting | ProcessStatus::Running
+    ));
+    assert!(!running.is_pty);
+    assert!(running.os_pid.is_some());
+    assert_eq!(running.buffered_bytes, 0);
+    assert_eq!(running.last_sequence, 0);
+
+    manager.stop(process_id).await.expect("process stops");
+    let stopped = manager
+        .inspect(process_id)
+        .await
+        .expect("stopped snapshot reads");
+    assert_eq!(stopped.status, ProcessStatus::Stopped);
+    assert_eq!(stopped.buffered_bytes, 0);
+    assert_eq!(stopped.last_sequence, 0);
+    assert_eq!(manager.active_count(), 0);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn inspect_reports_pipe_lifecycle_and_output_accounting() {
+    let manager = ProcessManager::default();
+    assert_eq!(manager.active_count(), 0);
+    let process_id = manager
+        .spawn(
+            None,
+            "cmd.exe",
+            &["/C".to_string(), "ping 127.0.0.1 -n 30 > NUL".to_string()],
+            ".",
+        )
+        .await
+        .expect("process starts");
+    assert_eq!(manager.active_count(), 1);
+    let running = manager.inspect(process_id).await.expect("snapshot reads");
+    assert_eq!(running.process_id, process_id);
+    assert_eq!(running.run_id, None);
+    assert!(matches!(
+        running.status,
+        ProcessStatus::Starting | ProcessStatus::Running
+    ));
+    assert!(!running.is_pty);
+    assert!(running.os_pid.is_some());
+    assert_eq!(running.buffered_bytes, 0);
+    assert_eq!(running.last_sequence, 0);
+
+    timeout(Duration::from_secs(3), manager.stop(process_id))
+        .await
+        .expect("stop returns")
+        .expect("process stops");
+    let stopped = manager
+        .inspect(process_id)
+        .await
+        .expect("stopped snapshot reads");
+    assert_eq!(stopped.status, ProcessStatus::Stopped);
+    assert_eq!(stopped.buffered_bytes, 0);
+    assert_eq!(stopped.last_sequence, 0);
+    assert_eq!(manager.active_count(), 0);
 }
 
 #[cfg(unix)]
@@ -140,6 +265,13 @@ async fn pty_captures_output_and_resizes() {
         )
         .await
         .expect("PTY process starts");
+    let snapshot = manager
+        .inspect(process_id)
+        .await
+        .expect("PTY snapshot reads");
+    assert!(snapshot.is_pty);
+    assert!(snapshot.os_pid.is_some());
+    assert_eq!(manager.active_count(), 1);
     manager
         .resize(
             process_id,
@@ -160,6 +292,7 @@ async fn pty_captures_output_and_resizes() {
         chunk.stream == OutputStream::Pty
             && chunk.data.windows(10).any(|data| data == b"pty-output")
     }));
+    assert_eq!(manager.active_count(), 0);
 }
 
 #[cfg(unix)]
@@ -178,6 +311,30 @@ async fn shutdown_stops_long_processes_without_hanging() {
     timeout(Duration::from_secs(2), manager.shutdown())
         .await
         .expect("shutdown completes");
+    assert_eq!(manager.active_count(), 0);
+    assert!(matches!(
+        manager.status(process_id).await,
+        Err(ProcessError::NotFound(_))
+    ));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn shutdown_stops_long_processes_without_hanging() {
+    let manager = ProcessManager::default();
+    let process_id = manager
+        .spawn(
+            None,
+            "cmd.exe",
+            &["/C".to_string(), "ping 127.0.0.1 -n 30 > NUL".to_string()],
+            ".",
+        )
+        .await
+        .expect("process starts");
+    timeout(Duration::from_secs(3), manager.shutdown())
+        .await
+        .expect("shutdown completes");
+    assert_eq!(manager.active_count(), 0);
     assert!(matches!(
         manager.status(process_id).await,
         Err(ProcessError::NotFound(_))

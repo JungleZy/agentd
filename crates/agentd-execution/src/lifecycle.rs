@@ -12,17 +12,31 @@ pub(crate) async fn stop_process(process: &Arc<ManagedProcess>) -> Result<(), Pr
         .is_err()
     {
         let _ = request_stop(process).await;
-        return Err(ProcessError::Io(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "process did not exit before the stop timeout",
-        )));
+        // A child that does not report an exit in time must not keep the
+        // manager or its shutdown path blocked forever. Drop the readers and
+        // publish the terminal state after the bounded kill attempt. The
+        // waiter is aborted below because it still owns the child handle.
+        process.abort_readers().await;
+        process.finalize(ProcessStatus::Stopped).await;
+        if let Some(task) = process.waiter_task.lock().await.take() {
+            task.abort();
+        }
+        return Ok(());
     }
     if timeout(OUTPUT_DRAIN_TIMEOUT, process.finished.wait())
         .await
         .is_err()
     {
         process.abort_readers().await;
-        let _ = timeout(OUTPUT_DRAIN_TIMEOUT, process.finished.wait()).await;
+        if timeout(OUTPUT_DRAIN_TIMEOUT, process.finished.wait())
+            .await
+            .is_err()
+        {
+            process.finalize(ProcessStatus::Stopped).await;
+            if let Some(task) = process.waiter_task.lock().await.take() {
+                task.abort();
+            }
+        }
     }
     Ok(())
 }
@@ -41,7 +55,11 @@ pub(crate) async fn request_stop(process: &ManagedProcess) -> Result<(), Process
                 if pid.is_some() {
                     return force_kill_process(pid);
                 }
-                #[cfg(not(unix))]
+                #[cfg(windows)]
+                if pid.is_some() {
+                    force_kill_process(pid)?;
+                }
+                #[cfg(not(any(unix, windows)))]
                 let _ = pid;
                 killer
                     .lock()
@@ -74,6 +92,22 @@ pub(crate) fn force_kill_process(pid: Option<u32>) -> Result<(), ProcessError> {
                 return Err(ProcessError::Io(error));
             }
         }
+    }
+    #[cfg(windows)]
+    if let Some(pid) = pid {
+        // taskkill is the Windows equivalent of killing the private Unix
+        // process group. It recursively terminates descendants so agent CLI
+        // grandchildren cannot retain worktree handles after a stop request.
+        // A process that already exited is deliberately ignored. The caller
+        // still performs the native child/PTY kill immediately afterwards.
+        let _ = std::process::Command::new("taskkill")
+            .arg("/T")
+            .arg("/F")
+            .arg("/PID")
+            .arg(pid.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
     #[cfg(not(unix))]
     let _ = pid;
@@ -137,6 +171,9 @@ pub(crate) fn spawn_blocking_reader(
 }
 
 pub(crate) async fn record_output(process: Arc<ManagedProcess>, chunk: OutputChunk) {
+    if process.completion_reported.load(Ordering::Acquire) {
+        return;
+    }
     let Some(chunk) = redact_output_chunk(&process, chunk) else {
         return;
     };
@@ -144,6 +181,9 @@ pub(crate) async fn record_output(process: Arc<ManagedProcess>, chunk: OutputChu
 }
 
 async fn record_output_raw(process: Arc<ManagedProcess>, chunk: OutputChunk) {
+    if process.completion_reported.load(Ordering::Acquire) {
+        return;
+    }
     let mut output = process.output.lock().await;
     output.push_back(chunk.clone());
     let mut size: usize = output.iter().map(|item| item.data.len()).sum();
@@ -235,20 +275,19 @@ pub(crate) fn spawn_waiter(process: Arc<ManagedProcess>, child: WaitableChild) -
         process.child_reaped.finish_one();
         #[cfg(windows)]
         process.close_pty_handles();
-        process.readers_done.wait().await;
+        if timeout(OUTPUT_DRAIN_TIMEOUT, process.readers_done.wait())
+            .await
+            .is_err()
+        {
+            process.abort_readers().await;
+        }
         flush_redacted_output(process.clone()).await;
         let final_status = if process.stop_requested.load(Ordering::Acquire) {
             ProcessStatus::Stopped
         } else {
             child_status
         };
-        *process.status.lock().await = final_status;
-        let _ = process.events.send(ProcessEvent::Exited {
-            process_id: process.process_id,
-            run_id: process.run_id,
-            status: final_status,
-        });
-        process.finished.finish_one();
+        process.finalize(final_status).await;
     })
 }
 
@@ -280,5 +319,19 @@ impl ManagedProcess {
         if let Some(task) = self.waiter_task.lock().await.take() {
             task.abort();
         }
+    }
+
+    pub(crate) async fn finalize(&self, status: ProcessStatus) {
+        if self.completion_reported.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        *self.status.lock().await = status;
+        let _ = self.events.send(ProcessEvent::Exited {
+            process_id: self.process_id,
+            run_id: self.run_id,
+            status,
+        });
+        self.finished.finish_one();
+        self.active_counter.fetch_sub(1, Ordering::AcqRel);
     }
 }

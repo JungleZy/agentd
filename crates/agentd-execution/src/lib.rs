@@ -36,8 +36,8 @@ pub(crate) use types::{
     OUTPUT_DRAIN_TIMEOUT, OUTPUT_LIMIT_BYTES, STOP_TIMEOUT,
 };
 pub use types::{
-    OutputChunk, OutputStream, ProcessError, ProcessEvent, ProcessId, ProcessStatus,
-    TerminalAttachment, TerminalSize,
+    OutputChunk, OutputStream, ProcessError, ProcessEvent, ProcessId, ProcessSnapshot,
+    ProcessStatus, TerminalAttachment, TerminalSize,
 };
 
 #[cfg(test)]
