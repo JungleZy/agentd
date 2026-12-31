@@ -1128,3 +1128,33 @@ expected version claim。claim 成功后才允许执行 Git、进程或 worktree
 和 command receipt，不重新执行副作用。Host 重启时保留 pending、running 和
 needs_reconcile 记录，协调器依据当前领域状态决定完成、失败或保持待人工处理，
 不会从不确定状态自动重新 spawn、merge 或 push。
+
+### 15.1 Run and terminal side effects
+
+Run start、start-agent、restart 和 stop，以及 terminal attach 和 terminal stop
+都使用同一套 operation intent。HTTP 请求可以在 JSON 中提供 `request_id`，也可以通过
+`X-Request-Id` 或 `Idempotency-Key` 提供。成功的重复请求返回相同的 operation receipt，
+不会再次启动进程或重复停止进程。没有提供 request ID 的旧客户端仍可调用接口，但不能获得
+跨请求的幂等保证。
+
+Run start intent 只记录 Run ID、PTY 标志和参数数量。它不记录命令文本、环境值、secret
+引用、工作目录或 provider 诊断。进程启动失败会以固定的机器错误码结算，操作系统错误文本
+不进入响应、事件或日志。进程已经启动而 Run 状态、订阅或 operation 结算写入失败时，操作
+进入 `needs_reconcile`，服务不会猜测进程是否已停止，也不会自动重启。
+
+Run stop 先持久化 `CancelRequested`，再调用进程管理器。进程不存在、停止结果不确定或取消
+状态无法结算时，operation 进入 `needs_reconcile`。已经处于终态的 Run 仍会写入幂等成功
+receipt。restart 在创建 replacement Run 前写入 intent，重复请求只返回首次 replacement
+的 receipt。崩溃窗口中已有 queued replacement 时，服务保持不确定状态并等待显式 retry 或
+人工 reconcile，不会创建第二个 Run。
+
+Terminal attach 在 websocket upgrade 前写入并 claim intent。`after` 游标随 intent 和
+`terminal.ready` 返回，重连只回放游标后的 PTY 输出。断开 terminal websocket 不停止 Run。
+Terminal stop 消息沿用 Run stop 的 intent 和结算规则。attach、stop 或进程 waiter 发现
+进程已经从本地进程管理器丢失时，只记录 `needs_reconcile` 并发送固定脱敏错误。reconcile
+只推进已存在 terminal process 的状态和输出游标，不调用 spawn。
+
+服务启动时先把未结算 Run 交给存储恢复，再为原本活跃的 Run 写入 `run.recovery`
+`needs_reconcile` operation。启动路径不会根据旧的 command、args、environment 或 worktree
+路径重新构造 launch plan，也不会自动创建 replacement Run。协调器或用户必须明确决定
+失败、停止、重试或保持待处理状态。

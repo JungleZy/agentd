@@ -7,27 +7,107 @@ struct LaunchDiagnostics {
     redacted_values: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct StartRunEnvelope {
+    request_id: Option<Uuid>,
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct StartAgentRunEnvelope {
+    request_id: Option<Uuid>,
+    #[serde(flatten)]
+    request: StartAgentRunRequest,
+}
+
+#[derive(Debug, Clone)]
+struct RunOperationContext {
+    operation: agentd_storage::OperationRecord,
+    settle: bool,
+    external_ref_prefix: Option<&'static str>,
+}
+
+fn run_operation_intent(
+    run_id: RunId,
+    operation: &str,
+    use_pty: bool,
+    arg_count: usize,
+) -> serde_json::Value {
+    json!({
+        "run_id": run_id,
+        "operation": operation,
+        "use_pty": use_pty,
+        "arg_count": arg_count,
+    })
+}
+
+fn operation_external_ref(prefix: Option<&str>, run_id: RunId, process_id: ProcessId) -> String {
+    match prefix {
+        Some(prefix) => format!("{prefix}:{run_id}:{process_id}"),
+        None => process_id.to_string(),
+    }
+}
+
+fn process_id_from_external_ref(external_ref: Option<&str>) -> Option<ProcessId> {
+    external_ref
+        .and_then(|value| value.rsplit(':').next())
+        .and_then(|value| value.parse().ok())
+}
+
+fn run_id_from_external_ref(external_ref: Option<&str>) -> Option<RunId> {
+    external_ref
+        .and_then(|value| value.split(':').nth_back(1))
+        .and_then(|value| value.parse().ok())
+}
+
+fn fail_run_operation(database: &Database, context: &RunOperationContext, code: &'static str) {
+    if context.settle {
+        let _ = database.fail_operation(context.operation.id, context.operation.version, code);
+    }
+}
+
 pub(crate) async fn start_run(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(run_id): Path<RunId>,
-    Json(request): Json<StartRunRequest>,
+    Json(request): Json<StartRunEnvelope>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     authenticate(&headers, &state, "run:control")?;
     if request.command.trim().is_empty() {
         return Err(ApiError::BadRequest("command is required".to_string()));
     }
-    launch_run(state, run_id, request.command, request.args, false, None).await
+    let request_id = request_id_from_headers(&headers, request.request_id, Uuid::new_v4())?;
+    launch_run(
+        state,
+        run_id,
+        request.command,
+        request.args,
+        false,
+        None,
+        request_id,
+    )
+    .await
 }
 
 pub(crate) async fn start_agent_run(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(run_id): Path<RunId>,
-    Json(request): Json<StartAgentRunRequest>,
+    Json(request): Json<StartAgentRunEnvelope>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let client = authenticate(&headers, &state, "run:control")?;
-    launch_agent_run(state, run_id, request, &client.granted_scopes).await
+    let request_id = request_id_from_headers(&headers, request.request_id, Uuid::new_v4())?;
+    launch_agent_run(
+        state,
+        run_id,
+        request.request,
+        &client.granted_scopes,
+        request_id,
+        None,
+    )
+    .await
 }
 
 pub(crate) async fn run_mcp_config(
@@ -86,7 +166,7 @@ pub(crate) async fn restart_run(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(run_id): Path<RunId>,
-    Json(request): Json<StartAgentRunRequest>,
+    Json(request): Json<StartAgentRunEnvelope>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let client = authenticate(&headers, &state, "run:control")?;
     let run = state.database.get_run(run_id)?;
@@ -101,14 +181,64 @@ pub(crate) async fn restart_run(
             "run must be stopped before it can restart".to_string(),
         ));
     }
-    let replacement = state.database.create_run(
+    let request_id = request_id_from_headers(&headers, request.request_id, Uuid::new_v4())?;
+    let operation = create_run_operation(
+        &state.database,
+        request_id,
+        "run.restart",
+        &run,
+        run_operation_intent(run.id, "restart", true, request.request.args.len()),
+    )?;
+    if matches!(operation.status, agentd_storage::OperationStatus::Succeeded) {
+        let replacement_id = run_id_from_external_ref(operation.external_ref.as_deref());
+        let replacement = replacement_id
+            .and_then(|id| state.database.get_run(id).ok())
+            .unwrap_or(run.clone());
+        let mut response = operation_receipt(&operation);
+        response["run"] = json!(replacement);
+        response["restarted_from"] = json!(run.id);
+        if let Some(process_id) = process_id_from_external_ref(operation.external_ref.as_deref()) {
+            response["process_id"] = json!(process_id);
+        }
+        return Ok((StatusCode::OK, Json(response)));
+    }
+    if matches!(operation.status, agentd_storage::OperationStatus::Running) {
+        let mut response = operation_receipt(&operation);
+        response["restarted_from"] = json!(run.id);
+        return Ok((StatusCode::ACCEPTED, Json(response)));
+    }
+    let operation = state
+        .database
+        .claim_operation(operation.id, operation.version)?;
+    let replacement = match state.database.create_run(
         run.project_id,
         run.task_id,
         run.bot_id,
         run.worktree_path.clone(),
-    )?;
-    let (status, Json(mut response)) =
-        launch_agent_run(state, replacement.id, request, &client.granted_scopes).await?;
+    ) {
+        Ok(replacement) => replacement,
+        Err(error) => {
+            let _ = state.database.needs_reconcile_operation(
+                operation.id,
+                operation.version,
+                "run_restart_create_failed",
+            );
+            return Err(ApiError::Storage(error));
+        }
+    };
+    let (status, Json(mut response)) = launch_agent_run(
+        state,
+        replacement.id,
+        request.request,
+        &client.granted_scopes,
+        request_id,
+        Some(RunOperationContext {
+            operation,
+            settle: true,
+            external_ref_prefix: Some("restart"),
+        }),
+    )
+    .await?;
     response["restarted_from"] = json!(run.id);
     Ok((status, Json(response)))
 }
@@ -118,12 +248,72 @@ async fn launch_agent_run(
     run_id: RunId,
     request: StartAgentRunRequest,
     granted_scopes: &[String],
+    request_id: Uuid,
+    operation: Option<RunOperationContext>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let secret_env = resolve_secret_env_refs(&state, &request.env_secret_refs).await?;
     let run = state.database.get_run(run_id)?;
-    let bot = state.database.get_bot(run.bot_id)?;
-    let task = state.database.get_task(run.task_id)?;
-    let project = state.database.get_project(run.project_id)?;
+    let operation = match operation {
+        Some(operation) => operation,
+        None => {
+            let operation = create_run_operation(
+                &state.database,
+                request_id,
+                "run.start-agent",
+                &run,
+                run_operation_intent(run.id, "start_agent", true, request.args.len()),
+            )?;
+            if matches!(operation.status, agentd_storage::OperationStatus::Succeeded) {
+                let mut response = operation_receipt(&operation);
+                response["run"] = json!(run);
+                if let Some(process_id) =
+                    process_id_from_external_ref(operation.external_ref.as_deref())
+                {
+                    response["process_id"] = json!(process_id);
+                }
+                return Ok((StatusCode::OK, Json(response)));
+            }
+            if matches!(operation.status, agentd_storage::OperationStatus::Running) {
+                let mut response = operation_receipt(&operation);
+                response["run"] = json!(run);
+                return Ok((StatusCode::ACCEPTED, Json(response)));
+            }
+            RunOperationContext {
+                operation: state
+                    .database
+                    .claim_operation(operation.id, operation.version)?,
+                settle: true,
+                external_ref_prefix: None,
+            }
+        }
+    };
+    let secret_env = match resolve_secret_env_refs(&state, &request.env_secret_refs).await {
+        Ok(secret_env) => secret_env,
+        Err(error) => {
+            fail_run_operation(&state.database, &operation, "run_secret_resolution_failed");
+            return Err(error);
+        }
+    };
+    let bot = match state.database.get_bot(run.bot_id) {
+        Ok(bot) => bot,
+        Err(error) => {
+            fail_run_operation(&state.database, &operation, "run_launch_context_failed");
+            return Err(ApiError::Storage(error));
+        }
+    };
+    let task = match state.database.get_task(run.task_id) {
+        Ok(task) => task,
+        Err(error) => {
+            fail_run_operation(&state.database, &operation, "run_launch_context_failed");
+            return Err(ApiError::Storage(error));
+        }
+    };
+    let project = match state.database.get_project(run.project_id) {
+        Ok(project) => project,
+        Err(error) => {
+            fail_run_operation(&state.database, &operation, "run_launch_context_failed");
+            return Err(ApiError::Storage(error));
+        }
+    };
     let working_directory = run
         .worktree_path
         .clone()
@@ -149,14 +339,39 @@ async fn launch_agent_run(
         .with_resolve_program_path(true)
         .with_probe_options(AgentProbeOptions::default().with_working_dir(working_directory));
     if let Some(model) = request.model.as_deref() {
-        launch_options = launch_options.try_with_model(model.to_string())?;
+        launch_options = match launch_options.try_with_model(model.to_string()) {
+            Ok(options) => options,
+            Err(error) => {
+                fail_run_operation(&state.database, &operation, "run_launch_plan_failed");
+                return Err(ApiError::Adapter(error));
+            }
+        };
     }
     if request.auto_attach_mcp {
-        for server in load_project_mcp_servers(&project.root_path, granted_scopes).await? {
-            launch_options = launch_options.try_with_mcp_server(server)?;
+        let servers = match load_project_mcp_servers(&project.root_path, granted_scopes).await {
+            Ok(servers) => servers,
+            Err(error) => {
+                fail_run_operation(&state.database, &operation, "run_mcp_config_failed");
+                return Err(error);
+            }
+        };
+        for server in servers {
+            launch_options = match launch_options.try_with_mcp_server(server) {
+                Ok(options) => options,
+                Err(error) => {
+                    fail_run_operation(&state.database, &operation, "run_launch_plan_failed");
+                    return Err(ApiError::Adapter(error));
+                }
+            };
         }
     }
-    let launch_plan = build_launch_plan(&launch_request, &launch_options)?;
+    let launch_plan = match build_launch_plan(&launch_request, &launch_options) {
+        Ok(launch_plan) => launch_plan,
+        Err(error) => {
+            fail_run_operation(&state.database, &operation, "run_launch_plan_failed");
+            return Err(ApiError::Adapter(error));
+        }
+    };
     let redacted_values = secret_env
         .iter()
         .map(|(_, value)| value.clone())
@@ -182,6 +397,8 @@ async fn launch_agent_run(
             env,
             redacted_values,
         },
+        request_id,
+        Some(operation),
     )
     .await?;
     Ok((status, Json(response)))
@@ -575,6 +792,7 @@ pub(crate) async fn launch_run(
     args: Vec<String>,
     use_pty: bool,
     initial_input: Option<String>,
+    request_id: Uuid,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     launch_run_with_diagnostics(
         state,
@@ -584,10 +802,13 @@ pub(crate) async fn launch_run(
         use_pty,
         initial_input,
         LaunchDiagnostics::default(),
+        request_id,
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn launch_run_with_diagnostics(
     state: AppState,
     run_id: RunId,
@@ -596,25 +817,86 @@ async fn launch_run_with_diagnostics(
     use_pty: bool,
     initial_input: Option<String>,
     launch_diagnostics: LaunchDiagnostics,
+    request_id: Uuid,
+    operation_context: Option<RunOperationContext>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let run = state.database.get_run(run_id)?;
+    let operation_context = match operation_context {
+        Some(operation_context) => operation_context,
+        None => {
+            let operation = create_run_operation(
+                &state.database,
+                request_id,
+                "run.start",
+                &run,
+                run_operation_intent(run.id, "start", use_pty, args.len()),
+            )?;
+            if matches!(operation.status, agentd_storage::OperationStatus::Succeeded) {
+                let mut response = operation_receipt(&operation);
+                response["run"] = json!(run);
+                if let Some(process_id) =
+                    process_id_from_external_ref(operation.external_ref.as_deref())
+                {
+                    response["process_id"] = json!(process_id);
+                }
+                return Ok((StatusCode::OK, Json(response)));
+            }
+            if matches!(operation.status, agentd_storage::OperationStatus::Running) {
+                let mut response = operation_receipt(&operation);
+                response["run"] = json!(run);
+                return Ok((StatusCode::ACCEPTED, Json(response)));
+            }
+            RunOperationContext {
+                operation: state
+                    .database
+                    .claim_operation(operation.id, operation.version)?,
+                settle: true,
+                external_ref_prefix: None,
+            }
+        }
+    };
     if run.process_id.is_some()
         && matches!(
             run.status,
             agentd_domain::RunStatus::Starting | agentd_domain::RunStatus::Running
         )
     {
-        return Err(ApiError::BadRequest(
-            "run already has an active process".to_string(),
-        ));
+        let _ = state.database.needs_reconcile_operation(
+            operation_context.operation.id,
+            operation_context.operation.version,
+            "run_already_active",
+        );
+        let mut response = operation_receipt(&operation_context.operation);
+        response["run"] = json!(run);
+        return Ok((StatusCode::ACCEPTED, Json(response)));
     }
-    let project = state.database.get_project(run.project_id)?;
-    let starting = state.database.update_run(
+    let project = match state.database.get_project(run.project_id) {
+        Ok(project) => project,
+        Err(error) => {
+            fail_run_operation(
+                &state.database,
+                &operation_context,
+                "run_project_lookup_failed",
+            );
+            return Err(ApiError::Storage(error));
+        }
+    };
+    let starting = match state.database.update_run(
         run.id,
         run.version,
         agentd_domain::RunStatus::Starting,
         None,
-    )?;
+    ) {
+        Ok(starting) => starting,
+        Err(error) => {
+            fail_run_operation(
+                &state.database,
+                &operation_context,
+                "run_start_persist_failed",
+            );
+            return Err(ApiError::Storage(error));
+        }
+    };
     let working_directory = run
         .worktree_path
         .as_deref()
@@ -647,7 +929,7 @@ async fn launch_run_with_diagnostics(
     };
     let process_id = match process_id {
         Ok(process_id) => process_id,
-        Err(error) => {
+        Err(_error) => {
             if let Ok(failed) = state.database.update_run(
                 starting.id,
                 starting.version,
@@ -656,7 +938,19 @@ async fn launch_run_with_diagnostics(
             ) {
                 update_worktree_status_for_run(&state.database, &failed, WorktreeStatus::Retained);
             }
-            return Err(ApiError::Process(error));
+            if operation_context.settle {
+                let _ = state.database.fail_operation(
+                    operation_context.operation.id,
+                    operation_context.operation.version,
+                    "run_spawn_failed",
+                );
+            }
+            tracing::warn!(
+                run_id = %run_id,
+                error_code = "run_spawn_failed",
+                "run process spawn failed"
+            );
+            return Err(run_process_failure());
         }
     };
     let running = match state.database.update_run(
@@ -668,6 +962,18 @@ async fn launch_run_with_diagnostics(
         Ok(running) => running,
         Err(error) => {
             let _ = state.processes.stop(process_id).await;
+            if operation_context.settle {
+                let _ = state.database.needs_reconcile_operation(
+                    operation_context.operation.id,
+                    operation_context.operation.version,
+                    "run_persist_failed",
+                );
+            }
+            tracing::error!(
+                run_id = %run_id,
+                error_code = "run_persist_failed",
+                "run state persistence failed after process spawn"
+            );
             return Err(ApiError::Storage(error));
         }
     };
@@ -679,14 +985,38 @@ async fn launch_run_with_diagnostics(
             agentd_domain::RunStatus::Failed,
             Some(process_id),
         );
+        if operation_context.settle {
+            let _ = state.database.needs_reconcile_operation(
+                operation_context.operation.id,
+                operation_context.operation.version,
+                "run_task_persist_failed",
+            );
+        }
+        tracing::error!(
+            run_id = %run_id,
+            error_code = "run_task_persist_failed",
+            "run task state persistence failed"
+        );
         return Err(ApiError::Storage(error));
     }
     update_worktree_status_for_run(&state.database, &running, WorktreeStatus::Active);
     let message_events = match state.processes.subscribe(process_id).await {
         Ok(events) => events,
-        Err(error) => {
+        Err(_error) => {
             let _ = state.processes.stop(process_id).await;
-            return Err(ApiError::Process(error));
+            if operation_context.settle {
+                let _ = state.database.needs_reconcile_operation(
+                    operation_context.operation.id,
+                    operation_context.operation.version,
+                    "run_subscribe_failed",
+                );
+            }
+            tracing::warn!(
+                run_id = %run_id,
+                error_code = "run_subscribe_failed",
+                "run process subscription failed"
+            );
+            return Err(run_process_failure());
         }
     };
     spawn_run_message_persister(
@@ -703,12 +1033,59 @@ async fn launch_run_with_diagnostics(
         process_id,
     );
     if let Some(input) = initial_input {
-        if let Err(error) = state.processes.send(process_id, input.as_bytes()).await {
+        if let Err(_error) = state.processes.send(process_id, input.as_bytes()).await {
             let _ = state.processes.stop(process_id).await;
-            return Err(ApiError::Process(error));
+            if operation_context.settle {
+                let _ = state.database.needs_reconcile_operation(
+                    operation_context.operation.id,
+                    operation_context.operation.version,
+                    "run_input_failed",
+                );
+            }
+            tracing::warn!(
+                run_id = %run_id,
+                error_code = "run_input_failed",
+                "run initial input failed"
+            );
+            return Err(run_process_failure());
         }
     }
-    let mut response = json!({ "run": running, "process_id": process_id, "pty": use_pty });
+    let operation = if operation_context.settle {
+        match state.database.succeed_operation(
+            operation_context.operation.id,
+            operation_context.operation.version,
+            operation_external_ref(
+                operation_context.external_ref_prefix,
+                running.id,
+                process_id,
+            ),
+        ) {
+            Ok(operation) => operation,
+            Err(error) => {
+                let _ = state.database.needs_reconcile_operation(
+                    operation_context.operation.id,
+                    operation_context.operation.version,
+                    "run_operation_settle_failed",
+                );
+                tracing::error!(
+                    run_id = %run_id,
+                    error_code = "run_operation_settle_failed",
+                    "run operation settlement failed"
+                );
+                return Err(ApiError::Storage(error));
+            }
+        }
+    } else {
+        operation_context.operation
+    };
+    let mut response = json!({
+        "run": running,
+        "process_id": process_id,
+        "pty": use_pty,
+        "operation_id": operation.id,
+        "request_id": operation.request_id,
+        "operation_status": operation.status,
+    });
     if !launch_diagnostics.warnings.is_empty() {
         response["launch_warnings"] = json!(launch_diagnostics.warnings);
     }
@@ -835,8 +1212,38 @@ fn persist_agent_output(database: &Database, run_id: RunId, chunk: OutputChunk) 
     if body.is_empty() {
         return;
     }
-    let _ = database.create_run_message(run_id, MessageRole::Agent, body, Some(chunk.sequence));
+    if database
+        .create_run_message(run_id, MessageRole::Agent, body, Some(chunk.sequence))
+        .is_err()
+    {
+        // Output is still retained by ProcessManager for terminal replay.  Do
+        // not expose the database error or output bytes in logs or events.
+        tracing::error!(
+            run_id = %run_id,
+            output_sequence = chunk.sequence,
+            error_code = "run_output_persist_failed",
+            "run output persistence failed"
+        );
+        let already_reported = database
+            .list_run_messages(run_id)
+            .map(|messages| {
+                messages.iter().any(|message| {
+                    message.role == MessageRole::System && message.body == RUN_OUTPUT_ERROR_BODY
+                })
+            })
+            .unwrap_or(false);
+        if !already_reported {
+            let _ = database.create_run_message(
+                run_id,
+                MessageRole::System,
+                RUN_OUTPUT_ERROR_BODY.to_string(),
+                None,
+            );
+        }
+    }
 }
+
+const RUN_OUTPUT_ERROR_BODY: &str = "run error: bot_run_output_write_failed";
 
 pub(crate) fn spawn_run_reconciler(
     database: Arc<Database>,
@@ -846,10 +1253,51 @@ pub(crate) fn spawn_run_reconciler(
 ) {
     tokio::spawn(async move {
         let Ok(status) = processes.wait(process_id).await else {
+            mark_process_needs_reconcile(&database, run_id, process_id, "process_lost");
             return;
         };
         reconcile_run(&database, run_id, process_id, status);
     });
+}
+
+/// Record an unknown process outcome without attempting to launch anything.
+/// The derived request ID makes repeated waiter failures and host-startup
+/// recovery converge on one operation record.
+pub(crate) fn mark_process_needs_reconcile(
+    database: &Database,
+    run_id: RunId,
+    process_id: ProcessId,
+    error_code: &'static str,
+) {
+    let Ok(run) = database.get_run(run_id) else {
+        return;
+    };
+    let operation = match create_run_operation(
+        database,
+        derived_request_id(run_id, "run.reconcile"),
+        "run.reconcile",
+        &run,
+        json!({
+            "run_id": run_id,
+            "process_id": process_id,
+            "operation": "reconcile",
+        }),
+    ) {
+        Ok(operation) => operation,
+        Err(_) => return,
+    };
+    let operation = match operation.status {
+        agentd_storage::OperationStatus::Pending
+        | agentd_storage::OperationStatus::Failed
+        | agentd_storage::OperationStatus::NeedsReconcile => database
+            .claim_operation(operation.id, operation.version)
+            .ok(),
+        agentd_storage::OperationStatus::Running => Some(operation),
+        agentd_storage::OperationStatus::Succeeded => None,
+    };
+    if let Some(operation) = operation {
+        let _ = database.needs_reconcile_operation(operation.id, operation.version, error_code);
+    }
 }
 
 fn reconcile_run(
@@ -1035,31 +1483,105 @@ pub(crate) async fn stop_run(
     Path(run_id): Path<RunId>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     authenticate(&headers, &state, "run:control")?;
-    Ok(Json(
-        json!({ "run": stop_run_inner(&state, run_id).await? }),
-    ))
+    let request_id = request_id_from_headers(&headers, None, Uuid::new_v4())?;
+    let (run, operation) = stop_run_with_request_id(&state, run_id, request_id).await?;
+    let mut response = operation_receipt(&operation);
+    response["run"] = json!(run);
+    Ok(Json(response))
 }
 
 pub(crate) async fn stop_run_inner(
     state: &AppState,
     run_id: RunId,
 ) -> Result<agentd_domain::BotRun, ApiError> {
+    let (run, _) =
+        stop_run_with_request_id(state, run_id, derived_request_id(run_id, "run.stop")).await?;
+    Ok(run)
+}
+
+pub(crate) async fn stop_run_with_request_id(
+    state: &AppState,
+    run_id: RunId,
+    request_id: Uuid,
+) -> Result<(agentd_domain::BotRun, agentd_storage::OperationRecord), ApiError> {
     let run = state.database.get_run(run_id)?;
+    let operation = create_run_operation(
+        &state.database,
+        request_id,
+        "run.stop",
+        &run,
+        run_operation_intent(run.id, "stop", false, 0),
+    )?;
+    if matches!(operation.status, agentd_storage::OperationStatus::Succeeded) {
+        return Ok((run, operation));
+    }
+    if matches!(operation.status, agentd_storage::OperationStatus::Running) {
+        return Ok((run, operation));
+    }
+    let operation = state
+        .database
+        .claim_operation(operation.id, operation.version)?;
     if matches!(
         run.status,
         agentd_domain::RunStatus::Completed
             | agentd_domain::RunStatus::Failed
             | agentd_domain::RunStatus::Cancelled
     ) {
-        return Ok(run);
+        let operation = state
+            .database
+            .succeed_operation_without_ref(operation.id, operation.version)?;
+        return Ok((run, operation));
     }
-    let process_id = run
-        .process_id
-        .ok_or_else(|| ApiError::BadRequest("run has no process".to_string()))?;
-    state.processes.stop(process_id).await?;
+    let process_id = run.process_id.ok_or_else(|| {
+        let _ = state.database.needs_reconcile_operation(
+            operation.id,
+            operation.version,
+            "run_process_missing",
+        );
+        run_process_failure()
+    })?;
+
+    // Persist cancellation intent before touching the process manager.  A
+    // waiter may race this update and settle the run, so every later update is
+    // optimistic and treats an already terminal run as the idempotent result.
+    let cancellation_requested = if run.status == agentd_domain::RunStatus::CancelRequested {
+        run
+    } else {
+        match state.database.update_run(
+            run.id,
+            run.version,
+            agentd_domain::RunStatus::CancelRequested,
+            Some(process_id),
+        ) {
+            Ok(updated) => updated,
+            Err(error) => {
+                let _ = state.database.needs_reconcile_operation(
+                    operation.id,
+                    operation.version,
+                    "run_cancel_persist_failed",
+                );
+                return Err(ApiError::Storage(error));
+            }
+        }
+    };
+
+    if let Err(_error) = state.processes.stop(process_id).await {
+        let _ = state.database.needs_reconcile_operation(
+            operation.id,
+            operation.version,
+            "run_stop_unknown",
+        );
+        tracing::warn!(
+            run_id = %run_id,
+            error_code = "run_stop_unknown",
+            "run process stop could not be confirmed"
+        );
+        return Err(run_process_failure());
+    }
+
     let updated = match state.database.update_run(
-        run.id,
-        run.version,
+        cancellation_requested.id,
+        cancellation_requested.version,
         agentd_domain::RunStatus::Cancelled,
         Some(process_id),
     ) {
@@ -1074,17 +1596,34 @@ pub(crate) async fn stop_run_inner(
             ) {
                 latest
             } else {
+                let _ = state.database.needs_reconcile_operation(
+                    operation.id,
+                    operation.version,
+                    "run_cancel_persist_failed",
+                );
                 return Err(ApiError::Storage(StorageError::VersionConflict {
                     kind: "run",
                     id: run_id.to_string(),
-                    expected: run.version,
+                    expected: cancellation_requested.version,
                     actual: latest.version,
                 }));
             }
         }
-        Err(error) => return Err(ApiError::Storage(error)),
+        Err(error) => {
+            let _ = state.database.needs_reconcile_operation(
+                operation.id,
+                operation.version,
+                "run_cancel_persist_failed",
+            );
+            return Err(ApiError::Storage(error));
+        }
     };
-    Ok(updated)
+    let operation = state.database.succeed_operation(
+        operation.id,
+        operation.version,
+        process_id.to_string(),
+    )?;
+    Ok((updated, operation))
 }
 
 pub(crate) async fn send_run_input(

@@ -4943,3 +4943,182 @@ fn command_operation_intent_redacts_free_form_command_text() {
     assert!(!operation.intent_json.contains(token));
     assert!(!operation.kind.contains(token));
 }
+
+#[test]
+fn missing_process_is_recorded_as_needs_reconcile_without_launching() {
+    let database = Database::open_in_memory().expect("database opens");
+    let project = database
+        .create_project("reconcile".to_string(), "/tmp".to_string())
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot creates");
+    let task = database
+        .create_task(
+            project.id,
+            "reconcile task".to_string(),
+            String::new(),
+            Some(bot.id),
+        )
+        .expect("task creates");
+    let task = database
+        .transition_task(task.id, task.version, TaskStatus::Ready)
+        .expect("task ready");
+    let (_, run) = database
+        .dispatch_task(project.id, task.id, bot.id, None)
+        .expect("run dispatches");
+    let process_id = Uuid::new_v4();
+    super::runs::mark_process_needs_reconcile(&database, run.id, process_id, "process_lost");
+    let operation = database
+        .get_operation_by_request_id(super::derived_request_id(run.id, "run.reconcile"))
+        .expect("reconcile operation reads")
+        .expect("reconcile operation exists");
+    assert_eq!(
+        operation.status,
+        agentd_storage::OperationStatus::NeedsReconcile
+    );
+    assert_eq!(operation.error_code.as_deref(), Some("process_lost"));
+    assert_eq!(
+        database.get_run(run.id).expect("run reads").process_id,
+        None
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_start_and_stop_duplicate_requests_reuse_receipts_without_respawn() {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("run-intent".to_string(), "/tmp".to_string())
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot creates");
+    let task = database
+        .create_task(
+            project.id,
+            "run intent task".to_string(),
+            String::new(),
+            Some(bot.id),
+        )
+        .expect("task creates");
+    let task = database
+        .transition_task(task.id, task.version, TaskStatus::Ready)
+        .expect("task ready");
+    let (_, run) = database
+        .dispatch_task(project.id, task.id, bot.id, None)
+        .expect("run dispatches");
+    let (_, token) = issue_test_client(&database);
+    let processes = ProcessManager::default();
+    let app = router_with_state(AppState {
+        database: database.clone(),
+        processes: processes.clone(),
+        worktrees: GitWorktreeManager,
+        artifact_root: std::env::temp_dir().join(format!("agentd-run-intent-{}", Uuid::new_v4())),
+        artifact_upload_lock: Arc::new(tokio::sync::Mutex::new(())),
+    });
+    let request_id = Uuid::new_v4();
+    let start_body = serde_json::json!({
+        "request_id": request_id,
+        "command": "sh",
+        "args": ["-c", "sleep 2"]
+    });
+    let first = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/runs/{}/start", run.id))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(start_body.to_string()))
+                .expect("start request builds"),
+        )
+        .await
+        .expect("start response arrives");
+    assert_eq!(first.status(), StatusCode::CREATED);
+    let first_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(first.into_body(), usize::MAX)
+            .await
+            .expect("start body reads"),
+    )
+    .expect("start body parses");
+    let first_process = first_body["process_id"].clone();
+    let second = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/runs/{}/start", run.id))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(start_body.to_string()))
+                .expect("duplicate start request builds"),
+        )
+        .await
+        .expect("duplicate start response arrives");
+    assert_eq!(second.status(), StatusCode::OK);
+    let second_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(second.into_body(), usize::MAX)
+            .await
+            .expect("duplicate start body reads"),
+    )
+    .expect("duplicate start body parses");
+    assert_eq!(second_body["operation_id"], first_body["operation_id"]);
+    assert_eq!(second_body["process_id"], first_process);
+    assert_eq!(processes.active_count(), 1);
+
+    let stop_request_id = Uuid::new_v4();
+    let stop_request = |app: Router| {
+        app.oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/runs/{}/stop", run.id))
+                .header("authorization", format!("Bearer {token}"))
+                .header("x-request-id", stop_request_id.to_string())
+                .body(Body::empty())
+                .expect("stop request builds"),
+        )
+    };
+    let stopped = stop_request(app.clone())
+        .await
+        .expect("stop response arrives");
+    assert_eq!(stopped.status(), StatusCode::OK);
+    let stopped_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(stopped.into_body(), usize::MAX)
+            .await
+            .expect("stop body reads"),
+    )
+    .expect("stop body parses");
+    let stopped_again = stop_request(app)
+        .await
+        .expect("duplicate stop response arrives");
+    assert_eq!(stopped_again.status(), StatusCode::OK);
+    let stopped_again_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(stopped_again.into_body(), usize::MAX)
+            .await
+            .expect("duplicate stop body reads"),
+    )
+    .expect("duplicate stop body parses");
+    assert_eq!(
+        stopped_again_body["operation_id"],
+        stopped_body["operation_id"]
+    );
+    assert_eq!(
+        database.get_run(run.id).expect("run reads").status,
+        agentd_domain::RunStatus::Cancelled
+    );
+    processes.shutdown().await;
+}
