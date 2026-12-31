@@ -1,5 +1,6 @@
 use reqwest::{Client, StatusCode};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Map, Value};
 use std::fmt;
 use thiserror::Error;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -11,6 +12,193 @@ pub(crate) const API_PREFIX: &str = "/api/v1";
 pub(crate) const MAX_ARTIFACT_BYTES: usize = 32 * 1024 * 1024;
 
 pub type RemoteWebSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// A reason describing why an event replay page has the shape it does.
+///
+/// The HTTP endpoint did not originally include a `reason` field.  When it is
+/// absent, [`EventReplayPage`] derives this value from `snapshot_required` and
+/// the event count.  Unknown strings remain representable so a newer Host can
+/// add a reason without making an older client reject the response.
+#[derive(Clone, PartialEq, Eq)]
+pub enum EventReplayReason {
+    Available,
+    Empty,
+    SnapshotRequired,
+    CursorTooOld,
+    CursorAhead,
+    Unknown(String),
+}
+
+impl EventReplayReason {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Available => "available",
+            Self::Empty => "empty",
+            Self::SnapshotRequired => "snapshot_required",
+            Self::CursorTooOld => "cursor_too_old",
+            Self::CursorAhead => "cursor_ahead",
+            Self::Unknown(reason) => reason,
+        }
+    }
+}
+
+impl fmt::Debug for EventReplayReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::Available => "available",
+            Self::Empty => "empty",
+            Self::SnapshotRequired => "snapshot_required",
+            Self::CursorTooOld => "cursor_too_old",
+            Self::CursorAhead => "cursor_ahead",
+            Self::Unknown(_) => "unknown",
+        };
+        formatter
+            .debug_tuple("EventReplayReason")
+            .field(&label)
+            .finish()
+    }
+}
+
+impl Serialize for EventReplayReason {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for EventReplayReason {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            Some("available") => Self::Available,
+            Some("empty") => Self::Empty,
+            Some("snapshot_required") => Self::SnapshotRequired,
+            Some("cursor_too_old") => Self::CursorTooOld,
+            Some("cursor_ahead") => Self::CursorAhead,
+            Some(reason) => Self::Unknown(reason.to_owned()),
+            None => Self::Unknown("unknown".to_owned()),
+        })
+    }
+}
+
+/// A typed, forward-compatible response from `GET /events?after=<sequence>`.
+///
+/// Event payloads intentionally remain JSON values because Hosts may add
+/// domain event fields independently of this crate.  Unknown top-level fields
+/// are retained in `extra` and are not discarded during a reconnect.
+#[derive(Clone, PartialEq)]
+pub struct EventReplayPage {
+    pub events: Vec<Value>,
+    pub snapshot_required: bool,
+    pub oldest_event_seq: i64,
+    pub last_event_seq: i64,
+    pub reason: EventReplayReason,
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct EventReplayPageWire {
+    events: Vec<Value>,
+    snapshot_required: bool,
+    oldest_event_seq: i64,
+    last_event_seq: i64,
+    #[serde(default, alias = "snapshot_reason")]
+    reason: Option<EventReplayReason>,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
+}
+
+impl<'de> Deserialize<'de> for EventReplayPage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = EventReplayPageWire::deserialize(deserializer)?;
+        let derived_reason = if wire.snapshot_required {
+            EventReplayReason::SnapshotRequired
+        } else if wire.events.is_empty() {
+            EventReplayReason::Empty
+        } else {
+            EventReplayReason::Available
+        };
+        let reason = wire.reason.unwrap_or(derived_reason);
+        Ok(Self {
+            events: wire.events,
+            snapshot_required: wire.snapshot_required,
+            oldest_event_seq: wire.oldest_event_seq,
+            last_event_seq: wire.last_event_seq,
+            reason,
+            extra: wire.extra,
+        })
+    }
+}
+
+impl Serialize for EventReplayPage {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut object = self.extra.clone();
+        object.insert(
+            "events".to_owned(),
+            serde_json::to_value(&self.events).map_err(serde::ser::Error::custom)?,
+        );
+        object.insert(
+            "snapshot_required".to_owned(),
+            Value::Bool(self.snapshot_required),
+        );
+        object.insert(
+            "oldest_event_seq".to_owned(),
+            Value::Number(self.oldest_event_seq.into()),
+        );
+        object.insert(
+            "last_event_seq".to_owned(),
+            Value::Number(self.last_event_seq.into()),
+        );
+        object.insert(
+            "reason".to_owned(),
+            serde_json::to_value(&self.reason).map_err(serde::ser::Error::custom)?,
+        );
+        object.serialize(serializer)
+    }
+}
+
+impl fmt::Debug for EventReplayPage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("EventReplayPage")
+            .field("event_count", &self.events.len())
+            .field("snapshot_required", &self.snapshot_required)
+            .field("oldest_event_seq", &self.oldest_event_seq)
+            .field("last_event_seq", &self.last_event_seq)
+            .field("reason", &self.reason)
+            .field("extra_field_count", &self.extra.len())
+            .finish()
+    }
+}
+
+impl EventReplayPage {
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    pub fn has_events(&self) -> bool {
+        !self.events.is_empty()
+    }
+
+    pub fn oldest_sequence(&self) -> i64 {
+        self.oldest_event_seq
+    }
+
+    pub fn last_sequence(&self) -> i64 {
+        self.last_event_seq
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ArtifactUploadOptions<'a> {

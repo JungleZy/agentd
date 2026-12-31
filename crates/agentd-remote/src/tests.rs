@@ -341,6 +341,215 @@ fn metadata_requires_an_origin_without_fragment() {
     ));
 }
 
+#[test]
+fn event_replay_page_derives_reason_and_preserves_unknown_fields() {
+    let page: EventReplayPage = serde_json::from_value(serde_json::json!({
+        "events": [],
+        "snapshot_required": false,
+        "oldest_event_seq": 12,
+        "last_event_seq": 12,
+        "future_field": {"enabled": true},
+        "event": {
+            "refresh_token": "secret-refresh-token",
+            "path": "/absolute/private/path"
+        }
+    }))
+    .expect("event page parses");
+    assert_eq!(page.reason, EventReplayReason::Empty);
+    assert!(page.is_empty());
+    assert_eq!(page.oldest_sequence(), 12);
+    assert_eq!(page.last_sequence(), 12);
+    assert_eq!(page.extra["future_field"]["enabled"], true);
+    let debug = format!("{page:?}");
+    assert!(!debug.contains("secret-refresh-token"));
+    assert!(!debug.contains("/absolute/private/path"));
+
+    let snapshot: EventReplayPage = serde_json::from_value(serde_json::json!({
+        "events": [],
+        "snapshot_required": true,
+        "oldest_event_seq": 12,
+        "last_event_seq": 99
+    }))
+    .expect("snapshot page parses");
+    assert_eq!(snapshot.reason, EventReplayReason::SnapshotRequired);
+
+    let old_reason: EventReplayPage = serde_json::from_value(serde_json::json!({
+        "events": [],
+        "snapshot_required": true,
+        "oldest_event_seq": 12,
+        "last_event_seq": 99,
+        "snapshot_reason": "cursor_too_old"
+    }))
+    .expect("legacy snapshot reason parses");
+    assert_eq!(old_reason.reason, EventReplayReason::CursorTooOld);
+}
+
+#[tokio::test]
+async fn event_replay_helpers_cover_empty_stale_and_reconnect_cursors() {
+    let database =
+        std::sync::Arc::new(agentd_storage::Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project(
+            "remote-replay".to_string(),
+            "/tmp/remote-replay".to_string(),
+        )
+        .expect("project creates");
+    let scopes = vec!["project:read".to_string()];
+    let (_, bootstrap_token) = database
+        .create_pairing_grant(
+            "remote-replay".to_string(),
+            &scopes,
+            chrono::Utc::now() + chrono::Duration::minutes(5),
+        )
+        .expect("pairing grant creates");
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("listener binds");
+    let address = listener.local_addr().expect("listener address reads");
+    let app_database = database.clone();
+    let server =
+        tokio::spawn(
+            async move { axum::serve(listener, agentd_server::router(app_database)).await },
+        );
+    let invitation = format!("http://127.0.0.1:{}#{bootstrap_token}", address.port());
+    let client = RemoteClient::pair_with_scopes(&invitation, "remote-replay", &scopes)
+        .await
+        .expect("pairing succeeds");
+
+    let first = client
+        .replay_events(0)
+        .await
+        .expect("initial replay succeeds");
+    assert!(!first.snapshot_required);
+    assert!(first.has_events());
+    let last_sequence = first.last_event_seq;
+    let empty = client
+        .events_page(last_sequence)
+        .await
+        .expect("replay at latest sequence succeeds");
+    assert!(empty.events.is_empty());
+    assert!(!empty.snapshot_required);
+    assert_eq!(empty.reason, EventReplayReason::Empty);
+
+    database
+        .create_task(
+            project.id,
+            "continued replay".to_string(),
+            String::new(),
+            None,
+        )
+        .expect("task creates");
+    let resumed = client
+        .reconnect(last_sequence)
+        .await
+        .expect("reconnect replay succeeds");
+    assert!(!resumed.snapshot_required);
+    assert!(resumed
+        .events
+        .iter()
+        .any(|event| event["name"] == "task.created"));
+    assert!(resumed.last_event_seq > last_sequence);
+
+    let resumed_cursor = resumed.last_event_seq;
+    for index in 0..300 {
+        database
+            .create_task(
+                project.id,
+                format!("paged replay task {index}"),
+                String::new(),
+                None,
+            )
+            .expect("paged replay task creates");
+    }
+    let paged = client
+        .reconnect(resumed_cursor)
+        .await
+        .expect("paged reconnect replay succeeds");
+    assert_eq!(paged.events.len(), 300);
+    assert!(paged.last_event_seq > resumed_cursor);
+
+    for index in 0..(agentd_storage::EVENT_REPLAY_WINDOW + 2) {
+        database
+            .create_task(
+                project.id,
+                format!("stale task {index}"),
+                String::new(),
+                None,
+            )
+            .expect("stale task creates");
+    }
+    let stale = client
+        .replay_events(0)
+        .await
+        .expect("stale replay succeeds");
+    assert!(stale.snapshot_required);
+    assert!(stale.events.is_empty());
+    assert_eq!(stale.reason, EventReplayReason::SnapshotRequired);
+    assert!(stale.oldest_event_seq > 1);
+    assert!(stale.last_event_seq >= stale.oldest_event_seq);
+
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn event_replay_helpers_report_transport_and_http_errors() {
+    use reqwest::StatusCode;
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("listener binds");
+    let address = listener.local_addr().expect("listener address reads");
+    let app = axum::Router::new().route(
+        "/api/v1/events",
+        axum::routing::get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let client = RemoteClient::from_metadata(
+        RemoteClientMetadata {
+            protocol: PROTOCOL_VERSION,
+            base_url: format!("http://127.0.0.1:{}/", address.port()),
+            client_id: Uuid::new_v4(),
+            host_id: Uuid::new_v4(),
+        },
+        "refresh-token",
+    )
+    .expect("remote metadata creates");
+    assert!(matches!(
+        client.events_page(-1).await,
+        Err(RemoteError::InvalidEventSequence)
+    ));
+    assert!(matches!(
+        client.events_page(0).await,
+        Err(RemoteError::HttpStatus(StatusCode::SERVICE_UNAVAILABLE))
+    ));
+    server.abort();
+    let _ = server.await;
+
+    let unreachable = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("transport listener binds");
+    let unreachable_port = unreachable
+        .local_addr()
+        .expect("transport address reads")
+        .port();
+    drop(unreachable);
+    let client = RemoteClient::from_metadata(
+        RemoteClientMetadata {
+            protocol: PROTOCOL_VERSION,
+            base_url: format!("http://127.0.0.1:{unreachable_port}/"),
+            client_id: Uuid::new_v4(),
+            host_id: Uuid::new_v4(),
+        },
+        "refresh-token",
+    )
+    .expect("unreachable metadata creates");
+    assert!(matches!(
+        client.reconnect(0).await,
+        Err(RemoteError::Transport)
+    ));
+}
+
 #[tokio::test]
 async fn worktree_diff_calls_authenticated_endpoint() {
     let database =
