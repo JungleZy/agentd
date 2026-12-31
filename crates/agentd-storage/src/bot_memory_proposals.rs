@@ -94,10 +94,7 @@ impl Database {
         request_id: &str,
     ) -> Result<MemoryProposal, StorageError> {
         let current = self.get_memory_proposal(id)?;
-        if current.request_id == request_id
-            && current.version == expected
-            && current.state == target
-        {
+        if current.request_id == request_id && current.state == target {
             return Ok(current);
         }
         self.transition_memory_proposal(id, expected, target)
