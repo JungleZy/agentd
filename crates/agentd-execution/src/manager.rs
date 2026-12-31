@@ -3,6 +3,7 @@ use super::*;
 #[derive(Clone, Default)]
 pub struct ProcessManager {
     processes: Arc<Mutex<HashMap<ProcessId, Arc<ManagedProcess>>>>,
+    active_processes: Arc<AtomicUsize>,
 }
 
 impl ProcessManager {
@@ -90,6 +91,8 @@ impl ProcessManager {
             output_redactor: OutputRedactor::new(redacted_values),
             reader_tasks: Mutex::new(Vec::new()),
             waiter_task: Mutex::new(None),
+            active_counter: self.active_processes.clone(),
+            completion_reported: AtomicBool::new(false),
         });
 
         self.register_process(managed.clone()).await;
@@ -222,6 +225,8 @@ impl ProcessManager {
             output_redactor: OutputRedactor::new(redacted_values),
             reader_tasks: Mutex::new(Vec::new()),
             waiter_task: Mutex::new(None),
+            active_counter: self.active_processes.clone(),
+            completion_reported: AtomicBool::new(false),
         });
 
         self.register_process(managed.clone()).await;
@@ -238,10 +243,16 @@ impl ProcessManager {
             .lock()
             .await
             .insert(process_id, process.clone());
+        self.active_processes.fetch_add(1, Ordering::AcqRel);
         let _ = process
             .events
             .send(ProcessEvent::Started { process_id, run_id });
         *process.status.lock().await = ProcessStatus::Running;
+    }
+
+    /// Return the number of processes that have not reached a terminal state.
+    pub fn active_count(&self) -> usize {
+        self.active_processes.load(Ordering::Acquire)
     }
 
     pub async fn send(&self, process_id: ProcessId, input: &[u8]) -> Result<(), ProcessError> {
@@ -308,6 +319,31 @@ impl ProcessManager {
 
     pub async fn status(&self, process_id: ProcessId) -> Result<ProcessStatus, ProcessError> {
         Ok(*self.get(process_id).await?.status.lock().await)
+    }
+
+    /// Return a process diagnostic snapshot without exposing process input or
+    /// environment data.
+    pub async fn inspect(&self, process_id: ProcessId) -> Result<ProcessSnapshot, ProcessError> {
+        let process = self.get(process_id).await?;
+        let status = *process.status.lock().await;
+        let output = process.output.lock().await;
+        let buffered_bytes = output.iter().map(|chunk| chunk.data.len()).sum();
+        let is_pty = matches!(&process.input, ProcessInput::Pty(_));
+        let os_pid = match &process.stopper {
+            ProcessStopper::Pipe { pid, .. } | ProcessStopper::Pty { pid, .. } => *pid,
+        };
+        Ok(ProcessSnapshot {
+            process_id: process.process_id,
+            run_id: process.run_id,
+            status,
+            is_pty,
+            os_pid,
+            buffered_bytes,
+            last_sequence: process
+                .next_sequence
+                .load(Ordering::Acquire)
+                .saturating_sub(1),
+        })
     }
 
     pub async fn output(&self, process_id: ProcessId) -> Result<Vec<OutputChunk>, ProcessError> {
@@ -386,12 +422,9 @@ impl ProcessManager {
         for process in processes {
             tasks.push(tokio::spawn(async move {
                 let _ = stop_process(&process).await;
-                if timeout(OUTPUT_DRAIN_TIMEOUT, process.finished.wait())
-                    .await
-                    .is_err()
-                {
+                if !process.finished.is_done() {
                     process.abort_readers().await;
-                    let _ = timeout(OUTPUT_DRAIN_TIMEOUT, process.finished.wait()).await;
+                    process.finalize(ProcessStatus::Stopped).await;
                 }
                 process.abort_background_tasks().await;
             }));
