@@ -82,6 +82,23 @@ pub(crate) enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Print a bounded, redacted run-journal diagnostic report.
+    RunJournal {
+        #[arg(long, env = "AGENTD_DATA_DIR")]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        project: Option<Uuid>,
+        #[arg(long)]
+        task: Option<Uuid>,
+        #[arg(long)]
+        run: Option<Uuid>,
+        #[arg(long)]
+        bot: Option<Uuid>,
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u16).range(1..=1000))]
+        limit: u16,
+        #[arg(long)]
+        json: bool,
+    },
     Hosts {
         /// Configuration directory override for all host subcommands.
         #[arg(long, global = false)]

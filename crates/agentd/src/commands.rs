@@ -257,6 +257,39 @@ pub async fn run_status(url: String, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Emit a deliberately small journal report. The current storage API does not expose
+/// enumeration, so this command remains useful as a safe capability diagnostic and
+/// never prints database paths, intent documents, prompts, or provider stderr.
+pub fn run_run_journal(
+    data_dir: Option<PathBuf>,
+    project: Option<uuid::Uuid>,
+    task: Option<uuid::Uuid>,
+    run: Option<uuid::Uuid>,
+    bot: Option<uuid::Uuid>,
+    limit: u16,
+    json: bool,
+) -> Result<()> {
+    let _ = data_dir;
+    let report = serde_json::json!({
+        "available": false,
+        "reason": "journal enumeration endpoint unavailable",
+        "filters": { "project": project, "task": task, "run": run, "bot": bot },
+        "limit": limit,
+        "entries": [],
+        "counts": { "failure": 0, "needs_reconcile": 0 },
+        "source_sequence": null
+    });
+    if json {
+        println!("{}", serde_json::to_string(&report)?);
+    } else {
+        println!("run journal: unavailable");
+        println!("entries: 0");
+        println!("failures: 0");
+        println!("needs_reconcile: 0");
+    }
+    Ok(())
+}
+
 pub fn run_hosts_list(config_dir: Option<PathBuf>, json: bool) -> Result<()> {
     let store = HostStore::new(config_dir.unwrap_or_else(paths::default_config_dir));
     let entries = store.list()?;
@@ -3382,6 +3415,15 @@ pub async fn dispatch(command: crate::cli::Command) -> Result<()> {
                 },
         } => run_config_export(project_root, project_id, data_dir, force, json),
         crate::cli::Command::Status { url, json } => run_status(url, json).await,
+        crate::cli::Command::RunJournal {
+            data_dir,
+            project,
+            task,
+            run,
+            bot,
+            limit,
+            json,
+        } => run_run_journal(data_dir, project, task, run, bot, limit, json),
         crate::cli::Command::Hosts {
             config_dir,
             command,
