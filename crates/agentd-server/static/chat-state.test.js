@@ -279,3 +279,72 @@ test('clears Bot soul, memory, notes, and search state on Host or project scope 
   assert.deepEqual(hostCleared.botMemoryNotes, []);
   assert.equal(hostCleared.botMemorySearch, '');
 });
+
+test('filters and formats project group messages with bot, task, and time labels', () => {
+  const messages = [
+    {
+      id: 'm-1', task_id: 'task-1', sender_bot_id: 'bot-a', recipient_bot_id: 'bot-b',
+      body: '<safe body>', created_at: '2026-12-30T12:34:56Z',
+    },
+    { id: 'm-2', task_id: 'task-2', body: 'project note', created_at: '2026-12-30T13:00:00Z' },
+  ];
+  assert.equal(chatState.filterProjectMessages(messages, 'task-1').length, 1);
+  assert.equal(chatState.filterProjectMessages(messages).length, 2);
+  const formatted = chatState.formatProjectMessage(messages[0], { 'bot-a': 'Developer', 'bot-b': 'Reviewer' }, { 'task-1': 'Build UI' });
+  assert.deepEqual(formatted, {
+    id: 'm-1', senderId: 'bot-a', senderName: 'Developer', recipientId: 'bot-b', recipientName: 'Reviewer',
+    taskId: 'task-1', taskName: 'Build UI', body: '<safe body>', role: '',
+    createdAt: '2026-12-30T12:34:56Z', timeLabel: formatted.timeLabel,
+  });
+  assert.match(formatted.timeLabel, /2026/);
+});
+
+test('summarizes Coordinator schedule dispatched and blocked tasks', () => {
+  const summary = chatState.formatScheduleResultSummary({
+    dispatched: [{ task: { id: 'task-1' } }],
+    blocked: [{ task_id: 'task-2', reason: 'task has no assignee bot' }],
+  }, { 'task-1': 'Implement', 'task-2': 'Review' });
+  assert.equal(summary.dispatchedCount, 1);
+  assert.equal(summary.blockedCount, 1);
+  assert.deepEqual(summary.dispatchedLabels, ['Implement']);
+  assert.deepEqual(summary.blockedLabels, ['Review（task has no assignee bot）']);
+  assert.match(summary.text, /已调度 1 个任务/);
+  assert.match(summary.text, /阻塞 1 个任务/);
+});
+
+test('generates the three Orca Bot soul templates', () => {
+  for (const role of ['coordinator', 'developer', 'reviewer']) {
+    const template = chatState.buildSoulTemplate(role);
+    assert.match(template, /^# /);
+    assert.match(template, /工作方式/);
+  }
+  assert.equal(chatState.buildSoulTemplate('unknown'), '');
+  assert.equal(chatState.soulTemplateForRole('DEVELOPER'), chatState.buildSoulTemplate('developer'));
+});
+
+test('clears project collaboration state when switching Host', () => {
+  const cleared = chatState.clearHostScopedState({
+    activeHostId: 'local',
+    activeProjectId: 'project-1',
+    projectMessagesHostId: 'local',
+    projectMessagesProjectId: 'project-1',
+    projectMessages: [{ id: 'stale-message' }],
+    projectMessagesFilterTaskId: 'task-1',
+    projectMessagesRequest: 2,
+    taskDependencies: { 'task-1': [{ depends_on_task_id: 'task-2' }] },
+    taskDependenciesLoading: { 'task-1': true },
+    scheduleResult: { dispatched: [{ task: { id: 'task-1' } }] },
+    scheduleRequest: 4,
+  }, 'remote');
+  assert.equal(cleared.activeHostId, 'remote');
+  assert.equal(cleared.activeProjectId, null);
+  assert.deepEqual(cleared.projectMessages, []);
+  assert.equal(cleared.projectMessagesHostId, null);
+  assert.equal(cleared.projectMessagesProjectId, null);
+  assert.equal(cleared.projectMessagesFilterTaskId, '');
+  assert.equal(cleared.projectMessagesRequest, 3);
+  assert.deepEqual(cleared.taskDependencies, {});
+  assert.deepEqual(cleared.taskDependenciesLoading, {});
+  assert.equal(cleared.scheduleResult, null);
+  assert.equal(cleared.scheduleRequest, 5);
+});

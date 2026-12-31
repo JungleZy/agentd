@@ -49,6 +49,22 @@
     activeFilePath: null,
     activeFileHash: null,
     selectedFilePaths: new Set(),
+    projectMessagesHostId: null,
+    projectMessagesProjectId: null,
+    projectMessages: [],
+    projectMessagesFilterTaskId: '',
+    projectMessagesLoading: false,
+    projectMessagesError: '',
+    projectMessagesRequest: 0,
+    taskDependencies: {},
+    taskDependenciesLoading: {},
+    taskDependenciesErrors: {},
+    taskDependenciesRequestIds: {},
+    taskDependenciesRequest: 0,
+    scheduleResult: null,
+    scheduleError: '',
+    scheduleLoading: false,
+    scheduleRequest: 0,
     projectTools: [],
     toolsProjectId: null,
     toolsHostId: null,
@@ -212,6 +228,28 @@
     const element = $('connection-state');
     element.textContent = status;
     element.className = `status-pill ${error ? 'error' : status === '已连接' ? 'ok' : ''}`;
+    renderTopStatus();
+  }
+
+  function globalUnreadRunCount() {
+    return Object.values(state.data?.unread_counts || {}).reduce((total, count) => total + Math.max(0, Number(count) || 0), 0);
+  }
+
+  function renderTopStatus() {
+    const hostBadge = $('host-status');
+    const unreadBadge = $('global-unread');
+    const host = activeHost();
+    if (hostBadge) {
+      const online = Boolean(host?.online && $('connection-state')?.textContent === '已连接');
+      hostBadge.className = `status-pill ${online ? 'ok' : host?.error ? 'error' : ''}`;
+      hostBadge.textContent = host ? `${host.name} · ${online ? '在线' : '离线'}` : 'Host 未选择';
+    }
+    if (unreadBadge) {
+      const count = globalUnreadRunCount();
+      unreadBadge.hidden = count === 0;
+      unreadBadge.className = `status-pill${count ? ' error' : ''}`;
+      unreadBadge.textContent = count ? `Run 未读 ${count}` : '';
+    }
   }
 
   function escapeHtml(value) {
@@ -326,11 +364,13 @@
       }
       switchHost(item.dataset.hostId);
     }));
+    renderTopStatus();
   }
 
   function renderHostSummary() {
     const host = state.hello || state.data?.host;
     $('host-summary').innerHTML = host ? `<span class="eyebrow">主机信息</span><h3>${escapeHtml(host.name)}</h3><p>${escapeHtml(host.hostname)} · ${escapeHtml(host.platform)}</p><p class="muted">ID ${escapeHtml(host.id)}</p>` : '<p class="no-data">连接主机后显示主机信息。</p>';
+    renderTopStatus();
   }
 
   function selectedProject() {
@@ -338,6 +378,26 @@
   }
 
   function clearProjectScopedState() {
+    const collaborationClearer = chatStateApi().clearProjectMessagesState;
+    if (collaborationClearer) Object.assign(state, collaborationClearer(state));
+    else {
+      state.projectMessagesHostId = null;
+      state.projectMessagesProjectId = null;
+      state.projectMessages = [];
+      state.projectMessagesFilterTaskId = '';
+      state.projectMessagesLoading = false;
+      state.projectMessagesError = '';
+      state.projectMessagesRequest = Number(state.projectMessagesRequest || 0) + 1;
+      state.taskDependencies = {};
+      state.taskDependenciesLoading = {};
+      state.taskDependenciesErrors = {};
+      state.taskDependenciesRequestIds = {};
+      state.taskDependenciesRequest = Number(state.taskDependenciesRequest || 0) + 1;
+      state.scheduleResult = null;
+      state.scheduleError = '';
+      state.scheduleLoading = false;
+      state.scheduleRequest = Number(state.scheduleRequest || 0) + 1;
+    }
     state.projectTools = [];
     state.toolsProjectId = null;
     state.toolsHostId = null;
@@ -350,6 +410,7 @@
     state.mergeEvaluationRequest = Number(state.mergeEvaluationRequest || 0) + 1;
     clearBotMemoryState();
     renderProjectTools();
+    renderProjectMessages();
   }
 
   function clearBotMemoryState() {
@@ -565,6 +626,7 @@
     $('bot-memory-note-load-button').disabled = state.botMemoryNoteLoading || !state.botMemoryNoteTopic.trim();
     $('bot-memory-note-save-button').disabled = disabled || state.botMemoryNoteLoading || !state.botMemoryNoteTopic.trim();
     $('bot-memory-note-delete-button').disabled = disabled || state.botMemoryNoteLoading || !state.botMemoryNoteExists;
+    document.querySelectorAll('[data-soul-template]').forEach((button) => { button.disabled = disabled; });
     renderBotMemorySearchResults();
     renderBotMemoryNotes();
     const noteState = $('bot-memory-note-state');
@@ -677,6 +739,18 @@
   async function refreshBotMemory() {
     const bot = selectedBotForMemory();
     if (bot) await openBotMemory(bot.id);
+  }
+
+  function applySoulTemplate(role) {
+    const editor = $('bot-soul-editor');
+    const template = chatStateApi().buildSoulTemplate?.(role) || '';
+    if (!editor || !template || editor.disabled) return;
+    const current = String(editor.value || '');
+    const saved = String(state.botSoulMarkdown || '');
+    if (current !== saved && !window.confirm('SOUL.md 有未保存内容，应用模板会替换当前输入。继续吗？')) return;
+    editor.value = template;
+    editor.focus();
+    showNotice(`已填充 ${String(role || '').toUpperCase()} SOUL.md 模板，请检查后保存。`);
   }
 
   function memoryConflict(error) {
@@ -972,6 +1046,365 @@
     }
   }
 
+  function projectBots(project = selectedProject()) {
+    return (state.data?.bots || []).filter((bot) => bot.project_id === project?.id);
+  }
+
+  function projectTasks(project = selectedProject()) {
+    return (state.data?.tasks || []).filter((task) => task.project_id === project?.id);
+  }
+
+  function taskNameMap(tasks = projectTasks()) {
+    return Object.fromEntries(tasks.map((task) => [task.id, task.title]));
+  }
+
+  function botNameMap(bots = projectBots()) {
+    return Object.fromEntries(bots.map((bot) => [bot.id, bot.name]));
+  }
+
+  function projectMessagesAreCurrent(host, project, filter = state.projectMessagesFilterTaskId, requestId = state.projectMessagesRequest) {
+    return state.projectMessagesRequest === requestId
+      && state.projectMessagesHostId === host?.id
+      && state.projectMessagesProjectId === project?.id
+      && state.projectMessagesFilterTaskId === String(filter || '')
+      && activeHost()?.id === host?.id
+      && selectedProject()?.id === project?.id;
+  }
+
+  function renderProjectMessages() {
+    const list = $('project-messages-list');
+    const status = $('project-messages-state');
+    const taskFilter = $('project-message-task-filter');
+    const sender = $('project-message-sender');
+    const recipient = $('project-message-recipient');
+    const body = $('project-message-body');
+    const sendButton = $('project-message-send-button');
+    if (!list || !status || !taskFilter || !sender || !recipient) return;
+    const project = selectedProject();
+    const host = activeHost();
+    const tasks = projectTasks(project);
+    const bots = projectBots(project);
+    const selectedTask = state.projectMessagesFilterTaskId || '';
+    const selectedSender = sender.value;
+    const selectedRecipient = recipient.value;
+    taskFilter.replaceChildren();
+    const allTasks = document.createElement('option');
+    allTasks.value = '';
+    allTasks.textContent = '全部项目消息';
+    taskFilter.appendChild(allTasks);
+    tasks.forEach((task) => {
+      const option = document.createElement('option');
+      option.value = task.id;
+      option.textContent = `Task · ${task.title}`;
+      taskFilter.appendChild(option);
+    });
+    taskFilter.value = tasks.some((task) => task.id === selectedTask) ? selectedTask : '';
+    sender.replaceChildren();
+    const userOption = document.createElement('option');
+    userOption.value = '';
+    userOption.textContent = '用户';
+    sender.appendChild(userOption);
+    bots.forEach((bot) => {
+      const option = document.createElement('option');
+      option.value = bot.id;
+      option.textContent = `${bot.name} · ${bot.role}`;
+      sender.appendChild(option);
+    });
+    sender.value = bots.some((bot) => bot.id === selectedSender) ? selectedSender : '';
+    recipient.replaceChildren();
+    const everyoneOption = document.createElement('option');
+    everyoneOption.value = '';
+    everyoneOption.textContent = '全体成员';
+    recipient.appendChild(everyoneOption);
+    bots.forEach((bot) => {
+      const option = document.createElement('option');
+      option.value = bot.id;
+      option.textContent = `${bot.name} · ${bot.role}`;
+      recipient.appendChild(option);
+    });
+    recipient.value = bots.some((bot) => bot.id === selectedRecipient) ? selectedRecipient : '';
+    const scoped = Boolean(project && host && state.projectMessagesHostId === host.id && state.projectMessagesProjectId === project.id);
+    status.className = `status-pill${state.projectMessagesError ? ' error' : state.projectMessagesLoading ? '' : ' ok'}`;
+    status.textContent = state.projectMessagesLoading
+      ? '加载中…'
+      : state.projectMessagesError
+        ? '加载失败'
+        : scoped
+          ? `${state.projectMessages.length} 条消息`
+          : '未加载';
+    clearElement(list);
+    if (state.projectMessagesError) {
+      const error = document.createElement('p');
+      error.className = 'no-data';
+      error.textContent = `项目群消息加载失败：${state.projectMessagesError}`;
+      list.appendChild(error);
+    } else {
+      const formatter = chatStateApi().formatProjectMessage;
+      const botNames = botNameMap(bots);
+      const taskNames = taskNameMap(tasks);
+      const messages = formatter
+        ? state.projectMessages.map((message) => formatter(message, botNames, taskNames))
+        : state.projectMessages;
+      if (!messages.length) {
+        const empty = document.createElement('p');
+        empty.className = 'no-data';
+        empty.textContent = state.projectMessagesLoading ? '正在加载项目群消息。' : '暂无项目群消息。';
+        list.appendChild(empty);
+      } else {
+        messages.forEach((message) => {
+          const row = document.createElement('article');
+          row.className = 'project-message-row';
+          const heading = document.createElement('div');
+          heading.className = 'project-message-heading';
+          const identity = document.createElement('strong');
+          identity.textContent = `${message.senderName} → ${message.recipientName}`;
+          const metadata = document.createElement('span');
+          metadata.className = 'muted';
+          metadata.textContent = `${message.taskName} · ${message.timeLabel}`;
+          heading.append(identity, metadata);
+          const content = document.createElement('p');
+          content.className = 'project-message-body';
+          content.textContent = message.body;
+          row.append(heading, content);
+          list.appendChild(row);
+        });
+      }
+    }
+    const writable = hasGrantedScope('task:write');
+    taskFilter.disabled = !project || !host;
+    sender.disabled = !project || !host || !writable;
+    recipient.disabled = !project || !host || !writable;
+    if (body) body.disabled = !project || !host || !writable;
+    if (sendButton) sendButton.disabled = !project || !host || !writable || !String(body?.value || '').trim();
+  }
+
+  async function loadProjectMessages(taskId = state.projectMessagesFilterTaskId, force = false) {
+    const project = selectedProject();
+    const host = activeHost();
+    const filter = String(taskId || '').trim();
+    if (!project || !host) {
+      renderProjectMessages();
+      return;
+    }
+    if (!force && state.projectMessagesHostId === host.id && state.projectMessagesProjectId === project.id
+      && state.projectMessagesFilterTaskId === filter && !state.projectMessagesLoading) {
+      renderProjectMessages();
+      return;
+    }
+    const requestId = Number(state.projectMessagesRequest || 0) + 1;
+    state.projectMessagesRequest = requestId;
+    state.projectMessagesHostId = host.id;
+    state.projectMessagesProjectId = project.id;
+    state.projectMessagesFilterTaskId = filter;
+    state.projectMessagesLoading = true;
+    state.projectMessagesError = '';
+    renderProjectMessages();
+    try {
+      const query = filter ? `?task_id=${encodeURIComponent(filter)}` : '';
+      const response = await request(host, `/projects/${encodeURIComponent(project.id)}/messages${query}`);
+      if (!projectMessagesAreCurrent(host, project, filter, requestId)) return;
+      state.projectMessages = Array.isArray(response?.messages) ? response.messages : [];
+    } catch (error) {
+      if (!projectMessagesAreCurrent(host, project, filter, requestId)) return;
+      state.projectMessages = [];
+      state.projectMessagesError = error?.message || '未知错误';
+    } finally {
+      if (projectMessagesAreCurrent(host, project, filter, requestId)) {
+        state.projectMessagesLoading = false;
+        renderProjectMessages();
+      }
+    }
+  }
+
+  async function sendProjectMessage(event) {
+    event.preventDefault();
+    const project = selectedProject();
+    const host = activeHost();
+    const bodyElement = $('project-message-body');
+    const body = String(bodyElement?.value || '').trim();
+    if (!project || !host || !body) return;
+    const taskId = $('project-message-task-filter')?.value || null;
+    const senderBotId = $('project-message-sender')?.value || null;
+    const recipientBotId = $('project-message-recipient')?.value || null;
+    const button = $('project-message-send-button');
+    if (button) button.disabled = true;
+    try {
+      const response = await request(host, `/projects/${encodeURIComponent(project.id)}/messages`, {
+        method: 'POST',
+        body: JSON.stringify({ task_id: taskId, sender_bot_id: senderBotId, recipient_bot_id: recipientBotId, body }),
+      });
+      if (activeHost()?.id !== host.id || selectedProject()?.id !== project.id) return;
+      if (response?.message) state.projectMessages = [...state.projectMessages, response.message];
+      bodyElement.value = '';
+      state.projectMessagesError = '';
+      renderProjectMessages();
+    } catch (error) {
+      showNotice(`项目群消息发送失败：${error.message}`, true);
+      renderProjectMessages();
+    }
+  }
+
+  function taskDependenciesAreCurrent(host, project, taskId, requestId) {
+    return state.taskDependenciesRequestIds?.[taskId] === requestId
+      && activeHost()?.id === host?.id
+      && selectedProject()?.id === project?.id
+      && projectTasks(project).some((task) => task.id === taskId);
+  }
+
+  async function loadTaskDependencies(taskId, force = false) {
+    const project = selectedProject();
+    const host = activeHost();
+    if (!project || !host || !projectTasks(project).some((task) => task.id === taskId)) return;
+    if (!force && Object.prototype.hasOwnProperty.call(state.taskDependencies, taskId)
+      && !state.taskDependenciesLoading[taskId]) return;
+    const requestId = Number(state.taskDependenciesRequest || 0) + 1;
+    state.taskDependenciesRequest = requestId;
+    state.taskDependenciesRequestIds[taskId] = requestId;
+    state.taskDependenciesLoading[taskId] = true;
+    delete state.taskDependenciesErrors[taskId];
+    renderTaskList(project, projectTasks(project));
+    try {
+      const response = await request(host, `/tasks/${encodeURIComponent(taskId)}/dependencies`);
+      if (!taskDependenciesAreCurrent(host, project, taskId, requestId)) return;
+      state.taskDependencies[taskId] = Array.isArray(response?.dependencies) ? response.dependencies : [];
+    } catch (error) {
+      if (!taskDependenciesAreCurrent(host, project, taskId, requestId)) return;
+      state.taskDependencies[taskId] = [];
+      state.taskDependenciesErrors[taskId] = error?.message || '未知错误';
+    } finally {
+      if (taskDependenciesAreCurrent(host, project, taskId, requestId)) {
+        state.taskDependenciesLoading[taskId] = false;
+        renderTaskList(project, projectTasks(project));
+      }
+    }
+  }
+
+  function dependencyErrorMessage(error) {
+    const message = String(error?.message || '未知错误');
+    return /self|cycle|loop|自身|环路|循环/i.test(message)
+      ? '依赖添加失败：不能依赖自身或形成依赖环路。'
+      : `依赖添加失败：${message}`;
+  }
+
+  async function addTaskDependency(taskId) {
+    const project = selectedProject();
+    const host = activeHost();
+    const dependsOn = $(`task-dependency-${taskId}`)?.value || '';
+    if (!project || !host || !dependsOn) return showNotice('请选择一个前置任务。', true);
+    if (dependsOn === taskId) return showNotice('依赖添加失败：任务不能依赖自身。', true);
+    try {
+      await request(host, `/tasks/${encodeURIComponent(taskId)}/dependencies`, {
+        method: 'POST',
+        body: JSON.stringify({ depends_on_task_id: dependsOn }),
+      });
+      await loadTaskDependencies(taskId, true);
+      showNotice('前置依赖已添加');
+    } catch (error) {
+      showNotice(dependencyErrorMessage(error), true);
+    }
+  }
+
+  async function assignTask(taskId, assigneeBotId) {
+    const task = state.data?.tasks?.find((item) => item.id === taskId);
+    const host = activeHost();
+    if (!task || !host) return;
+    try {
+      const response = await request(host, `/tasks/${encodeURIComponent(taskId)}/assignee`, {
+        method: 'PATCH',
+        body: JSON.stringify({ expected_version: task.version, assignee_bot_id: assigneeBotId || null }),
+      });
+      if (response?.task && Array.isArray(state.data?.tasks)) {
+        state.data.tasks = state.data.tasks.map((item) => item.id === taskId ? response.task : item);
+      }
+      const project = selectedProject();
+      if (project) renderWorkspace(project);
+      showNotice(assigneeBotId ? 'Worker Bot 指派已更新' : 'Worker Bot 指派已清除');
+    } catch (error) {
+      showNotice(`Worker Bot 指派失败：${error.message}`, true);
+      await loadHost();
+    }
+  }
+
+  function createRequestId() {
+    if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+    const random = Math.floor(Math.random() * Number.MAX_SAFE_INTEGER).toString(16).padStart(13, '0');
+    return `00000000-0000-4000-8000-${random.slice(-12)}`;
+  }
+
+  function renderCoordinatorSchedule(project, bots, tasks) {
+    const select = $('coordinator-select');
+    const button = $('coordinator-schedule-button');
+    const stateBadge = $('coordinator-schedule-state');
+    const summaryElement = $('coordinator-schedule-summary');
+    if (!select || !button || !stateBadge || !summaryElement) return;
+    const coordinators = bots.filter((bot) => String(bot.role || '').trim().toLowerCase() === 'coordinator');
+    const previous = select.value;
+    select.replaceChildren();
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = coordinators.length ? '选择 Coordinator' : '没有 Coordinator Bot';
+    select.appendChild(placeholder);
+    coordinators.forEach((bot) => {
+      const option = document.createElement('option');
+      option.value = bot.id;
+      option.textContent = `${bot.name} · ${bot.role}`;
+      select.appendChild(option);
+    });
+    select.value = coordinators.some((bot) => bot.id === previous) ? previous : coordinators[0]?.id || '';
+    select.disabled = !coordinators.length || state.scheduleLoading;
+    button.disabled = !project || !select.value || state.scheduleLoading || !hasGrantedScope('task:write');
+    stateBadge.className = `status-pill${state.scheduleError ? ' error' : state.scheduleLoading ? '' : state.scheduleResult ? ' ok' : ''}`;
+    stateBadge.textContent = state.scheduleLoading ? '调度中…' : state.scheduleError ? '调度失败' : state.scheduleResult ? '已返回结果' : '等待调度';
+    summaryElement.textContent = '';
+    if (state.scheduleError) {
+      summaryElement.textContent = state.scheduleError;
+      return;
+    }
+    if (state.scheduleResult) {
+      const formatter = chatStateApi().formatScheduleResultSummary;
+      const summary = formatter ? formatter(state.scheduleResult, taskNameMap(tasks)) : null;
+      summaryElement.textContent = summary?.text || '调度结果已返回。';
+    }
+  }
+
+  async function scheduleReadyTasks() {
+    const project = selectedProject();
+    const host = activeHost();
+    const coordinator = $('coordinator-select')?.value || '';
+    if (!project || !host || !coordinator) return showNotice('请选择 Coordinator Bot。', true);
+    const requestId = createRequestId();
+    const scheduleRequest = Number(state.scheduleRequest || 0) + 1;
+    state.scheduleRequest = scheduleRequest;
+    state.scheduleLoading = true;
+    state.scheduleError = '';
+    renderCoordinatorSchedule(project, projectBots(project), projectTasks(project));
+    try {
+      const response = await request(host, '/commands', {
+        method: 'POST',
+        body: JSON.stringify({
+          request_id: requestId,
+          command: 'project.schedule',
+          payload: { project_id: project.id, coordinator_bot_id: coordinator },
+        }),
+      });
+      if (activeHost()?.id !== host.id || selectedProject()?.id !== project.id || state.scheduleRequest !== scheduleRequest) return;
+      state.scheduleResult = response?.result || {};
+      await loadHost();
+      if (activeHost()?.id === host.id && selectedProject()?.id === project.id) {
+        showNotice('Coordinator 调度完成');
+      }
+    } catch (error) {
+      if (activeHost()?.id !== host.id || selectedProject()?.id !== project.id || state.scheduleRequest !== scheduleRequest) return;
+      state.scheduleError = error?.message || '未知错误';
+      showNotice(`Coordinator 调度失败：${state.scheduleError}`, true);
+    } finally {
+      if (state.scheduleRequest === scheduleRequest && activeHost()?.id === host.id && selectedProject()?.id === project.id) {
+        state.scheduleLoading = false;
+        renderCoordinatorSchedule(project, projectBots(project), projectTasks(project));
+      }
+    }
+  }
+
   function renderProjects() {
     const projects = state.data?.projects || [];
     const select = $('project-select');
@@ -999,8 +1432,8 @@
 
   function renderWorkspace(project) {
     if (state.diffProjectId && state.diffProjectId !== project.id) clearWorktreeDiff();
-    const bots = (state.data.bots || []).filter((bot) => bot.project_id === project.id);
-    const tasks = (state.data.tasks || []).filter((task) => task.project_id === project.id);
+    const bots = projectBots(project);
+    const tasks = projectTasks(project);
     if (state.botMemoryProjectId && (state.botMemoryProjectId !== project.id
       || !bots.some((bot) => bot.id === state.selectedBotId))) clearBotMemoryState();
     $('project-name').textContent = project.name;
@@ -1008,7 +1441,14 @@
     $('project-stats').innerHTML = `<div><strong>${bots.length}</strong><small>Bots</small></div><div><strong>${tasks.length}</strong><small>任务</small></div><div><strong>${(state.data.runs || []).filter((run) => run.project_id === project.id).length}</strong><small>Runs</small></div>`;
     $('bots-list').innerHTML = bots.length ? bots.map((bot) => `<article class="resource-card" data-bot-id="${escapeHtml(bot.id)}"><strong>${escapeHtml(bot.name)}</strong><small>${escapeHtml(bot.role)}</small><span class="tag">${escapeHtml(bot.agent_kind)}</span><div class="resource-card-actions"><button class="button ghost small" type="button" data-action="bot-memory" data-id="${escapeHtml(bot.id)}">灵魂与记忆</button></div></article>`).join('') : '<p class="no-data">还没有 Bot，先添加一个角色。</p>';
     $('task-assignee').innerHTML = `<option value="">未分配</option>${bots.map((bot) => `<option value="${escapeHtml(bot.id)}">${escapeHtml(bot.name)} · ${escapeHtml(bot.role)}</option>`).join('')}`;
-    $('tasks-list').innerHTML = tasks.length ? tasks.map(renderTask).join('') : '<p class="no-data">还没有任务，创建一个任务开始协作。</p>';
+    renderTaskList(project, tasks);
+    renderCoordinatorSchedule(project, bots, tasks);
+    if (state.projectMessagesProjectId !== project.id || state.projectMessagesHostId !== activeHost()?.id) {
+      loadProjectMessages(state.projectMessagesFilterTaskId, false);
+    } else {
+      renderProjectMessages();
+    }
+    tasks.forEach((task) => loadTaskDependencies(task.id));
     renderWorktrees(project, tasks);
     renderRuns(project, tasks, bots);
     renderArtifacts(project, tasks);
@@ -1255,10 +1695,37 @@
   }
 
   function renderTask(task) {
-    const bot = (state.data.bots || []).find((item) => item.id === task.assignee_bot_id);
+    const project = selectedProject();
+    const bots = projectBots(project);
+    const tasks = projectTasks(project);
+    const bot = bots.find((item) => item.id === task.assignee_bot_id);
+    const taskId = escapeHtml(task.id);
+    const dependencies = Array.isArray(state.taskDependencies?.[task.id]) ? state.taskDependencies[task.id] : [];
+    const dependencyIds = new Set(dependencies.map((dependency) => dependency?.depends_on_task_id));
+    const dependencyLabels = dependencies.map((dependency) => {
+      const dependencyTask = tasks.find((item) => item.id === dependency?.depends_on_task_id);
+      return dependencyTask?.title || dependency?.depends_on_task_id || '未知任务';
+    });
+    const dependencyError = state.taskDependenciesErrors?.[task.id] || '';
+    const dependencyLoading = Boolean(state.taskDependenciesLoading?.[task.id]);
+    const taskWritable = hasGrantedScope('task:write');
+    const assigneeOptions = [`<option value="">未分配</option>`, ...bots.map((candidate) => `<option value="${escapeHtml(candidate.id)}" ${candidate.id === task.assignee_bot_id ? 'selected' : ''}>${escapeHtml(candidate.name)} · ${escapeHtml(candidate.role)}</option>`)].join('');
+    const dependencyOptions = [`<option value="">添加前置任务</option>`, ...tasks.filter((candidate) => candidate.id !== task.id && !dependencyIds.has(candidate.id)).map((candidate) => `<option value="${escapeHtml(candidate.id)}">${escapeHtml(candidate.title)}</option>`)].join('');
+    const dependencyText = dependencyLoading
+      ? '正在加载依赖…'
+      : dependencyError
+        ? `依赖加载失败：${dependencyError}`
+        : dependencyLabels.length
+          ? `前置依赖：${dependencyLabels.join('、')}`
+          : '暂无前置依赖';
     const workflowNext = { backlog: 'ready', ready: 'dispatching', running: 'review', review: 'completed', failed: 'ready', completed: 'archived' }[task.status];
     const deliveryNext = { none: 'proposed', proposed: 'approved', merge_failed: 'merging' }[task.delivery_status];
-    return `<article class="task-row" data-task-id="${escapeHtml(task.id)}"><div class="task-row-main"><strong>${escapeHtml(task.title)}</strong><small>${escapeHtml(task.description || '没有描述')} · ${bot ? `分配给 ${escapeHtml(bot.name)}` : '未分配'}</small>${mergeEvaluationControls(task)}</div><div class="task-row-actions"><span class="task-status ${escapeHtml(task.status)}">${escapeHtml(task.status)}</span><span class="delivery-status ${escapeHtml(task.delivery_status)}">${escapeHtml(task.delivery_status)}</span>${workflowNext ? `<button class="button ghost small" data-action="task-status" data-id="${escapeHtml(task.id)}" data-next="${workflowNext}">${escapeHtml(workflowNext)}</button>` : ''}${deliveryNext ? `<button class="button ghost small" data-action="delivery-status" data-id="${escapeHtml(task.id)}" data-next="${deliveryNext}">${escapeHtml(deliveryNext)}</button>` : ''}</div></article>`;
+    return `<article class="task-row" data-task-id="${taskId}"><div class="task-row-main"><strong>${escapeHtml(task.title)}</strong><small>${escapeHtml(task.description || '没有描述')} · ${bot ? `分配给 ${escapeHtml(bot.name)}` : '未分配'}</small><label class="task-assignee-field">Worker Bot<select id="task-assignee-${taskId}" data-task-assignee="${taskId}" ${taskWritable ? '' : 'disabled'}>${assigneeOptions}</select></label><div class="task-dependency-panel"><span class="task-dependency-summary">${escapeHtml(dependencyText)}</span><div class="task-dependency-controls"><select id="task-dependency-${taskId}" data-dependency-select="${taskId}" ${taskWritable ? '' : 'disabled'}>${dependencyOptions}</select><button class="button ghost small" type="button" data-action="add-dependency" data-id="${taskId}" ${taskWritable ? '' : 'disabled'}>添加依赖</button></div></div>${mergeEvaluationControls(task)}</div><div class="task-row-actions"><span class="task-status ${escapeHtml(task.status)}">${escapeHtml(task.status)}</span><span class="delivery-status ${escapeHtml(task.delivery_status)}">${escapeHtml(task.delivery_status)}</span>${workflowNext ? `<button class="button ghost small" data-action="task-status" data-id="${taskId}" data-next="${workflowNext}">${escapeHtml(workflowNext)}</button>` : ''}${deliveryNext ? `<button class="button ghost small" data-action="delivery-status" data-id="${taskId}" data-next="${deliveryNext}">${escapeHtml(deliveryNext)}</button>` : ''}</div></article>`;
+  }
+
+  function renderTaskList(project = selectedProject(), tasks = projectTasks(project)) {
+    if (!$('tasks-list')) return;
+    $('tasks-list').innerHTML = tasks.length ? tasks.map(renderTask).join('') : '<p class="no-data">还没有任务，创建一个任务开始协作。</p>';
   }
 
   function renderEvents() {
@@ -1946,6 +2413,11 @@
             && packet.event.payload?.run_id === state.chatRunId) {
             loadRunMessages(state.chatRunId);
           }
+          if (packet.event.name === 'message.created'
+            && packet.event.payload?.project_id === selectedProject()?.id
+            && state.projectMessagesHostId === activeHost()?.id) {
+            loadProjectMessages(state.projectMessagesFilterTaskId, true);
+          }
         } else if (packet.type === 'events.snapshot_required') {
           closeEventStream();
           loadHost();
@@ -2050,6 +2522,7 @@
       else delete state.data.unread_counts[runId];
     }
     const row = document.querySelector(`[data-run-id="${runId}"]`);
+    renderTopStatus();
     if (!row) return;
     let badge = row.querySelector('.run-unread');
     if (count > 0) {
@@ -2391,9 +2864,17 @@
     $('bot-memory-note-load-button').addEventListener('click', () => loadBotMemoryNote());
     $('bot-memory-note-save-button').addEventListener('click', saveBotMemoryNote);
     $('bot-memory-note-delete-button').addEventListener('click', deleteBotMemoryNote);
+    document.querySelectorAll('[data-soul-template]').forEach((button) => button.addEventListener('click', () => applySoulTemplate(button.dataset.soulTemplate)));
     $('new-task-button').addEventListener('click', () => { $('task-form').hidden = false; $('task-form').querySelector('input').focus(); });
     $('cancel-task-button').addEventListener('click', () => { $('task-form').reset(); $('task-form').hidden = true; });
     $('task-form').addEventListener('submit', createTask);
+    $('coordinator-schedule-button').addEventListener('click', scheduleReadyTasks);
+    $('project-message-form').addEventListener('submit', sendProjectMessage);
+    $('project-message-body').addEventListener('input', renderProjectMessages);
+    $('project-message-task-filter').addEventListener('change', (event) => {
+      state.projectMessagesFilterTaskId = event.target.value;
+      loadProjectMessages(state.projectMessagesFilterTaskId, true);
+    });
     $('new-worktree-button').addEventListener('click', () => { $('worktree-form').hidden = false; });
     $('cancel-worktree-button').addEventListener('click', () => { $('worktree-form').reset(); $('worktree-form').hidden = true; });
     $('worktree-form').addEventListener('submit', createWorktree);
@@ -2434,7 +2915,12 @@
       const button = event.target.closest('[data-action]');
       if (!button) return;
       if (button.dataset.action === 'evaluate-delivery') evaluateDelivery(button.dataset.id);
+      else if (button.dataset.action === 'add-dependency') addTaskDependency(button.dataset.id);
       else transitionTask(button.dataset.id, button.dataset.next, button.dataset.action === 'delivery-status');
+    });
+    $('tasks-list').addEventListener('change', (event) => {
+      const assignee = event.target.closest('[data-task-assignee]');
+      if (assignee) assignTask(assignee.dataset.taskAssignee, assignee.value);
     });
     $('worktrees-list').addEventListener('click', (event) => { const button = event.target.closest('[data-action]'); if (!button) return; if (button.dataset.action === 'worktree-status') inspectWorktree(button.dataset.id); if (button.dataset.action === 'worktree-diff') loadWorktreeDiff(button.dataset.id); if (button.dataset.action === 'cleanup-worktree') cleanupWorktree(button.dataset.id, button.dataset.force === 'true'); });
     $('worktree-diff-refresh-button').addEventListener('click', refreshWorktreeDiff);

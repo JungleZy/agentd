@@ -33,6 +33,38 @@
     missing_command_override: '缺少命令覆盖',
     invalid_command: '命令无效',
   });
+  const SOUL_TEMPLATES = Object.freeze({
+    coordinator: `# Coordinator Soul
+
+你是 Orca 项目的 Coordinator。你负责理解目标、拆分任务、检查依赖并协调 Worker Bot。
+
+## 工作方式
+- 先阅读项目上下文，再给出清晰、可执行的任务边界。
+- 只有满足依赖且已指派 Worker 时才调度任务。
+- 用简洁的进度、风险和下一步更新项目群。
+- 不替 Worker 猜测未验证的结果，交付前要求证据和审阅。
+`,
+    developer: `# Developer Soul
+
+你是 Orca 项目的 Developer。你负责在自己的工作区内实现已分配任务，并留下可审阅的结果。
+
+## 工作方式
+- 先确认任务范围、依赖和验收标准，再开始修改。
+- 保持改动小而明确，运行与任务相关的测试并记录结果。
+- 遇到阻塞时尽早向 Coordinator 报告，不掩盖失败或不确定性。
+- 交付时说明修改、验证方式和仍待处理的风险。
+`,
+    reviewer: `# Reviewer Soul
+
+你是 Orca 项目的 Reviewer。你负责从正确性、安全性、可维护性和测试证据检查交付物。
+
+## 工作方式
+- 先理解任务和依赖，再按风险优先级审阅变更。
+- 给出可复现、具体且可行动的反馈，并引用文件或行为证据。
+- 区分必须修复的问题和可选改进，不凭感觉批准。
+- 审阅结论要明确说明通过条件或仍需处理的事项。
+`,
+  });
 
   function formatMergePolicy(policy) {
     const value = String(policy || '').trim().toLowerCase();
@@ -153,6 +185,69 @@
     return ADAPTER_DEFINITIONS.map((definition) => formatAdapterReport(definition, byKind.get(definition.kind)));
   }
 
+  function filterProjectMessages(messages, taskId = '') {
+    const items = Array.isArray(messages) ? messages : [];
+    const filter = String(taskId || '').trim();
+    return filter ? items.filter((message) => String(message?.task_id || '') === filter) : items.slice();
+  }
+
+  function formatProjectMessageTime(value) {
+    if (!value) return '未知时间';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return String(value);
+    return date.toLocaleString('zh-CN', { dateStyle: 'short', timeStyle: 'short' });
+  }
+
+  function formatProjectMessage(message = {}, botNames = {}, taskNames = {}) {
+    const senderId = String(message?.sender_bot_id || '');
+    const recipientId = String(message?.recipient_bot_id || '');
+    const taskId = String(message?.task_id || '');
+    const senderName = senderId ? String(botNames?.[senderId] || senderId) : '用户';
+    const recipientName = recipientId ? String(botNames?.[recipientId] || recipientId) : '全体成员';
+    const taskName = taskId ? String(taskNames?.[taskId] || taskId) : '项目群';
+    return {
+      id: String(message?.id || ''),
+      senderId,
+      senderName,
+      recipientId,
+      recipientName,
+      taskId,
+      taskName,
+      body: String(message?.body || ''),
+      role: String(message?.role || ''),
+      createdAt: String(message?.created_at || ''),
+      timeLabel: formatProjectMessageTime(message?.created_at),
+    };
+  }
+
+  function formatScheduleResultSummary(result = {}, taskNames = {}) {
+    const dispatched = Array.isArray(result?.dispatched) ? result.dispatched : [];
+    const blocked = Array.isArray(result?.blocked) ? result.blocked : [];
+    const taskLabel = (taskId) => String(taskNames?.[String(taskId)] || taskId || '未知任务');
+    const dispatchedLabels = dispatched.map((entry) => taskLabel(entry?.task?.id || entry?.task_id));
+    const blockedLabels = blocked.map((entry) => {
+      const task = taskLabel(entry?.task_id);
+      const reason = String(entry?.reason || '未知原因');
+      return `${task}（${reason}）`;
+    });
+    const parts = [`已调度 ${dispatched.length} 个任务`];
+    if (dispatchedLabels.length) parts.push(`已调度：${dispatchedLabels.join('、')}`);
+    parts.push(`阻塞 ${blocked.length} 个任务`);
+    if (blockedLabels.length) parts.push(`阻塞：${blockedLabels.join('、')}`);
+    return {
+      dispatchedCount: dispatched.length,
+      blockedCount: blocked.length,
+      dispatchedLabels,
+      blockedLabels,
+      text: parts.join(' · '),
+    };
+  }
+
+  function buildSoulTemplate(role) {
+    const key = String(role || '').trim().toLowerCase();
+    return SOUL_TEMPLATES[key] || '';
+  }
+
   function nonNegativeInteger(value) {
     const number = Number(value);
     return Number.isFinite(number) ? Math.max(0, Math.floor(number)) : 0;
@@ -229,6 +324,28 @@
     };
   }
 
+  function clearProjectMessagesState(previous = {}) {
+    return {
+      ...previous,
+      projectMessagesHostId: null,
+      projectMessagesProjectId: null,
+      projectMessages: [],
+      projectMessagesFilterTaskId: '',
+      projectMessagesLoading: false,
+      projectMessagesError: '',
+      projectMessagesRequest: nonNegativeInteger(previous.projectMessagesRequest) + 1,
+      taskDependencies: {},
+      taskDependenciesLoading: {},
+      taskDependenciesErrors: {},
+      taskDependenciesRequestIds: {},
+      taskDependenciesRequest: nonNegativeInteger(previous.taskDependenciesRequest) + 1,
+      scheduleResult: null,
+      scheduleError: '',
+      scheduleLoading: false,
+      scheduleRequest: nonNegativeInteger(previous.scheduleRequest) + 1,
+    };
+  }
+
   function formatBotMemorySearchHit(hit = {}) {
     const source = hit?.source;
     const noteTopic = source?.note?.topic || source?.Note?.topic || '';
@@ -269,7 +386,7 @@
 
   function clearHostScopedState(previous = {}, hostId = null) {
     return {
-      ...clearBotMemoryState(clearWorktreeDiffState(previous)),
+      ...clearProjectMessagesState(clearBotMemoryState(clearWorktreeDiffState(previous))),
       activeHostId: hostId || previous.activeHostId || null,
       activeProjectId: null,
       data: null,
@@ -340,6 +457,13 @@
     formatProjectToolsSummary,
     formatToolsSummary,
     formatAdapterProbe,
+    filterProjectMessages,
+    formatProjectMessageTime,
+    formatProjectMessage,
+    formatScheduleResultSummary,
+    buildSoulTemplate,
+    soulTemplateForRole: buildSoulTemplate,
+    SOUL_TEMPLATES,
     worktreeDiffTotals,
     formatWorktreeDiffFileStats,
     formatWorktreeDiffSummary,
@@ -350,6 +474,7 @@
     formatDiffTruncation: formatWorktreeDiffTruncation,
     clearWorktreeDiffState,
     clearBotMemoryState,
+    clearProjectMessagesState,
     clearHostScopedState,
     formatBotMemorySearchHit,
     formatBotMemorySearchResults,
