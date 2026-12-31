@@ -41,32 +41,10 @@ pub(crate) async fn terminal_socket(
             "terminal attachment is already being reconciled".to_string(),
         ));
     }
-    let operation_claimed = if matches!(
-        operation.status,
-        agentd_storage::OperationStatus::Pending
-            | agentd_storage::OperationStatus::Failed
-            | agentd_storage::OperationStatus::NeedsReconcile
-    ) {
-        Some(
-            state
-                .database
-                .claim_operation(operation.id, operation.version)?,
-        )
-    } else {
-        None
-    };
     let after = query.after.unwrap_or(0);
     Ok(websocket
         .on_upgrade(move |socket| {
-            terminal_session(
-                socket,
-                state,
-                run_id,
-                process_id,
-                after,
-                operation,
-                operation_claimed,
-            )
+            terminal_session(socket, state, run_id, process_id, after, operation)
         })
         .into_response())
 }
@@ -96,8 +74,25 @@ pub(crate) async fn terminal_session(
     process_id: ProcessId,
     after: u64,
     operation: agentd_storage::OperationRecord,
-    operation_claimed: Option<agentd_storage::OperationRecord>,
 ) {
+    // Claim only after the WebSocket upgrade has completed. A failed upgrade or
+    // disconnected client therefore cannot strand an attach operation in Running.
+    let operation_claimed = if matches!(
+        operation.status,
+        agentd_storage::OperationStatus::Pending
+            | agentd_storage::OperationStatus::Failed
+            | agentd_storage::OperationStatus::NeedsReconcile
+    ) {
+        match state
+            .database
+            .claim_operation(operation.id, operation.version)
+        {
+            Ok(operation) => Some(operation),
+            Err(_) => return,
+        }
+    } else {
+        None
+    };
     let attachment = match state.processes.attach_since(process_id, after).await {
         Ok(attachment) => attachment,
         Err(_error) => {
@@ -127,17 +122,16 @@ pub(crate) async fn terminal_session(
             return;
         }
     };
-    let operation = if let Some(operation) = operation_claimed {
-        match state.database.succeed_operation(
+    let operation = match operation_claimed {
+        Some(operation) => match state.database.succeed_operation(
             operation.id,
             operation.version,
             process_id.to_string(),
         ) {
             Ok(operation) => operation,
             Err(_) => operation,
-        }
-    } else {
-        operation
+        },
+        None => operation,
     };
     let agentd_execution::TerminalAttachment {
         chunks,
