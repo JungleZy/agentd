@@ -19,9 +19,55 @@ pub(crate) async fn terminal_socket(
     let process_id = run
         .process_id
         .ok_or_else(|| ApiError::BadRequest("run has no process".to_string()))?;
+    let request_id = request_id_from_headers(
+        &headers,
+        query.request_id,
+        derived_request_id(run_id, "terminal.attach"),
+    )?;
+    let operation = create_run_operation(
+        &state.database,
+        request_id,
+        "terminal.attach",
+        &run,
+        json!({
+            "run_id": run_id,
+            "process_id": process_id,
+            "after": query.after.unwrap_or(0),
+            "operation": "attach",
+        }),
+    )?;
+    if matches!(operation.status, agentd_storage::OperationStatus::Running) {
+        return Err(ApiError::Conflict(
+            "terminal attachment is already being reconciled".to_string(),
+        ));
+    }
+    let operation_claimed = if matches!(
+        operation.status,
+        agentd_storage::OperationStatus::Pending
+            | agentd_storage::OperationStatus::Failed
+            | agentd_storage::OperationStatus::NeedsReconcile
+    ) {
+        Some(
+            state
+                .database
+                .claim_operation(operation.id, operation.version)?,
+        )
+    } else {
+        None
+    };
     let after = query.after.unwrap_or(0);
     Ok(websocket
-        .on_upgrade(move |socket| terminal_session(socket, state, run_id, process_id, after))
+        .on_upgrade(move |socket| {
+            terminal_session(
+                socket,
+                state,
+                run_id,
+                process_id,
+                after,
+                operation,
+                operation_claimed,
+            )
+        })
         .into_response())
 }
 
@@ -29,11 +75,13 @@ pub(crate) async fn terminal_socket(
 pub(crate) struct TerminalQuery {
     after: Option<u64>,
     ticket: Option<String>,
+    request_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize)]
 struct TerminalClientMessage {
     r#type: String,
+    request_id: Option<Uuid>,
     input: Option<String>,
     rows: Option<u16>,
     cols: Option<u16>,
@@ -47,17 +95,49 @@ pub(crate) async fn terminal_session(
     run_id: RunId,
     process_id: ProcessId,
     after: u64,
+    operation: agentd_storage::OperationRecord,
+    operation_claimed: Option<agentd_storage::OperationRecord>,
 ) {
     let attachment = match state.processes.attach_since(process_id, after).await {
         Ok(attachment) => attachment,
-        Err(error) => {
+        Err(_error) => {
+            mark_process_needs_reconcile(
+                &state.database,
+                run_id,
+                process_id,
+                "terminal_attach_unknown",
+            );
+            if let Some(operation) = operation_claimed.as_ref() {
+                let _ = state.database.needs_reconcile_operation(
+                    operation.id,
+                    operation.version,
+                    "terminal_attach_unknown",
+                );
+            }
             let _ = send_socket_json(
                 &mut socket,
-                &json!({ "type": "error", "error": error.to_string() }),
+                &json!({ "type": "error", "error": "terminal attachment unavailable" }),
             )
             .await;
+            tracing::warn!(
+                run_id = %run_id,
+                error_code = "terminal_attach_unknown",
+                "terminal attachment failed"
+            );
             return;
         }
+    };
+    let operation = if let Some(operation) = operation_claimed {
+        match state.database.succeed_operation(
+            operation.id,
+            operation.version,
+            process_id.to_string(),
+        ) {
+            Ok(operation) => operation,
+            Err(_) => operation,
+        }
+    } else {
+        operation
     };
     let agentd_execution::TerminalAttachment {
         chunks,
@@ -72,7 +152,9 @@ pub(crate) async fn terminal_session(
             "protocol": PROTOCOL_VERSION,
             "run_id": run_id,
             "process_id": process_id,
-            "after": after
+            "after": after,
+            "operation_id": operation.id,
+            "operation_status": operation.status,
         }),
     )
     .await
@@ -137,17 +219,44 @@ pub(crate) async fn terminal_session(
                                     pixel_height: message.pixel_height.unwrap_or(0),
                                 }).await.map(|_| json!({ "type": "resize.accepted" }))
                             }
+                            "stop" => {
+                                let request_id = message.request_id.unwrap_or_else(|| {
+                                    derived_request_id(run_id, "terminal.stop")
+                                });
+                                stop_run_with_request_id(&state, run_id, request_id)
+                                    .await
+                                    .map_err(|_| {
+                                        ProcessError::Pty("terminal operation failed".to_string())
+                                    })
+                                    .map(|(run, operation)| {
+                                        json!({
+                                            "type": "stop.accepted",
+                                            "run": run,
+                                            "operation": operation_receipt(&operation),
+                                        })
+                                    })
+                            }
                             "ping" => Ok(json!({ "type": "pong" })),
-                            _ => Err(ProcessError::Pty(format!("unsupported terminal message {}", message.r#type))),
+                            _ => Err(ProcessError::Pty("unsupported terminal message".to_string())),
                         };
                         match result {
                             Ok(response) => { if !send_socket_json(&mut socket, &response).await { return; } }
-                            Err(error) => { if !send_socket_json(&mut socket, &json!({ "type": "error", "error": error.to_string() })).await { return; } }
+                            Err(_error) => {
+                                let _ = send_socket_json(&mut socket, &json!({ "type": "error", "error": "terminal operation failed" })).await;
+                                tracing::warn!(run_id = %run_id, error_code = "terminal_operation_failed", "terminal operation failed");
+                                if matches!(message.r#type.as_str(), "stop") { return; }
+                            }
                         }
                     }
                     Some(Ok(Message::Binary(data))) => {
-                        if let Err(error) = state.processes.send(process_id, &data).await {
-                            if !send_socket_json(&mut socket, &json!({ "type": "error", "error": error.to_string() })).await { return; }
+                        if state.processes.send(process_id, &data).await.is_err()
+                            && !send_socket_json(
+                                &mut socket,
+                                &json!({ "type": "error", "error": "terminal input failed" }),
+                            )
+                            .await
+                        {
+                            return;
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => return,
