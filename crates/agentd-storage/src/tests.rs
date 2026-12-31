@@ -161,6 +161,7 @@ fn delivery_and_human_decision_lifecycles_are_idempotent_and_redacted() {
             decision_request,
         )
         .expect("decision creates");
+    let event_count_before_duplicate = database.list_events_after(0).expect("events list").len();
     assert_eq!(
         database
             .create_human_decision_with_request(
@@ -172,6 +173,10 @@ fn delivery_and_human_decision_lifecycles_are_idempotent_and_redacted() {
             )
             .expect("duplicate decision is idempotent"),
         decision_id
+    );
+    assert_eq!(
+        database.list_events_after(0).expect("events list").len(),
+        event_count_before_duplicate
     );
     let actor_id = Uuid::new_v4();
     let answer_request = Uuid::new_v4();
@@ -212,6 +217,18 @@ fn delivery_and_human_decision_lifecycles_are_idempotent_and_redacted() {
     assert!(events
         .iter()
         .any(|event| event.name == "human_decision.answered"));
+    let answered_event = events
+        .iter()
+        .find(|event| event.name == "human_decision.answered")
+        .expect("answer event exists");
+    assert_eq!(
+        answered_event.payload["actor_id"],
+        serde_json::json!(actor_id)
+    );
+    assert_eq!(
+        answered_event.payload["request_id"],
+        serde_json::json!(answer_request)
+    );
     assert!(events
         .iter()
         .filter(|event| {
