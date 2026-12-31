@@ -593,6 +593,18 @@ HTTP `GET /api/v1/events?after=<seq>` 返回 `events`、`snapshot_required`、
 `oldest_event_seq` 和 `last_event_seq`。游标超出保留窗口时，客户端必须先获取完整 snapshot，
 再使用返回的最新序列重连。远程客户端的 `events_page` 方法保留这些字段，不在客户端推断权威状态。
 
+#### 事件 replay 的 floor、ceiling 和兼容字段
+
+`oldest_event_seq` 是当前保留窗口中的最小事件序列，`last_event_seq` 是当前最大事件序列。
+可重放的 cursor floor 是 `oldest_event_seq - 1`。cursor 等于 floor 时可以取得最早的保留事件，
+cursor 等于 `last_event_seq` 时返回空事件页，但仍返回有效的 ceiling 和
+`snapshot_required: false`。空库使用 `oldest_event_seq: 0`、`last_event_seq: 0`，cursor `0` 是有效的空页。
+
+不能重放的 cursor 必须返回 `snapshot_required: true` 和稳定的 `snapshot_reason`。低于 floor 使用
+`cursor_too_old`，高于 ceiling 使用 `cursor_ahead`，负数或其他非法格式使用 `invalid_cursor`。
+`snapshot_reason` 是新增的可选字段，旧客户端可以忽略它，仍按 `snapshot_required` 先获取完整 snapshot。
+需要判断 floor、ceiling 或原因的调用方应使用事件页接口，不能从空事件数组推断 cursor 有效。
+
 事件 WebSocket 首先发送 `events.ready`。之后每个领域事件使用以下包络。
 
 ```json
