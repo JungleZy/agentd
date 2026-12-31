@@ -53,6 +53,14 @@ pub fn router_with_state(state: AppState) -> Router {
             post(evaluate_delivery),
         )
         .route(
+            "/api/v1/projects/{project_id}/dispatch",
+            post(dispatch_message),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/dispatch/retry",
+            post(retry_dispatch_message),
+        )
+        .route(
             "/api/v1/projects/{project_id}/policy",
             axum::routing::patch(update_project_policy),
         )
