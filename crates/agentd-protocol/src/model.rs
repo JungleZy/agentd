@@ -522,6 +522,10 @@ pub struct SecretEnvBinding {
 pub struct StartAgentRunRequest {
     #[serde(default = "default_protocol")]
     pub protocol: u32,
+    /// Optional idempotency identity for a launch intent.  Older clients may
+    /// omit it and retain the original launch semantics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<Uuid>,
     pub command_override: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
@@ -539,6 +543,7 @@ impl Default for StartAgentRunRequest {
     fn default() -> Self {
         Self {
             protocol: crate::PROTOCOL_VERSION,
+            request_id: None,
             command_override: None,
             args: Vec::new(),
             task_prompt: None,
@@ -623,6 +628,7 @@ mod tests {
         }))
         .expect("request deserializes");
         assert_eq!(request.protocol, crate::PROTOCOL_VERSION);
+        assert!(request.request_id.is_none());
         assert_eq!(request.model.as_deref(), Some("o4-mini"));
         assert!(request.auto_attach_mcp);
         assert_eq!(request.env_secret_refs.len(), 1);
@@ -635,12 +641,24 @@ mod tests {
             "openai.api-key"
         );
         assert!(!serialized.to_string().contains("OPENAI_API_KEY_VALUE"));
+
+        let request_id = Uuid::new_v4();
+        let request: StartAgentRunRequest = serde_json::from_value(serde_json::json!({
+            "request_id": request_id,
+        }))
+        .expect("request id deserializes");
+        assert_eq!(request.request_id, Some(request_id));
+        assert_eq!(
+            serde_json::to_value(request).expect("request id serializes")["request_id"],
+            request_id.to_string()
+        );
     }
 
     #[test]
     fn start_agent_request_defaults_without_new_fields() {
         let request: StartAgentRunRequest = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(request.protocol, crate::PROTOCOL_VERSION);
+        assert!(request.request_id.is_none());
         assert!(request.model.is_none());
         assert!(!request.auto_attach_mcp);
         let serialized = serde_json::to_value(request).unwrap();

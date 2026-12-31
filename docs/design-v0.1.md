@@ -1149,6 +1149,11 @@ same routes. Reads require `project:read` (or the dedicated read scope), while w
 require `task:write`/`project:write` (or the dedicated lifecycle scope), and all
 project-qualified views reject cross-project references.
 
+`StartAgentRunRequest` and the RemoteClient launch helpers also accept an optional
+`request_id`. Its omission preserves the legacy launch JSON, while supplying it lets a
+caller correlate one launch intent without changing provider arguments or exposing
+host paths or credentials.
+
 ## 15. Operation intents and crash recovery
 
 外部副作用命令先以 caller supplied request ID 写入 operation intent，再以

@@ -103,6 +103,45 @@ async fn delivery_and_decision_api_round_trip_with_redaction_and_guards() {
         .as_str()
         .and_then(|value| Uuid::parse_str(value).ok())
         .expect("delivery id returned");
+    let second_message = database
+        .create_message(
+            project.id,
+            None,
+            None,
+            None,
+            "second delivery body".to_string(),
+        )
+        .expect("second message creates");
+    let second_delivery = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/deliveries", project.id))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "request_id": Uuid::new_v4(),
+                        "message_id": second_message.id,
+                    })
+                    .to_string(),
+                ))
+                .expect("second delivery request builds"),
+        )
+        .await
+        .expect("second delivery response arrives");
+    let second_delivery_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(second_delivery.into_body(), usize::MAX)
+            .await
+            .expect("second delivery body reads"),
+    )
+    .expect("second delivery body parses");
+    let second_delivery_id = second_delivery_body["delivery"]["id"]
+        .as_str()
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .expect("second delivery id returned");
+    let transition_request_id = Uuid::new_v4();
     let duplicate = app
         .clone()
         .oneshot(
@@ -133,7 +172,7 @@ async fn delivery_and_decision_api_round_trip_with_redaction_and_guards() {
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::json!({
-                        "request_id": Uuid::new_v4(),
+                        "request_id": transition_request_id,
                         "expected_version": 1,
                         "status": "accepted",
                     })
@@ -144,6 +183,32 @@ async fn delivery_and_decision_api_round_trip_with_redaction_and_guards() {
         .await
         .expect("transition response arrives");
     assert_eq!(transition.status(), StatusCode::OK);
+    let cross_kind = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/deliveries/{second_delivery_id}/transition"
+                ))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "request_id": transition_request_id,
+                        "expected_version": 1,
+                        "status": "accepted",
+                    })
+                    .to_string(),
+                ))
+                .expect("cross-kind request builds"),
+        )
+        .await
+        .expect("cross-kind response arrives");
+    assert!(matches!(
+        cross_kind.status(),
+        StatusCode::CONFLICT | StatusCode::FORBIDDEN
+    ));
     let conflict = app
         .clone()
         .oneshot(
@@ -239,6 +304,28 @@ async fn delivery_and_decision_api_round_trip_with_redaction_and_guards() {
         .as_str()
         .and_then(|value| Uuid::parse_str(value).ok())
         .expect("decision id returned");
+    let forged_actor = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/decisions/{decision_id}/answer"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "request_id": Uuid::new_v4(),
+                        "expected_version": 1,
+                        "answer": "approve",
+                        "actor_id": Uuid::new_v4(),
+                    })
+                    .to_string(),
+                ))
+                .expect("forged actor request builds"),
+        )
+        .await
+        .expect("forged actor response arrives");
+    assert_eq!(forged_actor.status(), StatusCode::FORBIDDEN);
     let worker = app
         .clone()
         .oneshot(

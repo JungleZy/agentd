@@ -24,6 +24,7 @@ async fn control_plane_methods_build_delivery_and_tool_requests() {
                         "protocol": 1,
                         "model": request.0.get("model").cloned(),
                         "auto_attach_mcp": request.0.get("auto_attach_mcp").cloned(),
+                        "request_id": request.0.get("request_id").cloned(),
                     }))
                 },
             ),
@@ -106,6 +107,24 @@ async fn control_plane_methods_build_delivery_and_tool_requests() {
         .expect("start-agent request succeeds");
     assert_eq!(started["model"], "o4-mini");
     assert_eq!(started["auto_attach_mcp"], true);
+    let launch_request_id = Uuid::new_v4();
+    let started_with_request_id = client
+        .start_agent_with_options_and_request_id(
+            run_id,
+            launch_request_id,
+            None,
+            &[],
+            None,
+            None,
+            false,
+            &[],
+        )
+        .await
+        .expect("start-agent request id helper succeeds");
+    assert_eq!(
+        started_with_request_id["request_id"],
+        launch_request_id.to_string()
+    );
     let restarted = client
         .restart_agent(run_id, StartAgentRequest::default())
         .await

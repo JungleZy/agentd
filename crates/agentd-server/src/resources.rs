@@ -132,11 +132,14 @@ fn validate_actor_role(role: Option<&str>, operation: &'static str) -> Result<()
     })
 }
 
-fn actor_id(requested: Uuid, _client: &AuthClient) -> Result<Uuid, ApiError> {
+fn actor_id(requested: Uuid, client: &AuthClient) -> Result<Uuid, ApiError> {
     if requested.is_nil() {
         return Err(ApiError::BadRequest(
             "actor identity is required".to_string(),
         ));
+    }
+    if requested != client.id {
+        return Err(ApiError::Forbidden);
     }
     Ok(requested)
 }

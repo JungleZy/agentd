@@ -233,6 +233,8 @@ pub struct StartAgentRequest {
     #[serde(default = "default_protocol")]
     pub protocol: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_override: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
@@ -258,6 +260,7 @@ impl Default for StartAgentRequest {
     fn default() -> Self {
         Self {
             protocol: PROTOCOL_VERSION,
+            request_id: None,
             command_override: None,
             args: Vec::new(),
             task_prompt: None,

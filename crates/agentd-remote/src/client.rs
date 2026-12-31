@@ -233,6 +233,37 @@ impl RemoteClient {
         .await
     }
 
+    /// Start an Agent with the same launch options and a stable request ID.
+    /// The request ID is optional on the wire so this helper remains additive
+    /// for callers that use the legacy options method above.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_agent_with_options_and_request_id(
+        &self,
+        run_id: Uuid,
+        request_id: Uuid,
+        command_override: Option<&str>,
+        args: &[String],
+        task_prompt: Option<&str>,
+        model: Option<&str>,
+        auto_attach_mcp: bool,
+        env_secret_refs: &[crate::SecretEnvBinding],
+    ) -> Result<Value, RemoteError> {
+        self.start_agent(
+            run_id,
+            crate::StartAgentRequest {
+                request_id: Some(request_id),
+                command_override: command_override.map(str::to_owned),
+                args: args.to_vec(),
+                task_prompt: task_prompt.map(str::to_owned),
+                model: model.map(str::to_owned),
+                auto_attach_mcp,
+                env_secret_refs: env_secret_refs.to_vec(),
+                ..crate::StartAgentRequest::default()
+            },
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn restart_agent_with_options(
         &self,
@@ -247,6 +278,34 @@ impl RemoteClient {
         self.restart_agent(
             run_id,
             crate::StartAgentRequest {
+                command_override: command_override.map(str::to_owned),
+                args: args.to_vec(),
+                task_prompt: task_prompt.map(str::to_owned),
+                model: model.map(str::to_owned),
+                auto_attach_mcp,
+                env_secret_refs: env_secret_refs.to_vec(),
+                ..crate::StartAgentRequest::default()
+            },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn restart_agent_with_options_and_request_id(
+        &self,
+        run_id: Uuid,
+        request_id: Uuid,
+        command_override: Option<&str>,
+        args: &[String],
+        task_prompt: Option<&str>,
+        model: Option<&str>,
+        auto_attach_mcp: bool,
+        env_secret_refs: &[crate::SecretEnvBinding],
+    ) -> Result<Value, RemoteError> {
+        self.restart_agent(
+            run_id,
+            crate::StartAgentRequest {
+                request_id: Some(request_id),
                 command_override: command_override.map(str::to_owned),
                 args: args.to_vec(),
                 task_prompt: task_prompt.map(str::to_owned),
