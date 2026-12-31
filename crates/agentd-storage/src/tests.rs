@@ -1413,3 +1413,17 @@ fn old_project_and_task_schema_migrates_policy_columns() {
     drop(database);
     std::fs::remove_file(path).expect("old database removes");
 }
+
+#[test]
+fn memory_proposals_schema_is_migrated() {
+    let db = Database::open_in_memory().expect("database opens");
+    let connection = db.lock();
+    let exists: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='memory_proposals'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(exists, 1);
+}

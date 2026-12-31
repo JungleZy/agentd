@@ -1175,3 +1175,7 @@ Terminal stop 消息沿用 Run stop 的 intent 和结算规则。attach、stop �
 `needs_reconcile` operation。启动路径不会根据旧的 command、args、environment 或 worktree
 路径重新构造 launch plan，也不会自动创建 replacement Run。协调器或用户必须明确决定
 失败、停止、重试或保持待处理状态。
+
+### Bot memory proposals
+
+The additive memory_proposals contract stores bounded redacted proposals with stable IDs, source markers, hashes, request IDs, optimistic versions, timestamps, and suggested, accepted, rejected, or superseded states. Creation is idempotent by request ID and rejects scope conflicts. Transitions require expected versions, emit redacted events, and acceptance appends content to versioned bot memory transactionally with provenance.
