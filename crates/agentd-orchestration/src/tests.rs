@@ -1,8 +1,10 @@
 use super::*;
 
 use agentd_domain::{AgentKind, DeliveryStatus, TaskStatus};
-use agentd_storage::Database;
+use agentd_storage::{Database, OperationStatus, StorageError};
 use std::sync::Arc;
+use std::sync::Barrier;
+use std::thread;
 use uuid::Uuid;
 
 fn policy_input(
@@ -955,4 +957,223 @@ fn coordinator_dispatches_assigned_ready_tasks_and_reports_blocked_tasks() {
     assert_eq!(result.dispatched[0].task.status, TaskStatus::Dispatching);
     assert_eq!(result.blocked.len(), 1);
     assert_eq!(result.blocked[0].task_id, unassigned.id);
+}
+
+#[test]
+fn coordinator_schedule_operation_is_idempotent_and_redacted() {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("demo".to_string(), "/secret/project/root".to_string())
+        .expect("project creates");
+    let coordinator = database
+        .create_bot(
+            project.id,
+            "coord".to_string(),
+            "coordinator".to_string(),
+            AgentKind::Codex,
+            "token-like prompt".to_string(),
+        )
+        .expect("coordinator creates");
+    let worker = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("worker creates");
+    let task = database
+        .create_task(
+            project.id,
+            "/secret/task title".to_string(),
+            "secret task description".to_string(),
+            Some(worker.id),
+        )
+        .expect("task creates");
+    database
+        .transition_task(task.id, task.version, TaskStatus::Ready)
+        .expect("task transitions");
+
+    let request_id = Uuid::new_v4();
+    let scheduler = CoordinatorScheduler::new(database.clone());
+    let first = scheduler
+        .schedule_project_with_operation(project.id, coordinator.id, request_id)
+        .expect("schedule operation succeeds");
+    let second = scheduler
+        .schedule_project_with_operation(project.id, coordinator.id, request_id)
+        .expect("duplicate schedule operation succeeds");
+
+    assert_eq!(first.operation.id, second.operation.id);
+    assert_eq!(first.operation.request_id, request_id);
+    assert_eq!(first.operation.status, OperationStatus::Succeeded);
+    assert_eq!(first.summary, second.summary);
+    assert_eq!(first.summary.dispatched.len(), 1);
+    assert!(first
+        .operation
+        .intent_json
+        .contains(&project.id.to_string()));
+    assert!(!first.operation.intent_json.contains("secret"));
+    let external_ref = first.operation.external_ref.as_deref().unwrap_or_default();
+    assert!(external_ref.len() <= 8 * 1024);
+    assert!(!external_ref.contains("secret"));
+    assert!(!external_ref.contains("/"));
+    assert_eq!(database.list_runs(project.id).expect("runs list").len(), 1);
+}
+
+#[test]
+fn coordinator_schedule_operation_rejects_request_scope_mismatch() {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("one".to_string(), "/tmp/one".to_string())
+        .expect("project creates");
+    let other_project = database
+        .create_project("two".to_string(), "/tmp/two".to_string())
+        .expect("other project creates");
+    let coordinator = database
+        .create_bot(
+            project.id,
+            "coord".to_string(),
+            "coordinator".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("coordinator creates");
+    let other_coordinator = database
+        .create_bot(
+            other_project.id,
+            "coord".to_string(),
+            "coordinator".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("other coordinator creates");
+    let request_id = Uuid::new_v4();
+    let scheduler = CoordinatorScheduler::new(database);
+    scheduler
+        .schedule_project_with_request_id(project.id, coordinator.id, request_id)
+        .expect("first schedule operation succeeds");
+    let mismatch = scheduler
+        .schedule_project_with_request_id(other_project.id, other_coordinator.id, request_id)
+        .expect_err("request scope mismatch is rejected");
+    assert!(matches!(
+        mismatch,
+        OrchestrationError::Storage(StorageError::OperationRequestConflict { request_id: id })
+            if id == request_id
+    ));
+}
+
+#[test]
+fn coordinator_schedule_operation_concurrency_dispatches_once() {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("demo".to_string(), "/tmp/demo".to_string())
+        .expect("project creates");
+    let coordinator = database
+        .create_bot(
+            project.id,
+            "coord".to_string(),
+            "coordinator".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("coordinator creates");
+    let worker = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("worker creates");
+    let task = database
+        .create_task(
+            project.id,
+            "ready".to_string(),
+            String::new(),
+            Some(worker.id),
+        )
+        .expect("task creates");
+    database
+        .transition_task(task.id, task.version, TaskStatus::Ready)
+        .expect("task transitions");
+
+    let scheduler = Arc::new(CoordinatorScheduler::new(database.clone()));
+    let request_id = Uuid::new_v4();
+    let barrier = Arc::new(Barrier::new(2));
+    let first_scheduler = scheduler.clone();
+    let first_barrier = barrier.clone();
+    let first = thread::spawn(move || {
+        first_barrier.wait();
+        first_scheduler.schedule_project_with_operation(project.id, coordinator.id, request_id)
+    });
+    let second_scheduler = scheduler;
+    let second_barrier = barrier;
+    let second = thread::spawn(move || {
+        second_barrier.wait();
+        second_scheduler.schedule_project_with_operation(project.id, coordinator.id, request_id)
+    });
+    let first = first
+        .join()
+        .expect("first scheduler joins")
+        .expect("first schedules");
+    let second = second
+        .join()
+        .expect("second scheduler joins")
+        .expect("second schedules");
+    assert_eq!(first.operation.id, second.operation.id);
+    assert_eq!(database.list_runs(project.id).expect("runs list").len(), 1);
+    assert_eq!(
+        database.list_tasks(project.id).expect("tasks list")[0].status,
+        TaskStatus::Dispatching
+    );
+}
+
+#[test]
+fn coordinator_schedule_operation_redacts_blocked_task_reasons() {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("demo".to_string(), "/secret/project".to_string())
+        .expect("project creates");
+    let coordinator = database
+        .create_bot(
+            project.id,
+            "coord".to_string(),
+            "coordinator".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("coordinator creates");
+    let blocked = database
+        .create_task(
+            project.id,
+            "blocked".to_string(),
+            "/secret/description".to_string(),
+            None,
+        )
+        .expect("blocked task creates");
+    database
+        .transition_task(blocked.id, blocked.version, TaskStatus::Ready)
+        .expect("blocked task transitions");
+
+    let result = CoordinatorScheduler::new(database)
+        .schedule_project_with_operation(project.id, coordinator.id, Uuid::new_v4())
+        .expect("schedule operation succeeds");
+    assert_eq!(result.summary.blocked.len(), 1);
+    assert_eq!(result.summary.blocked[0].task_id, blocked.id);
+    assert_eq!(result.summary.blocked[0].reason, "task_unassigned");
+    assert!(!result.summary.blocked[0].reason.contains("/"));
+    assert!(result
+        .operation
+        .external_ref
+        .as_deref()
+        .unwrap_or_default()
+        .contains("task_unassigned"));
+    assert!(!result
+        .operation
+        .external_ref
+        .as_deref()
+        .unwrap_or_default()
+        .contains("/secret"));
 }
