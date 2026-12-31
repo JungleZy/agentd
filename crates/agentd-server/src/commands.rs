@@ -162,19 +162,6 @@ pub(crate) async fn commands(
                     result: operation_status_response(&operation, true),
                 }));
             }
-            // Close the crash window between claiming the intent and settling
-            // the external side effect. A retry now sees the same durable
-            // receipt and cannot claim/spawn/execute the command again.
-            let in_flight = CommandResponse {
-                request_id: request.request_id,
-                command: request.command.clone(),
-                accepted: true,
-                result: operation_status_response(&operation, true),
-            };
-            state.database.save_command_receipt(
-                request.request_id,
-                &serde_json::to_value(&in_flight).map_err(StorageError::from)?,
-            )?;
             match execute_command(&state, &request).await {
                 Ok(result) => {
                     let settled = match state
