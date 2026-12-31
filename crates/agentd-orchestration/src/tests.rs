@@ -1502,13 +1502,15 @@ fn dispatch_executor_only_runs_accepted_targets_and_retries_explicitly() {
     );
     let first = apply_dispatch_plan_with_executor(&persistence, &executor, &request).unwrap();
     let second = apply_dispatch_plan_with_executor(&persistence, &executor, &request).unwrap();
+    assert!(second[0].execution.is_none());
+    let retried = retry_dispatch_plan_with_executor(&persistence, &executor, &request).unwrap();
     assert_eq!(first.len(), 1);
     assert!(first[0].execution.is_some());
     assert!(second[0].delivery.reused);
     assert_eq!(executor.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_eq!(
         first[0].execution.unwrap().operation_id,
-        second[0].execution.unwrap().operation_id
+        retried[0].execution.unwrap().operation_id
     );
 }
 

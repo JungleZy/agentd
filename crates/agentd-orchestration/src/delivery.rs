@@ -325,6 +325,33 @@ where
     P: DispatchPlanPersistence,
     E: DispatchExecutor,
 {
+    apply_dispatch_plan_with_executor_mode(persistence, executor, request, false)
+}
+
+/// Explicitly retry a persisted delivery. This is the only API that may
+/// execute a reused receipt.
+pub fn retry_dispatch_plan_with_executor<P, E>(
+    persistence: &P,
+    executor: &E,
+    request: &DispatchPlanRequest,
+) -> Result<Vec<DispatchExecutionTargetReceipt>, DispatchPlanExecutionError<P::Error, E::Error>>
+where
+    P: DispatchPlanPersistence,
+    E: DispatchExecutor,
+{
+    apply_dispatch_plan_with_executor_mode(persistence, executor, request, true)
+}
+
+fn apply_dispatch_plan_with_executor_mode<P, E>(
+    persistence: &P,
+    executor: &E,
+    request: &DispatchPlanRequest,
+    explicit_retry: bool,
+) -> Result<Vec<DispatchExecutionTargetReceipt>, DispatchPlanExecutionError<P::Error, E::Error>>
+where
+    P: DispatchPlanPersistence,
+    E: DispatchExecutor,
+{
     let receipts = apply_dispatch_plan(persistence, request).map_err(|error| match error {
         DispatchPlanApplyError::Persistence(error) => {
             DispatchPlanExecutionError::Persistence(error)
@@ -341,7 +368,9 @@ where
     );
     let mut out = Vec::with_capacity(receipts.len());
     for receipt in receipts {
-        let execution = if receipt.code == DispatchReceiptCode::Accepted {
+        let execution = if receipt.code == DispatchReceiptCode::Accepted
+            && (!receipt.reused || explicit_retry)
+        {
             let item = planned.iter().find(|item| item.ordinal == receipt.ordinal);
             if let Some(PlannedDelivery {
                 input: Some(input),
