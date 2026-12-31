@@ -925,3 +925,12 @@ fn typed_snapshot_defaults_optional_fields() {
     assert!(dto.snapshot_required);
     assert!(dto.event_floor.is_none());
 }
+
+#[test]
+fn typed_snapshot_debug_redacts_unknown_values() {
+    let dto: SnapshotResponseDto = serde_json::from_value(serde_json::json!({"protocol":1,"last_event_seq":1,"refresh_token":"secret","path":"/home/user/private"})).unwrap();
+    let debug = format!("{:?}", dto);
+    assert!(!debug.contains("secret"));
+    assert!(!debug.contains("/home/user/private"));
+    assert!(debug.contains("extra_field_count"));
+}

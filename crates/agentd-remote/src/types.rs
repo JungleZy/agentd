@@ -439,7 +439,7 @@ impl Default for ConnectResponseDto {
         }
     }
 }
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct SnapshotResponseDto {
     pub protocol: u32,
@@ -452,6 +452,21 @@ pub struct SnapshotResponseDto {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl fmt::Debug for SnapshotResponseDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SnapshotResponseDto")
+            .field("protocol", &self.protocol)
+            .field("snapshot_seq", &self.snapshot_seq)
+            .field("last_event_seq", &self.last_event_seq)
+            .field("oldest_event_seq", &self.oldest_event_seq)
+            .field("event_floor", &self.event_floor)
+            .field("projection_flags", &self.projection_flags)
+            .field("snapshot_required", &self.snapshot_required)
+            .field("extra_field_count", &self.extra.len())
+            .finish()
+    }
+}
+
 impl Default for SnapshotResponseDto {
     fn default() -> Self {
         Self {
