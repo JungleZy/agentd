@@ -5,6 +5,12 @@ use sha2::{Digest, Sha256};
 
 pub const MAX_PROPOSAL_SUMMARY_BYTES: usize = 1024;
 pub const MAX_PROPOSAL_CONTENT_BYTES: usize = 256 * 1024;
+
+const PROPOSAL_SELECT: &str = "id,host_id,project_id,task_id,run_id,bot_id,summary,content,source_start,source_end,source_marker,content_hash,state,request_id,version,created_at,updated_at";
+const MEMORY_PROPOSAL_HOST_UNAVAILABLE: &str = "memory proposal host is unavailable";
+const MEMORY_PROPOSAL_HOST_MISMATCH: &str = "memory proposal host scope mismatch";
+const MEMORY_PROPOSAL_SCOPE_MISMATCH: &str = "memory proposal scope mismatch";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryProposalState {
     Suggested,
@@ -12,6 +18,7 @@ pub enum MemoryProposalState {
     Rejected,
     Superseded,
 }
+
 #[derive(Debug, Clone)]
 pub struct MemoryProposal {
     pub id: uuid::Uuid,
@@ -32,6 +39,7 @@ pub struct MemoryProposal {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
+
 #[derive(Debug, Clone)]
 pub struct MemoryProposalInput {
     pub id: uuid::Uuid,
@@ -47,6 +55,7 @@ pub struct MemoryProposalInput {
     pub source_marker: Option<String>,
     pub request_id: String,
 }
+
 fn clean(s: &str, max: usize) -> String {
     let x = s.chars().filter(|c| !c.is_control()).collect::<String>();
     let x = x.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -56,6 +65,7 @@ fn clean(s: &str, max: usize) -> String {
     }
     x[..e].to_string()
 }
+
 fn state(s: &str) -> MemoryProposalState {
     match s {
         "accepted" => MemoryProposalState::Accepted,
@@ -64,6 +74,7 @@ fn state(s: &str) -> MemoryProposalState {
         _ => MemoryProposalState::Suggested,
     }
 }
+
 fn map_proposal(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryProposal> {
     Ok(MemoryProposal {
         id: parse_uuid(r.get::<_, String>(0)?)?,
@@ -85,6 +96,154 @@ fn map_proposal(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryProposal> {
         updated_at: parse_time(r.get::<_, String>(16)?)?,
     })
 }
+
+fn host_ids(connection: &Connection) -> Result<Vec<uuid::Uuid>, StorageError> {
+    let mut statement = connection.prepare("SELECT id FROM host_meta ORDER BY rowid")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    rows.map(|row| {
+        let value = row?;
+        uuid::Uuid::parse_str(&value)
+            .map_err(|_| StorageError::InvalidIdentifier(MEMORY_PROPOSAL_HOST_UNAVAILABLE.into()))
+    })
+    .collect::<Result<Vec<_>, _>>()
+}
+
+fn resolve_host(
+    connection: &Connection,
+    candidate: Option<uuid::Uuid>,
+) -> Result<uuid::Uuid, StorageError> {
+    let hosts = host_ids(connection)?;
+    let local = hosts
+        .first()
+        .copied()
+        .ok_or_else(|| StorageError::InvalidIdentifier(MEMORY_PROPOSAL_HOST_UNAVAILABLE.into()))?;
+    match candidate {
+        Some(host_id) if host_id == local => Ok(host_id),
+        Some(_) => Err(StorageError::InvalidIdentifier(
+            MEMORY_PROPOSAL_HOST_MISMATCH.into(),
+        )),
+        None if hosts.len() == 1 => Ok(local),
+        None => Err(StorageError::InvalidIdentifier(
+            MEMORY_PROPOSAL_HOST_UNAVAILABLE.into(),
+        )),
+    }
+}
+
+fn validate_scope_values(
+    connection: &Connection,
+    project_id: ProjectId,
+    task_id: Option<TaskId>,
+    run_id: Option<RunId>,
+    bot_id: BotId,
+) -> Result<(), StorageError> {
+    let project_exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+        [project_id.to_string()],
+        |row| row.get(0),
+    )?;
+    if !project_exists {
+        return Err(StorageError::NotFound {
+            kind: "project",
+            id: project_id.to_string(),
+        });
+    }
+
+    let bot_project: Option<String> = connection
+        .query_row(
+            "SELECT project_id FROM bots WHERE id = ?1",
+            [bot_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(bot_project) = bot_project else {
+        return Err(StorageError::NotFound {
+            kind: "bot",
+            id: bot_id.to_string(),
+        });
+    };
+    if bot_project != project_id.to_string() {
+        return Err(StorageError::InvalidIdentifier(
+            MEMORY_PROPOSAL_SCOPE_MISMATCH.into(),
+        ));
+    }
+
+    if let Some(task_id) = task_id {
+        let task_project: Option<String> = connection
+            .query_row(
+                "SELECT project_id FROM tasks WHERE id = ?1",
+                [task_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(task_project) = task_project else {
+            return Err(StorageError::NotFound {
+                kind: "task",
+                id: task_id.to_string(),
+            });
+        };
+        if task_project != project_id.to_string() {
+            return Err(StorageError::InvalidIdentifier(
+                MEMORY_PROPOSAL_SCOPE_MISMATCH.into(),
+            ));
+        }
+    }
+
+    if let Some(run_id) = run_id {
+        let run_owner: Option<(String, String, String)> = connection
+            .query_row(
+                "SELECT project_id,task_id,bot_id FROM bot_runs WHERE id = ?1",
+                [run_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((run_project, run_task, run_bot)) = run_owner else {
+            return Err(StorageError::NotFound {
+                kind: "run",
+                id: run_id.to_string(),
+            });
+        };
+        if run_project != project_id.to_string()
+            || run_bot != bot_id.to_string()
+            || task_id.is_some_and(|task| run_task != task.to_string())
+        {
+            return Err(StorageError::InvalidIdentifier(
+                MEMORY_PROPOSAL_SCOPE_MISMATCH.into(),
+            ));
+        }
+        let run_task_project: Option<String> = connection
+            .query_row(
+                "SELECT project_id FROM tasks WHERE id = ?1",
+                [&run_task],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if run_task_project.as_deref() != Some(project_id.to_string().as_str()) {
+            return Err(StorageError::InvalidIdentifier(
+                MEMORY_PROPOSAL_SCOPE_MISMATCH.into(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_proposal_scope(
+    connection: &Connection,
+    proposal: &MemoryProposal,
+) -> Result<(), StorageError> {
+    let host_id = proposal
+        .host_id
+        .ok_or_else(|| StorageError::InvalidIdentifier(MEMORY_PROPOSAL_HOST_UNAVAILABLE.into()))?;
+    resolve_host(connection, Some(host_id))?;
+    validate_scope_values(
+        connection,
+        proposal.project_id,
+        proposal.task_id,
+        proposal.run_id,
+        proposal.bot_id,
+    )
+}
+
 impl Database {
     pub fn transition_memory_proposal_with_request_id(
         &self,
@@ -94,11 +253,17 @@ impl Database {
         request_id: &str,
     ) -> Result<MemoryProposal, StorageError> {
         let current = self.get_memory_proposal(id)?;
-        if current.request_id == request_id && current.state == target {
+        if current.request_id != request_id {
+            return Err(StorageError::MemoryProposalRequestConflict {
+                request_id: request_id.to_string(),
+            });
+        }
+        if current.state == target {
             return Ok(current);
         }
         self.transition_memory_proposal(id, expected, target)
     }
+
     pub fn create_memory_proposal(
         &self,
         input: MemoryProposalInput,
@@ -116,28 +281,103 @@ impl Database {
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
         let now = Utc::now();
-        let mut c = self.lock();
-        let tx = c.transaction()?;
-        if let Some(existing)=tx.query_row("SELECT id,host_id,project_id,task_id,run_id,bot_id,summary,content,source_start,source_end,source_marker,content_hash,state,request_id,version,created_at,updated_at FROM memory_proposals WHERE request_id=?1",[&input.request_id],map_proposal).optional()? { if existing.project_id!=input.project_id||existing.task_id!=input.task_id||existing.bot_id!=input.bot_id||existing.run_id!=input.run_id{return Err(StorageError::MemoryProposalRequestConflict{request_id:input.request_id});} tx.commit()?; return Ok(existing); }
-        tx.execute("INSERT INTO memory_proposals (id,host_id,project_id,task_id,run_id,bot_id,summary,content,source_start,source_end,source_marker,content_hash,state,request_id,version,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![input.id.to_string(),input.host_id.map(|x|x.to_string()),input.project_id.to_string(),input.task_id.map(|x|x.to_string()),input.run_id.map(|x|x.to_string()),input.bot_id.to_string(),summary,content,input.source_start,input.source_end,input.source_marker,hash,"suggested",input.request_id,1,now.to_rfc3339(),now.to_rfc3339()])?;
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        let host_id = resolve_host(&transaction, input.host_id)?;
+
+        let existing = transaction
+            .query_row(
+                &format!("SELECT {PROPOSAL_SELECT} FROM memory_proposals WHERE request_id = ?1"),
+                [&input.request_id],
+                map_proposal,
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            validate_proposal_scope(&transaction, &existing)?;
+            if existing.host_id != Some(host_id)
+                || existing.project_id != input.project_id
+                || existing.task_id != input.task_id
+                || existing.bot_id != input.bot_id
+                || existing.run_id != input.run_id
+            {
+                return Err(StorageError::MemoryProposalRequestConflict {
+                    request_id: input.request_id,
+                });
+            }
+            transaction.commit()?;
+            return Ok(existing);
+        }
+
+        validate_scope_values(
+            &transaction,
+            input.project_id,
+            input.task_id,
+            input.run_id,
+            input.bot_id,
+        )?;
+        transaction.execute(
+            "INSERT INTO memory_proposals (id,host_id,project_id,task_id,run_id,bot_id,summary,content,source_start,source_end,source_marker,content_hash,state,request_id,version,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            params![
+                input.id.to_string(),
+                host_id.to_string(),
+                input.project_id.to_string(),
+                input.task_id.map(|x| x.to_string()),
+                input.run_id.map(|x| x.to_string()),
+                input.bot_id.to_string(),
+                summary,
+                content,
+                input.source_start,
+                input.source_end,
+                input.source_marker,
+                hash,
+                "suggested",
+                input.request_id,
+                1,
+                now.to_rfc3339(),
+                now.to_rfc3339()
+            ],
+        )?;
         append_event_tx(
-            &tx,
+            &transaction,
             "memory_proposal.suggested",
             "memory_proposal",
             input.id.to_string(),
-            serde_json::json!({"project_id":input.project_id,"bot_id":input.bot_id,"state":"suggested"}),
+            serde_json::json!({
+                "host_id": host_id,
+                "project_id": input.project_id,
+                "bot_id": input.bot_id,
+                "state": "suggested"
+            }),
             now,
         )?;
-        let p=tx.query_row("SELECT id,host_id,project_id,task_id,run_id,bot_id,summary,content,source_start,source_end,source_marker,content_hash,state,request_id,version,created_at,updated_at FROM memory_proposals WHERE id=?1",[input.id.to_string()],map_proposal)?;
-        tx.commit()?;
-        drop(c);
+        let proposal = transaction.query_row(
+            &format!("SELECT {PROPOSAL_SELECT} FROM memory_proposals WHERE id = ?1"),
+            [input.id.to_string()],
+            map_proposal,
+        )?;
+        transaction.commit()?;
+        drop(connection);
         self.notify_events();
-        Ok(p)
+        Ok(proposal)
     }
+
     pub fn get_memory_proposal(&self, id: uuid::Uuid) -> Result<MemoryProposal, StorageError> {
-        let c = self.lock();
-        c.query_row("SELECT id,host_id,project_id,task_id,run_id,bot_id,summary,content,source_start,source_end,source_marker,content_hash,state,request_id,version,created_at,updated_at FROM memory_proposals WHERE id=?1",[id.to_string()],map_proposal).optional()?.ok_or(StorageError::NotFound{kind:"memory proposal",id:id.to_string()})
+        let connection = self.lock();
+        let proposal = connection
+            .query_row(
+                &format!("SELECT {PROPOSAL_SELECT} FROM memory_proposals WHERE id = ?1"),
+                [id.to_string()],
+                map_proposal,
+            )
+            .optional()?
+            .ok_or(StorageError::NotFound {
+                kind: "memory proposal",
+                id: id.to_string(),
+            })?;
+        validate_proposal_scope(&connection, &proposal)?;
+        Ok(proposal)
     }
+
     pub fn transition_memory_proposal(
         &self,
         id: uuid::Uuid,
@@ -145,22 +385,30 @@ impl Database {
         target: MemoryProposalState,
     ) -> Result<MemoryProposal, StorageError> {
         let now = Utc::now();
-        let mut c = self.lock();
-        let tx = c.transaction()?;
-        let p = tx
-            .query_row("SELECT id,host_id,project_id,task_id,run_id,bot_id,summary,content,source_start,source_end,source_marker,content_hash,state,request_id,version,created_at,updated_at FROM memory_proposals WHERE id=?1", [id.to_string()], map_proposal)
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        let proposal = transaction
+            .query_row(
+                &format!("SELECT {PROPOSAL_SELECT} FROM memory_proposals WHERE id = ?1"),
+                [id.to_string()],
+                map_proposal,
+            )
             .optional()?
-            .ok_or(StorageError::NotFound { kind: "memory proposal", id: id.to_string() })?;
-        if p.version != expected {
+            .ok_or(StorageError::NotFound {
+                kind: "memory proposal",
+                id: id.to_string(),
+            })?;
+        validate_proposal_scope(&transaction, &proposal)?;
+        if proposal.version != expected {
             return Err(StorageError::VersionConflict {
                 kind: "memory proposal",
                 id: id.to_string(),
                 expected,
-                actual: p.version,
+                actual: proposal.version,
             });
         }
         if !matches!(
-            (p.state, target),
+            (proposal.state, target),
             (
                 MemoryProposalState::Suggested,
                 MemoryProposalState::Accepted
@@ -176,56 +424,29 @@ impl Database {
                 "invalid proposal transition".into(),
             ));
         }
-        let s = match target {
+        let state = match target {
             MemoryProposalState::Accepted => "accepted",
             MemoryProposalState::Rejected => "rejected",
             MemoryProposalState::Superseded => "superseded",
-            _ => "suggested",
+            MemoryProposalState::Suggested => "suggested",
         };
+        let host_id = proposal.host_id.ok_or_else(|| {
+            StorageError::InvalidIdentifier(MEMORY_PROPOSAL_HOST_UNAVAILABLE.into())
+        })?;
+
         if target == MemoryProposalState::Accepted {
-            let (project, task, run): (ProjectId, Option<TaskId>, Option<RunId>) =
-                (p.project_id, p.task_id, p.run_id);
-            if let Some(task_id) = task {
-                let owner: ProjectId = tx.query_row(
-                    "SELECT project_id FROM tasks WHERE id=?1",
-                    [task_id.to_string()],
-                    |r| r.get::<_, String>(0).and_then(parse_uuid),
-                )?;
-                if owner != project {
-                    return Err(StorageError::InvalidIdentifier(
-                        "proposal task ownership mismatch".into(),
-                    ));
-                }
-            }
-            if let Some(run_id) = run {
-                let owner: (ProjectId, BotId) = tx.query_row(
-                    "SELECT project_id,bot_id FROM bot_runs WHERE id=?1",
-                    [run_id.to_string()],
-                    |r| {
-                        Ok((
-                            parse_uuid(r.get::<_, String>(0)?)?,
-                            parse_uuid(r.get::<_, String>(1)?)?,
-                        ))
-                    },
-                )?;
-                if owner.0 != project || owner.1 != p.bot_id {
-                    return Err(StorageError::InvalidIdentifier(
-                        "proposal run ownership mismatch".into(),
-                    ));
-                }
-            }
-            let (memory, bot_version): (String, i64) = tx
+            let (memory, bot_version): (String, i64) = transaction
                 .query_row(
                     "SELECT memory_markdown,version FROM bots WHERE id=?1 AND project_id=?2",
-                    params![p.bot_id.to_string(), project.to_string()],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    params![proposal.bot_id.to_string(), proposal.project_id.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?
                 .ok_or(StorageError::NotFound {
                     kind: "bot",
-                    id: p.bot_id.to_string(),
+                    id: proposal.bot_id.to_string(),
                 })?;
-            let fact = format!("{} [proposal:{}]", p.content, p.id);
+            let fact = format!("{} [proposal:{}]", proposal.content, proposal.id);
             let updated = prepend_memory_fact(
                 &memory,
                 &now.date_naive().format("%Y-%m-%d").to_string(),
@@ -236,29 +457,58 @@ impl Database {
                 reason,
             })?;
             ensure_memory_size("memory", &updated)?;
-            tx.execute("UPDATE bots SET memory_markdown=?1,updated_at=?2,version=?3 WHERE id=?4 AND version=?5", params![updated,now.to_rfc3339(),bot_version+1,p.bot_id.to_string(),bot_version])?;
+            transaction.execute(
+                "UPDATE bots SET memory_markdown=?1,updated_at=?2,version=?3 WHERE id=?4 AND version=?5",
+                params![
+                    updated,
+                    now.to_rfc3339(),
+                    bot_version + 1,
+                    proposal.bot_id.to_string(),
+                    bot_version
+                ],
+            )?;
             append_event_tx(
-                &tx,
+                &transaction,
                 "bot.memory_updated",
                 "bot",
-                p.bot_id.to_string(),
-                serde_json::json!({"bot_id":p.bot_id,"project_id":project,"version":bot_version+1,"proposal_id":p.id,"provenance_run_id":run}),
+                proposal.bot_id.to_string(),
+                serde_json::json!({
+                    "host_id": host_id,
+                    "bot_id": proposal.bot_id,
+                    "project_id": proposal.project_id,
+                    "version": bot_version + 1,
+                    "proposal_id": proposal.id,
+                    "provenance_run_id": proposal.run_id
+                }),
                 now,
             )?;
         }
-        tx.execute("UPDATE memory_proposals SET state=?1,version=version+1,updated_at=?2 WHERE id=?3 AND version=?4",params![s,now.to_rfc3339(),id.to_string(),expected])?;
+        transaction.execute(
+            "UPDATE memory_proposals SET state=?1,version=version+1,updated_at=?2 WHERE id=?3 AND version=?4",
+            params![state, now.to_rfc3339(), id.to_string(), expected],
+        )?;
         append_event_tx(
-            &tx,
+            &transaction,
             "memory_proposal.updated",
             "memory_proposal",
             id.to_string(),
-            serde_json::json!({"project_id":p.project_id,"bot_id":p.bot_id,"state":s,"version":expected+1}),
+            serde_json::json!({
+                "host_id": host_id,
+                "project_id": proposal.project_id,
+                "bot_id": proposal.bot_id,
+                "state": state,
+                "version": expected + 1
+            }),
             now,
         )?;
-        let out=tx.query_row("SELECT id,host_id,project_id,task_id,run_id,bot_id,summary,content,source_start,source_end,source_marker,content_hash,state,request_id,version,created_at,updated_at FROM memory_proposals WHERE id=?1",[id.to_string()],map_proposal)?;
-        tx.commit()?;
-        drop(c);
+        let output = transaction.query_row(
+            &format!("SELECT {PROPOSAL_SELECT} FROM memory_proposals WHERE id = ?1"),
+            [id.to_string()],
+            map_proposal,
+        )?;
+        transaction.commit()?;
+        drop(connection);
         self.notify_events();
-        Ok(out)
+        Ok(output)
     }
 }

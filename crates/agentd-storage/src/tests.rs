@@ -1583,3 +1583,435 @@ fn memory_proposal_expected_version_and_redaction_contract() {
         Err(StorageError::VersionConflict { .. })
     ));
 }
+
+fn memory_proposal_test_input(
+    project_id: ProjectId,
+    bot_id: BotId,
+    request_id: &str,
+) -> MemoryProposalInput {
+    MemoryProposalInput {
+        id: Uuid::new_v4(),
+        host_id: None,
+        project_id,
+        task_id: None,
+        run_id: None,
+        bot_id,
+        summary: "summary".into(),
+        content: "fact".into(),
+        source_start: None,
+        source_end: None,
+        source_marker: None,
+        request_id: request_id.into(),
+    }
+}
+
+#[test]
+fn memory_proposal_assigns_non_empty_local_host_and_requires_host_scope() {
+    let db = Database::open_in_memory().unwrap();
+    let project = db.create_project("p".into(), "/tmp/p".into()).unwrap();
+    let bot = db
+        .create_bot(
+            project.id,
+            "b".into(),
+            "worker".into(),
+            AgentKind::Codex,
+            String::new(),
+        )
+        .unwrap();
+    let local_host = db.host().unwrap().id;
+    let proposal = db
+        .create_memory_proposal(memory_proposal_test_input(project.id, bot.id, "host-1"))
+        .unwrap();
+    assert_eq!(proposal.host_id, Some(local_host));
+
+    let other_host = Uuid::new_v4();
+    {
+        let connection = db.lock();
+        connection
+            .execute(
+                "INSERT INTO host_meta (id,name,platform,hostname,created_at,updated_at,version) VALUES (?1,'other','test','other','2020-01-01T00:00:00Z','2020-01-01T00:00:00Z',1)",
+                [other_host.to_string()],
+            )
+            .unwrap();
+    }
+    let mut cross_host = memory_proposal_test_input(project.id, bot.id, "host-2");
+    cross_host.host_id = Some(other_host);
+    let error = db.create_memory_proposal(cross_host).unwrap_err();
+    match error {
+        StorageError::InvalidIdentifier(message) => {
+            assert_eq!(message, "memory proposal host scope mismatch");
+            assert!(!message.contains(&other_host.to_string()));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    let missing_host = memory_proposal_test_input(project.id, bot.id, "host-3");
+    assert!(matches!(
+        db.create_memory_proposal(missing_host),
+        Err(StorageError::InvalidIdentifier(message))
+            if message == "memory proposal host is unavailable"
+    ));
+
+    {
+        let connection = db.lock();
+        connection
+            .execute(
+                "UPDATE memory_proposals SET host_id = ?1 WHERE id = ?2",
+                params![other_host.to_string(), proposal.id.to_string()],
+            )
+            .unwrap();
+    }
+    for result in [
+        db.get_memory_proposal(proposal.id).map(|_| ()),
+        db.transition_memory_proposal(proposal.id, 1, MemoryProposalState::Rejected)
+            .map(|_| ()),
+        db.transition_memory_proposal_with_request_id(
+            proposal.id,
+            1,
+            MemoryProposalState::Rejected,
+            "host-1",
+        )
+        .map(|_| ()),
+    ] {
+        assert!(matches!(
+            result,
+            Err(StorageError::InvalidIdentifier(message))
+                if message == "memory proposal host scope mismatch"
+        ));
+    }
+}
+
+#[test]
+fn memory_proposal_rejects_cross_project_task_bot_and_run_scope() {
+    let db = Database::open_in_memory().unwrap();
+    let project = db.create_project("p".into(), "/tmp/p".into()).unwrap();
+    let other_project = db.create_project("q".into(), "/tmp/q".into()).unwrap();
+    let bot = db
+        .create_bot(
+            project.id,
+            "b".into(),
+            "worker".into(),
+            AgentKind::Codex,
+            String::new(),
+        )
+        .unwrap();
+    let other_bot = db
+        .create_bot(
+            other_project.id,
+            "q-b".into(),
+            "worker".into(),
+            AgentKind::Codex,
+            String::new(),
+        )
+        .unwrap();
+    let task = db
+        .create_task(project.id, "task".into(), String::new(), Some(bot.id))
+        .unwrap();
+    let other_task = db
+        .create_task(
+            other_project.id,
+            "other task".into(),
+            String::new(),
+            Some(other_bot.id),
+        )
+        .unwrap();
+    let other_run = db
+        .create_run(other_project.id, other_task.id, other_bot.id, None)
+        .unwrap();
+
+    let mut wrong_bot = memory_proposal_test_input(project.id, other_bot.id, "scope-bot");
+    assert!(matches!(
+        db.create_memory_proposal(wrong_bot.clone()),
+        Err(StorageError::InvalidIdentifier(message))
+            if message == "memory proposal scope mismatch"
+    ));
+    wrong_bot.bot_id = bot.id;
+    wrong_bot.task_id = Some(other_task.id);
+    wrong_bot.request_id = "scope-task".into();
+    assert!(matches!(
+        db.create_memory_proposal(wrong_bot.clone()),
+        Err(StorageError::InvalidIdentifier(message))
+            if message == "memory proposal scope mismatch"
+    ));
+    wrong_bot.task_id = Some(task.id);
+    wrong_bot.run_id = Some(other_run.id);
+    wrong_bot.request_id = "scope-run".into();
+    assert!(matches!(
+        db.create_memory_proposal(wrong_bot),
+        Err(StorageError::InvalidIdentifier(message))
+            if message == "memory proposal scope mismatch"
+    ));
+}
+
+#[test]
+fn memory_proposal_acceptance_records_host_and_run_provenance() {
+    let db = Database::open_in_memory().unwrap();
+    let project = db.create_project("p".into(), "/tmp/p".into()).unwrap();
+    let bot = db
+        .create_bot(
+            project.id,
+            "b".into(),
+            "worker".into(),
+            AgentKind::Codex,
+            String::new(),
+        )
+        .unwrap();
+    let task = db
+        .create_task(project.id, "task".into(), String::new(), Some(bot.id))
+        .unwrap();
+    let run = db.create_run(project.id, task.id, bot.id, None).unwrap();
+    let mut input = memory_proposal_test_input(project.id, bot.id, "provenance");
+    input.task_id = Some(task.id);
+    input.run_id = Some(run.id);
+    let proposal = db.create_memory_proposal(input).unwrap();
+    db.transition_memory_proposal(proposal.id, 1, MemoryProposalState::Accepted)
+        .unwrap();
+    let host_id = db.host().unwrap().id;
+    let events = db.list_events_after(0).unwrap();
+    let memory_event = events
+        .iter()
+        .find(|event| event.name == "bot.memory_updated")
+        .unwrap();
+    assert_eq!(memory_event.payload["host_id"], serde_json::json!(host_id));
+    assert_eq!(
+        memory_event.payload["provenance_run_id"],
+        serde_json::json!(run.id)
+    );
+}
+
+#[test]
+fn memory_proposal_duplicate_request_id_includes_host_scope() {
+    let db = Database::open_in_memory().unwrap();
+    let project = db.create_project("p".into(), "/tmp/p".into()).unwrap();
+    let other_project = db.create_project("q".into(), "/tmp/q".into()).unwrap();
+    let bot = db
+        .create_bot(
+            project.id,
+            "b".into(),
+            "worker".into(),
+            AgentKind::Codex,
+            String::new(),
+        )
+        .unwrap();
+    let other_bot = db
+        .create_bot(
+            other_project.id,
+            "q-b".into(),
+            "worker".into(),
+            AgentKind::Codex,
+            String::new(),
+        )
+        .unwrap();
+    let first = db
+        .create_memory_proposal(memory_proposal_test_input(project.id, bot.id, "dup-host"))
+        .unwrap();
+    let duplicate = db
+        .create_memory_proposal(memory_proposal_test_input(project.id, bot.id, "dup-host"))
+        .unwrap();
+    assert_eq!(first.id, duplicate.id);
+    let mismatch = memory_proposal_test_input(other_project.id, other_bot.id, "dup-host");
+    assert!(matches!(
+        db.create_memory_proposal(mismatch),
+        Err(StorageError::MemoryProposalRequestConflict { .. })
+    ));
+}
+
+#[test]
+fn old_memory_proposal_migration_backfills_host_without_losing_data() {
+    let path = std::env::temp_dir().join(format!("agentd-old-memory-{}.db", Uuid::new_v4()));
+    let host_id = Uuid::new_v4();
+    let project_id = Uuid::new_v4();
+    let bot_id = Uuid::new_v4();
+    let proposal_id = Uuid::new_v4();
+    {
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 CREATE TABLE projects (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, root_path TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1);
+                 CREATE TABLE host_meta (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, platform TEXT NOT NULL, hostname TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1);
+                 CREATE TABLE bots (id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, name TEXT NOT NULL, role TEXT NOT NULL, agent_kind TEXT NOT NULL, system_prompt TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1);
+                 CREATE TABLE tasks (id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, delivery_status TEXT NOT NULL, assignee_bot_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1);
+                 CREATE TABLE bot_runs (id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE RESTRICT, agent_kind TEXT NOT NULL, worktree_path TEXT, process_id TEXT, status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1);
+                 CREATE TABLE memory_proposals (id TEXT PRIMARY KEY NOT NULL, host_id TEXT, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL, run_id TEXT REFERENCES bot_runs(id) ON DELETE SET NULL, bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE, summary TEXT NOT NULL, content TEXT NOT NULL, source_start INTEGER, source_end INTEGER, source_marker TEXT, content_hash TEXT NOT NULL, state TEXT NOT NULL, request_id TEXT NOT NULL UNIQUE, version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 CREATE TABLE events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, name TEXT NOT NULL, entity_kind TEXT NOT NULL, entity_id TEXT NOT NULL, payload TEXT NOT NULL, occurred_at TEXT NOT NULL);",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO host_meta VALUES (?1,'host','linux','host','2020-01-01T00:00:00Z','2020-01-01T00:00:00Z',1)",
+                [host_id.to_string()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO projects VALUES (?1,'project','/tmp/project','2020-01-01T00:00:00Z','2020-01-01T00:00:00Z',1)",
+                [project_id.to_string()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO bots VALUES (?1,?2,'bot','worker','codex','','2020-01-01T00:00:00Z','2020-01-01T00:00:00Z',1)",
+                params![bot_id.to_string(), project_id.to_string()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO memory_proposals VALUES (?1,NULL,?2,NULL,NULL,?3,'summary','legacy fact',NULL,NULL,NULL,'hash','suggested','legacy-request',1,'2020-01-01T00:00:00Z','2020-01-01T00:00:00Z')",
+                params![proposal_id.to_string(), project_id.to_string(), bot_id.to_string()],
+            )
+            .unwrap();
+    }
+    let db = Database::open(&path).unwrap();
+    let proposal = db.get_memory_proposal(proposal_id).unwrap();
+    assert_eq!(proposal.host_id, Some(host_id));
+    assert_eq!(proposal.content, "legacy fact");
+    let connection = db.lock();
+    let host_not_null: i64 = connection
+        .query_row(
+            "SELECT \"notnull\" FROM pragma_table_info('memory_proposals') WHERE name='host_id'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(host_not_null, 1);
+    drop(connection);
+    drop(db);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn old_memory_proposal_migration_fails_without_unambiguous_host_and_preserves_row() {
+    let path = std::env::temp_dir().join(format!("agentd-old-memory-fail-{}.db", Uuid::new_v4()));
+    let project_id = Uuid::new_v4();
+    let bot_id = Uuid::new_v4();
+    let proposal_id = Uuid::new_v4();
+    {
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE projects (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, root_path TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1);
+                 CREATE TABLE host_meta (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, platform TEXT NOT NULL, hostname TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1);
+                 CREATE TABLE bots (id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL, agent_kind TEXT NOT NULL, system_prompt TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1);
+                 CREATE TABLE memory_proposals (id TEXT PRIMARY KEY NOT NULL, host_id TEXT, project_id TEXT NOT NULL, task_id TEXT, run_id TEXT, bot_id TEXT NOT NULL, summary TEXT NOT NULL, content TEXT NOT NULL, source_start INTEGER, source_end INTEGER, source_marker TEXT, content_hash TEXT NOT NULL, state TEXT NOT NULL, request_id TEXT NOT NULL UNIQUE, version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 CREATE TABLE events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, name TEXT NOT NULL, entity_kind TEXT NOT NULL, entity_id TEXT NOT NULL, payload TEXT NOT NULL, occurred_at TEXT NOT NULL);",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO host_meta VALUES (?1,'host-a','linux','a','2020-01-01T00:00:00Z','2020-01-01T00:00:00Z',1), (?2,'host-b','linux','b','2020-01-01T00:00:00Z','2020-01-01T00:00:00Z',1)",
+                params![Uuid::new_v4().to_string(), Uuid::new_v4().to_string()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO memory_proposals VALUES (?1,NULL,?2,NULL,NULL,?3,'summary','legacy fact',NULL,NULL,NULL,'hash','suggested','legacy-request',1,'2020-01-01T00:00:00Z','2020-01-01T00:00:00Z')",
+                params![proposal_id.to_string(), project_id.to_string(), bot_id.to_string()],
+            )
+            .unwrap();
+    }
+    let error = match Database::open(&path) {
+        Ok(_) => panic!("migration unexpectedly succeeded"),
+        Err(error) => error,
+    };
+    match error {
+        StorageError::InvalidIdentifier(message) => {
+            assert_eq!(
+                message,
+                "memory proposal host migration requires an unambiguous host"
+            );
+            assert!(!message.contains(&proposal_id.to_string()));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    let connection = Connection::open(&path).unwrap();
+    let (host_id, content): (Option<String>, String) = connection
+        .query_row(
+            "SELECT host_id,content FROM memory_proposals WHERE id=?1",
+            [proposal_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(host_id.is_none());
+    assert_eq!(content, "legacy fact");
+    drop(connection);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn old_memory_proposal_migration_rolls_back_copy_failure() {
+    let path =
+        std::env::temp_dir().join(format!("agentd-old-memory-rollback-{}.db", Uuid::new_v4()));
+    let host_id = Uuid::new_v4();
+    let proposal_id = Uuid::new_v4();
+    let missing_project_id = Uuid::new_v4();
+    let missing_bot_id = Uuid::new_v4();
+    {
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE projects (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, root_path TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1);
+                 CREATE TABLE host_meta (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, platform TEXT NOT NULL, hostname TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1);
+                 CREATE TABLE bots (id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL, agent_kind TEXT NOT NULL, system_prompt TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1);
+                 CREATE TABLE memory_proposals (id TEXT PRIMARY KEY NOT NULL, host_id TEXT, project_id TEXT NOT NULL, task_id TEXT, run_id TEXT, bot_id TEXT NOT NULL, summary TEXT NOT NULL, content TEXT NOT NULL, source_start INTEGER, source_end INTEGER, source_marker TEXT, content_hash TEXT NOT NULL, state TEXT NOT NULL, request_id TEXT NOT NULL UNIQUE, version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 CREATE TABLE events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, name TEXT NOT NULL, entity_kind TEXT NOT NULL, entity_id TEXT NOT NULL, payload TEXT NOT NULL, occurred_at TEXT NOT NULL);",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO host_meta VALUES (?1,'host','linux','host','2020-01-01T00:00:00Z','2020-01-01T00:00:00Z',1)",
+                [host_id.to_string()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO memory_proposals VALUES (?1,NULL,?2,NULL,NULL,?3,'summary','legacy fact',NULL,NULL,NULL,'hash','suggested','legacy-request',1,'2020-01-01T00:00:00Z','2020-01-01T00:00:00Z')",
+                params![proposal_id.to_string(), missing_project_id.to_string(), missing_bot_id.to_string()],
+            )
+            .unwrap();
+    }
+    assert!(matches!(
+        Database::open(&path),
+        Err(StorageError::Database(_))
+    ));
+    let connection = Connection::open(&path).unwrap();
+    let (host_id, content): (Option<String>, String) = connection
+        .query_row(
+            "SELECT host_id,content FROM memory_proposals WHERE id=?1",
+            [proposal_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(host_id.is_none());
+    assert_eq!(content, "legacy fact");
+    drop(connection);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn memory_proposal_acceptance_rolls_back_memory_and_state_on_failure() {
+    let db = Database::open_in_memory().unwrap();
+    let project = db.create_project("p".into(), "/tmp/p".into()).unwrap();
+    let bot = db
+        .create_bot(
+            project.id,
+            "b".into(),
+            "worker".into(),
+            AgentKind::Codex,
+            String::new(),
+        )
+        .unwrap();
+    let mut input = memory_proposal_test_input(project.id, bot.id, "rollback");
+    input.content = "x".repeat(256 * 1024);
+    let proposal = db.create_memory_proposal(input).unwrap();
+    let before = db.get_bot(bot.id).unwrap();
+    assert!(matches!(
+        db.transition_memory_proposal(proposal.id, 1, MemoryProposalState::Accepted),
+        Err(StorageError::BotMemoryTooLarge { .. })
+    ));
+    let after = db.get_bot(bot.id).unwrap();
+    let unchanged = db.get_memory_proposal(proposal.id).unwrap();
+    assert_eq!(after.memory_markdown, before.memory_markdown);
+    assert_eq!(after.version, before.version);
+    assert_eq!(unchanged.state, MemoryProposalState::Suggested);
+    assert_eq!(unchanged.version, 1);
+}
