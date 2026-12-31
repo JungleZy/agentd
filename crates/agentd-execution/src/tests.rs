@@ -826,7 +826,7 @@ async fn output_guard_stops_a_pipe_without_unbounded_retention() {
     assert_eq!(snapshot.guard_triggered, Some(GuardTrigger::OutputLimit));
     assert!(snapshot.total_output_bytes >= 1024);
     assert!(snapshot.buffered_bytes <= 256 * 1024);
-    assert!(!format!("{snapshot:?}").contains("guard"));
+    assert!(!format!("{snapshot:?}").contains("2147483647"));
 }
 
 #[cfg(unix)]
