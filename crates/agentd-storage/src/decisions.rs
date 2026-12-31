@@ -82,8 +82,19 @@ impl Database {
         }
         let id = Uuid::new_v4();
         let now = Utc::now();
-        let c = self.lock();
-        if c.execute("INSERT OR IGNORE INTO human_decisions(id,project_id,question,options,default_option,request_id,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?7)",params![id.to_string(),project_id.to_string(),question,serde_json::to_string(options)?,default_option,request_id.to_string(),now.to_rfc3339()])? == 0 { let existing:String=c.query_row("SELECT id FROM human_decisions WHERE request_id=?1",[request_id.to_string()],|r|r.get(0))?; return Ok(parse_uuid(existing)?); }
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        if tx.execute("INSERT OR IGNORE INTO human_decisions(id,project_id,question,options,default_option,request_id,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?7)",params![id.to_string(),project_id.to_string(),question,serde_json::to_string(options)?,default_option,request_id.to_string(),now.to_rfc3339()])? == 0 { let existing:String=tx.query_row("SELECT id FROM human_decisions WHERE request_id=?1",[request_id.to_string()],|r|r.get(0))?; tx.commit()?; return Ok(parse_uuid(existing)?); }
+        append_event_tx(
+            &tx,
+            "human_decision.created",
+            "human_decision",
+            id.to_string(),
+            serde_json::json!({"status":"pending","version":1}),
+            now,
+        )?;
+        tx.commit()?;
+        drop(c);
         let decision = self.get_human_decision(id)?;
         let _ = decision.status.as_str();
         Ok(id)
@@ -99,8 +110,10 @@ impl Database {
         if !d.options.iter().any(|option| option == answer) {
             return Err(StorageError::InvalidOperationIntent);
         }
-        let c = self.lock();
-        let n=c.execute("UPDATE human_decisions SET status='answered',answer=?1,version=version+1,updated_at=?2 WHERE id=?3 AND version=?4 AND status='pending'",params![answer,Utc::now().to_rfc3339(),id.to_string(),expected_version])?;
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        let now = Utc::now();
+        let n=tx.execute("UPDATE human_decisions SET status='answered',answer=?1,version=version+1,updated_at=?2 WHERE id=?3 AND version=?4 AND status='pending'",params![answer,now.to_rfc3339(),id.to_string(),expected_version])?;
         if n == 0 {
             return Err(StorageError::VersionConflict {
                 kind: "human_decision",
@@ -112,6 +125,15 @@ impl Database {
                     .unwrap_or(expected_version + 1),
             });
         }
+        append_event_tx(
+            &tx,
+            "human_decision.answered",
+            "human_decision",
+            id.to_string(),
+            serde_json::json!({"status":"answered","version":expected_version+1}),
+            now,
+        )?;
+        tx.commit()?;
         Ok(())
     }
     pub fn answer_human_decision_with_identity(
@@ -168,8 +190,10 @@ impl Database {
         expected_version: i64,
         status: HumanDecisionStatus,
     ) -> Result<(), StorageError> {
-        let c = self.lock();
-        let n = c.execute("UPDATE human_decisions SET status=?1,version=version+1,updated_at=?2 WHERE id=?3 AND version=?4 AND status='pending'", params![status.as_str(), Utc::now().to_rfc3339(), id.to_string(), expected_version])?;
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        let now = Utc::now();
+        let n = tx.execute("UPDATE human_decisions SET status=?1,version=version+1,updated_at=?2 WHERE id=?3 AND version=?4 AND status='pending'", params![status.as_str(), now.to_rfc3339(), id.to_string(), expected_version])?;
         if n == 0 {
             return Err(StorageError::VersionConflict {
                 kind: "human_decision",
@@ -178,6 +202,15 @@ impl Database {
                 actual: expected_version + 1,
             });
         }
+        append_event_tx(
+            &tx,
+            &format!("human_decision.{}", status.as_str()),
+            "human_decision",
+            id.to_string(),
+            serde_json::json!({"status":status.as_str(),"version":expected_version+1}),
+            now,
+        )?;
+        tx.commit()?;
         Ok(())
     }
 }
