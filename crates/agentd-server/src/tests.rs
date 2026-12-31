@@ -5679,3 +5679,352 @@ fn output_persistence_reconcile_marker_is_idempotent_and_redacted() {
         agentd_domain::RunStatus::Queued
     );
 }
+#[tokio::test]
+async fn memory_proposal_http_lifecycle_is_scoped_idempotent_and_redacted() {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project("proposal-api".to_string(), "/tmp/proposal-api".to_string())
+        .expect("project creates");
+    let other_project = database
+        .create_project(
+            "other-proposal-api".to_string(),
+            "/tmp/other-proposal-api".to_string(),
+        )
+        .expect("other project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "primary".to_string(),
+            "worker".to_string(),
+            agentd_domain::AgentKind::Codex,
+            String::new(),
+        )
+        .expect("bot creates");
+    let second_bot = database
+        .create_bot(
+            project.id,
+            "second".to_string(),
+            "worker".to_string(),
+            agentd_domain::AgentKind::Codex,
+            String::new(),
+        )
+        .expect("second bot creates");
+    let other_bot = database
+        .create_bot(
+            other_project.id,
+            "other".to_string(),
+            "worker".to_string(),
+            agentd_domain::AgentKind::Codex,
+            String::new(),
+        )
+        .expect("other bot creates");
+    let (_client_id, token) = issue_test_client(&database);
+    let read_token = issue_scoped_test_client(&database, &["project:read"]);
+    let run_token = issue_scoped_test_client(&database, &["run:control"]);
+    let app = router(database.clone());
+    let request_id = Uuid::new_v4();
+    let proposal_request = serde_json::json!({
+        "id": Uuid::new_v4(),
+        "request_id": request_id,
+        "bot_id": bot.id,
+        "summary": "remember the proposal",
+        "content": "private fact /tmp/private\u{0007}",
+        "source_marker": "run output\nline",
+    });
+    let create = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/memory-proposals", project.id))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(proposal_request.to_string()))
+                .expect("proposal create request builds"),
+        )
+        .await
+        .expect("proposal create response arrives");
+    assert_eq!(create.status(), StatusCode::CREATED);
+    let create_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(create.into_body(), usize::MAX)
+            .await
+            .expect("proposal create body reads"),
+    )
+    .expect("proposal create body parses");
+    let proposal_id = create_body["proposal"]["id"]
+        .as_str()
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .expect("proposal id returns");
+    assert_eq!(create_body["proposal"]["version"], 1);
+    assert!(create_body["proposal"].get("content").is_none());
+
+    let duplicate = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/memory-proposals", project.id))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(proposal_request.to_string()))
+                .expect("duplicate proposal request builds"),
+        )
+        .await
+        .expect("duplicate proposal response arrives");
+    assert_eq!(duplicate.status(), StatusCode::CREATED);
+    let duplicate_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(duplicate.into_body(), usize::MAX)
+            .await
+            .expect("duplicate proposal body reads"),
+    )
+    .expect("duplicate proposal body parses");
+    assert_eq!(duplicate_body["proposal"]["id"], proposal_id.to_string());
+
+    let mismatched_request = serde_json::json!({
+        "request_id": request_id,
+        "bot_id": second_bot.id,
+        "summary": "different scope",
+        "content": "private fact /tmp/private",
+    });
+    let mismatched = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/memory-proposals", project.id))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(mismatched_request.to_string()))
+                .expect("mismatched proposal request builds"),
+        )
+        .await
+        .expect("mismatched proposal response arrives");
+    assert_eq!(mismatched.status(), StatusCode::CONFLICT);
+    let mismatched_body = axum::body::to_bytes(mismatched.into_body(), usize::MAX)
+        .await
+        .expect("mismatched proposal body reads");
+    assert!(!String::from_utf8_lossy(&mismatched_body).contains("private fact"));
+
+    let cross_project = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/projects/{}/memory-proposals",
+                    other_project.id
+                ))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(proposal_request.to_string()))
+                .expect("cross-project proposal request builds"),
+        )
+        .await
+        .expect("cross-project proposal response arrives");
+    assert_eq!(cross_project.status(), StatusCode::FORBIDDEN);
+
+    let read_list = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v1/projects/{}/memory-proposals", project.id))
+                .header("authorization", format!("Bearer {read_token}"))
+                .body(Body::empty())
+                .expect("proposal list request builds"),
+        )
+        .await
+        .expect("proposal list response arrives");
+    assert_eq!(read_list.status(), StatusCode::OK);
+    let read_list_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(read_list.into_body(), usize::MAX)
+            .await
+            .expect("proposal list body reads"),
+    )
+    .expect("proposal list body parses");
+    assert_eq!(read_list_body["proposals"].as_array().unwrap().len(), 1);
+    assert!(read_list_body["proposals"][0].get("content").is_none());
+
+    let read_create = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/memory-proposals", project.id))
+                .header("authorization", format!("Bearer {read_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(proposal_request.to_string()))
+                .expect("read-only create request builds"),
+        )
+        .await
+        .expect("read-only create response arrives");
+    assert_eq!(read_create.status(), StatusCode::FORBIDDEN);
+
+    let run_create_request = serde_json::json!({
+        "request_id": Uuid::new_v4(),
+        "bot_id": bot.id,
+        "summary": "run-created proposal",
+        "content": "run-created fact",
+    });
+    let run_create = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/memory-proposals", project.id))
+                .header("authorization", format!("Bearer {run_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(run_create_request.to_string()))
+                .expect("run scope create request builds"),
+        )
+        .await
+        .expect("run scope create response arrives");
+    assert_eq!(run_create.status(), StatusCode::CREATED);
+
+    let get = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v1/memory-proposals/{proposal_id}"))
+                .header("authorization", format!("Bearer {read_token}"))
+                .body(Body::empty())
+                .expect("proposal get request builds"),
+        )
+        .await
+        .expect("proposal get response arrives");
+    assert_eq!(get.status(), StatusCode::OK);
+    let get_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(get.into_body(), usize::MAX)
+            .await
+            .expect("proposal get body reads"),
+    )
+    .expect("proposal get body parses");
+    assert_eq!(get_body["proposal"]["content"], "private fact /tmp/private");
+
+    let conflict_request_id = Uuid::new_v4();
+    let conflict = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/memory-proposals/{proposal_id}/accept"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "request_id": conflict_request_id,
+                        "expected_version": 2,
+                    })
+                    .to_string(),
+                ))
+                .expect("proposal conflict request builds"),
+        )
+        .await
+        .expect("proposal conflict response arrives");
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let conflict_body = axum::body::to_bytes(conflict.into_body(), usize::MAX)
+        .await
+        .expect("proposal conflict body reads");
+    let conflict_text = String::from_utf8_lossy(&conflict_body);
+    assert!(conflict_text.contains("expected_version=2"));
+    assert!(conflict_text.contains("current_version=1"));
+    assert!(!conflict_text.contains("private fact"));
+
+    let accept_request_id = Uuid::new_v4();
+    let accept_body = serde_json::json!({
+        "request_id": accept_request_id,
+        "expected_version": 1,
+    });
+    let accepted = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/memory-proposals/{proposal_id}/accept"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(accept_body.to_string()))
+                .expect("proposal accept request builds"),
+        )
+        .await
+        .expect("proposal accept response arrives");
+    assert_eq!(accepted.status(), StatusCode::OK);
+    let accepted_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(accepted.into_body(), usize::MAX)
+            .await
+            .expect("proposal accept body reads"),
+    )
+    .expect("proposal accept body parses");
+    assert_eq!(accepted_body["proposal"]["state"], "accepted");
+    assert_eq!(accepted_body["proposal"]["version"], 2);
+    let memory_after_accept = database
+        .get_bot(bot.id)
+        .expect("bot reads after proposal accept")
+        .memory_markdown;
+    assert!(memory_after_accept.contains("private fact /tmp/private"));
+
+    let accepted_again = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/memory-proposals/{proposal_id}/accept"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(accept_body.to_string()))
+                .expect("proposal accept retry request builds"),
+        )
+        .await
+        .expect("proposal accept retry response arrives");
+    assert_eq!(accepted_again.status(), StatusCode::OK);
+    let accepted_again_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(accepted_again.into_body(), usize::MAX)
+            .await
+            .expect("proposal accept retry body reads"),
+    )
+    .expect("proposal accept retry body parses");
+    assert_eq!(
+        accepted_again_body["operation_id"],
+        accepted_body["operation_id"]
+    );
+    assert_eq!(
+        database
+            .get_bot(bot.id)
+            .expect("bot reads after proposal retry")
+            .memory_markdown,
+        memory_after_accept
+    );
+
+    let read_accept = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/memory-proposals/{proposal_id}/accept"))
+                .header("authorization", format!("Bearer {read_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "request_id": Uuid::new_v4(),
+                        "expected_version": 2,
+                    })
+                    .to_string(),
+                ))
+                .expect("read-only accept request builds"),
+        )
+        .await
+        .expect("read-only accept response arrives");
+    assert_eq!(read_accept.status(), StatusCode::FORBIDDEN);
+
+    for event in database.list_events_after(0).expect("events list") {
+        if event.name.starts_with("memory_proposal.") || event.name == "bot.memory_updated" {
+            let payload = event.payload.to_string();
+            assert!(!payload.contains("private fact"));
+            assert!(!payload.contains("/tmp/private"));
+            assert!(!payload.chars().any(char::is_control));
+        }
+    }
+
+    let _ = other_bot;
+}
