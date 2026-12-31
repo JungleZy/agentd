@@ -23,7 +23,6 @@ impl HumanDecisionStatus {
         }
     }
 }
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct HumanDecision {
     pub id: Uuid,
@@ -79,6 +78,10 @@ impl Database {
         expected_version: i64,
     ) -> Result<(), StorageError> {
         safe(answer, 256)?;
+        let d = self.get_human_decision(id)?;
+        if !d.options.iter().any(|option| option == answer) {
+            return Err(StorageError::InvalidOperationIntent);
+        }
         let c = self.lock();
         let n=c.execute("UPDATE human_decisions SET status='answered',answer=?1,version=version+1,updated_at=?2 WHERE id=?3 AND version=?4 AND status='pending'",params![answer,Utc::now().to_rfc3339(),id.to_string(),expected_version])?;
         if n == 0 {
@@ -86,7 +89,10 @@ impl Database {
                 kind: "human_decision",
                 id: id.to_string(),
                 expected: expected_version,
-                actual: expected_version + 1,
+                actual: self
+                    .get_human_decision(id)
+                    .map(|d| d.version)
+                    .unwrap_or(expected_version + 1),
             });
         }
         Ok(())

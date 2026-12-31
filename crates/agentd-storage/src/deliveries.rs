@@ -54,6 +54,44 @@ impl Database {
     ) -> Result<MessageDelivery, StorageError> {
         safe(&request_id.to_string(), 64)?;
         let mut c = self.lock();
+        let exists: i64 = c.query_row(
+            "SELECT COUNT(*) FROM projects WHERE id=?1",
+            [project_id.to_string()],
+            |r| r.get(0),
+        )?;
+        if exists == 0 {
+            return Err(StorageError::NotFound {
+                kind: "project",
+                id: project_id.to_string(),
+            });
+        }
+        let message_project: String = c
+            .query_row(
+                "SELECT project_id FROM messages WHERE id=?1",
+                [message_id.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(StorageError::from)?;
+        if message_project != project_id.to_string() {
+            return Err(StorageError::InvalidOperationIntent);
+        }
+        for (table, id) in [
+            ("bots", bot_id.map(|x| x.to_string())),
+            ("tasks", task_id.map(|x| x.to_string())),
+        ] {
+            if let Some(id) = id {
+                let owner: String = c
+                    .query_row(
+                        &format!("SELECT project_id FROM {table} WHERE id=?1"),
+                        [id],
+                        |r| r.get(0),
+                    )
+                    .map_err(StorageError::from)?;
+                if owner != project_id.to_string() {
+                    return Err(StorageError::InvalidOperationIntent);
+                }
+            }
+        }
         let tx = c.transaction()?;
         let now = Utc::now();
         let id = Uuid::new_v4();

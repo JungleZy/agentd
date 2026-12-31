@@ -1110,3 +1110,12 @@ use typed DTOs with additive optional fields including `snapshot_seq`,
 entries. Unknown fields are ignored for forward compatibility and omitted optional
 fields use safe defaults. Typed clients validate protocol version and non-negative
 sequence values, and reject an event floor above the oldest available event.
+
+### Delivery and human decision persistence
+
+Message deliveries are keyed by a caller request ID and are created idempotently. Their
+references must belong to the same project. Delivery transitions are persisted with an
+optimistic version and emit redacted lifecycle events. Attempts increment the version.
+Human decisions persist pending, answered, expired, and cancelled states. Creation is
+idempotent by caller request ID. Answers, cancellation, and expiration require an actor
+and request identity, enforce optimistic versions, and emit redacted lifecycle events.
