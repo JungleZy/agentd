@@ -1212,6 +1212,34 @@ same routes. Reads require `project:read` (or the dedicated read scope), while w
 require `task:write`/`project:write` (or the dedicated lifecycle scope), and all
 project-qualified views reject cross-project references.
 
+### Mention delivery planning and persistence
+
+Chat mention handling has a pure planning step and a small trait-backed
+application step. The planner accepts the project and message IDs, resolved or
+unknown mention targets, a wake policy per target, and the current active-run,
+dependency, permission, and task-creation context. Unknown mentions remain
+`unknown_mention` receipts and never create a `message_delivery` row. Repeated
+targets in one plan are represented by one delivery identity, and a repeated
+message target reuses the existing identity.
+
+The application step derives a stable per-target request ID from the caller
+request ID, message ID, Bot ID, and optional Task ID. It calls the storage
+create-or-reuse boundary with IDs only. A repeated request ID or a retry returns
+the original delivery ID, and a duplicate message target does not create a
+second row. The orchestration layer does not start a process, select a provider,
+create a Task, or create a Run as part of this step. Those effects remain the
+responsibility of the normal scheduler and agent adapter boundaries.
+
+Each target returns a bounded receipt containing IDs, an action, a stable code,
+and whether the delivery identity was reused. The stable codes include
+`active_run`, `dependencies_blocked`, `permission_denied`, `policy_never`,
+`missing_task`, and `task_creation_denied`. A delivery receipt means only that
+the delivery intent was persisted or an existing intent was found. It does not
+mean that a Task was created, a Run was queued or started, or a provider
+process has completed any work. Receipts and lifecycle events omit message
+text, mention syntax, prompts, paths, credentials, provider diagnostics, and
+process details.
+
 `StartAgentRunRequest` and the RemoteClient launch helpers also accept an optional
 `request_id`. Its omission preserves the legacy launch JSON, while supplying it lets a
 caller correlate one launch intent without changing provider arguments or exposing

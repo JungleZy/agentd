@@ -323,6 +323,186 @@ fn duplicate_same_target_has_only_one_dispatch_decision() {
 }
 
 #[test]
+fn dispatch_plan_application_persists_redacted_idempotent_receipts() {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project(
+            "mention-delivery".to_string(),
+            "/tmp/mention-delivery".to_string(),
+        )
+        .expect("project creates");
+    let make_bot = |name: &str| {
+        database
+            .create_bot(
+                project.id,
+                name.to_string(),
+                "worker".to_string(),
+                AgentKind::Custom,
+                String::new(),
+            )
+            .expect("bot creates")
+    };
+    let never_bot = make_bot("never");
+    let active_bot = make_bot("active");
+    let blocked_bot = make_bot("blocked");
+    let denied_bot = make_bot("denied");
+    let accepted_bot = make_bot("accepted");
+    let task_for = |bot_id| {
+        database
+            .create_task(
+                project.id,
+                format!("task-{bot_id}"),
+                String::new(),
+                Some(bot_id),
+            )
+            .expect("task creates")
+    };
+    let never_task = task_for(never_bot.id);
+    let active_task = task_for(active_bot.id);
+    let blocked_task = task_for(blocked_bot.id);
+    let denied_task = task_for(denied_bot.id);
+    let accepted_task = task_for(accepted_bot.id);
+    let message = database
+        .create_message(
+            project.id,
+            None,
+            None,
+            None,
+            "secret /home/private @never @active @blocked @denied @accepted @accepted @未知".into(),
+        )
+        .expect("message creates");
+    let mention = |bot_id: agentd_domain::BotId, name: &str, ordinal: usize| {
+        MessageMentionTarget::Resolved(BotMention {
+            bot_id,
+            name: name.to_string(),
+            syntax: format!("@{name}"),
+            ordinal,
+        })
+    };
+    let request = DispatchPlanRequest::new(
+        project.id,
+        message.id,
+        Uuid::from_u128(500),
+        vec![
+            mention(never_bot.id, "never", 0),
+            mention(active_bot.id, "active", 1),
+            mention(blocked_bot.id, "blocked", 2),
+            mention(denied_bot.id, "denied", 3),
+            mention(accepted_bot.id, "accepted", 4),
+            mention(accepted_bot.id, "accepted", 5),
+            MessageMentionTarget::Unknown {
+                syntax: "@未知 secret /home/private".into(),
+                ordinal: 6,
+            },
+        ],
+        vec![
+            Some(never_task.id),
+            Some(active_task.id),
+            Some(blocked_task.id),
+            Some(denied_task.id),
+            Some(accepted_task.id),
+            Some(accepted_task.id),
+            None,
+        ],
+        vec![
+            WakePolicy::Never,
+            WakePolicy::WhenIdle,
+            WakePolicy::WhenIdle,
+            WakePolicy::WhenIdle,
+            WakePolicy::WhenIdle,
+            WakePolicy::CreateTask,
+            WakePolicy::WhenIdle,
+        ],
+        vec![
+            DispatchContext::default(),
+            DispatchContext {
+                has_active_run: true,
+                ..DispatchContext::default()
+            },
+            DispatchContext {
+                dependencies_satisfied: false,
+                ..DispatchContext::default()
+            },
+            DispatchContext {
+                permission: DispatchPermission::Denied,
+                ..DispatchContext::default()
+            },
+            DispatchContext::default(),
+            DispatchContext::default(),
+            DispatchContext::default(),
+        ],
+    );
+
+    let first = apply_dispatch_plan_to_storage(&database, &request).expect("plan applies");
+    assert_eq!(first.len(), 7);
+    assert_eq!(first[0].code_str(), "policy_never");
+    assert_eq!(first[0].action, DispatchAction::Ignored);
+    assert_eq!(first[1].code_str(), "active_run");
+    assert_eq!(first[1].action, DispatchAction::Pending);
+    assert_eq!(first[2].code_str(), "dependencies_blocked");
+    assert_eq!(first[3].code_str(), "permission_denied");
+    assert_eq!(first[4].code_str(), "accepted");
+    assert_eq!(first[5].code_str(), "duplicate_target");
+    assert_eq!(first[5].delivery_id, first[4].delivery_id);
+    assert_eq!(first[6].code_str(), "unknown_mention");
+    assert!(!first[6].persisted);
+    assert!(first[6].delivery_id.is_none());
+
+    let delivery_event_count = database
+        .list_events_after(0)
+        .expect("delivery events list")
+        .iter()
+        .filter(|event| event.name == "message_delivery.created")
+        .count();
+    assert_eq!(delivery_event_count, 5);
+
+    let retry = apply_dispatch_plan_to_storage(&database, &request).expect("plan retries");
+    assert_eq!(
+        first
+            .iter()
+            .map(|receipt| receipt.delivery_id)
+            .collect::<Vec<_>>(),
+        retry
+            .iter()
+            .map(|receipt| receipt.delivery_id)
+            .collect::<Vec<_>>()
+    );
+    assert!(retry[4].reused);
+    assert_eq!(
+        database
+            .list_events_after(0)
+            .expect("delivery events after retry")
+            .iter()
+            .filter(|event| event.name == "message_delivery.created")
+            .count(),
+        5
+    );
+
+    let different_request = DispatchPlanRequest {
+        request_id: Uuid::from_u128(501),
+        ..request.clone()
+    };
+    let duplicate_message = apply_dispatch_plan_to_storage(&database, &different_request)
+        .expect("message deduplicates");
+    assert_eq!(duplicate_message[4].delivery_id, first[4].delivery_id);
+    assert!(duplicate_message[4].reused);
+    assert_eq!(
+        database
+            .list_events_after(0)
+            .expect("delivery events after duplicate message")
+            .iter()
+            .filter(|event| event.name == "message_delivery.created")
+            .count(),
+        5
+    );
+
+    let encoded = format!("{first:?}");
+    assert!(!encoded.contains("secret"));
+    assert!(!encoded.contains("/home/private"));
+    assert!(!encoded.contains("@未知"));
+}
+
+#[test]
 fn project_tool_catalog_marks_high_privilege_tools() {
     let descriptors = project_tool_descriptors();
     for name in ["task.merge", "project.push", "worktree.cleanup"] {
