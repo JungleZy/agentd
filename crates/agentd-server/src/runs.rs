@@ -861,12 +861,12 @@ async fn launch_run_with_diagnostics(
             agentd_domain::RunStatus::Starting | agentd_domain::RunStatus::Running
         )
     {
-        let _ = state.database.needs_reconcile_operation(
+        let operation = state.database.needs_reconcile_operation(
             operation_context.operation.id,
             operation_context.operation.version,
             "run_already_active",
-        );
-        let mut response = operation_receipt(&operation_context.operation);
+        )?;
+        let mut response = operation_receipt(&operation);
         response["run"] = json!(run);
         return Ok((StatusCode::ACCEPTED, Json(response)));
     }
