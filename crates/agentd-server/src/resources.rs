@@ -102,6 +102,12 @@ fn decision_dto(decision: HumanDecision) -> HumanDecisionDto {
 }
 
 fn lifecycle_storage_error(error: StorageError, operation: &'static str) -> ApiError {
+    let operation_request_conflict = error
+        .to_string()
+        .starts_with("operation request ID conflicts with an existing operation");
+    if operation_request_conflict {
+        return ApiError::Conflict("request ID is already used for another operation scope".into());
+    }
     match error {
         // Storage intentionally collapses ownership, transition, and input
         // failures into this value.  Keep the HTTP error equally generic so a
