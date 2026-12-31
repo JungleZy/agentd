@@ -323,6 +323,7 @@ impl Database {
         ensure_task_columns(&connection)?;
         ensure_bot_columns(&connection)?;
         ensure_message_columns(&connection)?;
+        ensure_outbox_columns(&mut connection)?;
         migrate_memory_proposals(&mut connection)?;
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS messages_run_id_idx ON messages(run_id);\n             CREATE UNIQUE INDEX IF NOT EXISTS messages_run_source_idx
@@ -585,5 +586,61 @@ fn ensure_message_columns(connection: &Connection) -> Result<(), StorageError> {
             [],
         )?;
     }
+    Ok(())
+}
+
+fn ensure_outbox_columns(connection: &mut Connection) -> Result<(), StorageError> {
+    let transaction = connection.transaction()?;
+    let mut statement = transaction.prepare("PRAGMA table_info(outbox_effects)")?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+
+    if !columns.iter().any(|column| column == "lease_id") {
+        transaction.execute("ALTER TABLE outbox_effects ADD COLUMN lease_id TEXT", [])?;
+    }
+    if !columns.iter().any(|column| column == "lease_owner") {
+        transaction.execute("ALTER TABLE outbox_effects ADD COLUMN lease_owner TEXT", [])?;
+    }
+    if !columns.iter().any(|column| column == "lease_expires_at") {
+        transaction.execute(
+            "ALTER TABLE outbox_effects ADD COLUMN lease_expires_at TEXT",
+            [],
+        )?;
+    }
+    if !columns.iter().any(|column| column == "next_attempt_at") {
+        transaction.execute(
+            "ALTER TABLE outbox_effects ADD COLUMN next_attempt_at TEXT",
+            [],
+        )?;
+    }
+    transaction.execute(
+        "UPDATE outbox_effects
+         SET last_error = CASE last_error
+             WHEN 'timeout' THEN 'timeout'
+             WHEN 'lease_expired' THEN 'lease_expired'
+             WHEN 'temporary_failure' THEN 'temporary_failure'
+             WHEN 'permanent_failure' THEN 'permanent_failure'
+             WHEN 'needs_reconcile' THEN 'needs_reconcile'
+             WHEN 'max_attempts' THEN 'max_attempts'
+             ELSE 'effect_failed'
+         END
+         WHERE last_error IS NOT NULL",
+        [],
+    )?;
+    transaction.execute(
+        "UPDATE outbox_effects
+         SET status = 'dead', next_attempt_at = NULL,
+             lease_id = NULL, lease_owner = NULL, lease_expires_at = NULL,
+             last_error = 'max_attempts'
+         WHERE status = 'failed' AND attempts >= 5",
+        [],
+    )?;
+    transaction.execute_batch(
+        "CREATE INDEX IF NOT EXISTS outbox_effects_claim_idx
+         ON outbox_effects(status, next_attempt_at, created_at, id);",
+    )?;
+    transaction.commit()?;
     Ok(())
 }

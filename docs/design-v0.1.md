@@ -421,10 +421,19 @@ version
 6. 写入需要异步执行的 outbox effect
 
 需要在事务提交后执行的副作用存储在 `outbox_effects` 表。Effect 包含 `id`、`kind`、实体标识、
-脱敏的 `payload_json`、`status`、尝试次数和错误信息。状态按 `pending -> processing -> completed`
-或 `failed` 变化。Effect worker 通过原子 claim 领取 pending 项，Host 重启时会把遗留的 processing
-项复位为 pending。`GET /api/v1/outbox?status=pending&limit=50` 仅允许 `host:admin` 调用，
-用于受控检查和恢复诊断。
+脱敏的 `payload_json`、`status`、尝试次数和错误信息，并持久化 `lease_id`、`lease_owner`、
+`lease_expires_at` 与 `next_attempt_at`。状态按 `pending -> processing -> completed` 或
+`failed` 变化，达到尝试上限后进入显式 `dead` 终态，租约在达到上限后丢失则进入
+`needs_reconcile` 终态。Effect worker 使用带 worker ID 的原子 claim。相同 worker 在租约有效时
+重复 claim 返回相同 lease 且不增加 attempts，批量大小有固定上限。只有持有当前 lease 且未过期的
+worker 可以 complete 或 fail，过期 lease 的结算会被拒绝。
+
+失败只保存固定错误 code，`failed` 的下一次 claim 由有界指数退避控制，`next_attempt_at` 不会
+超过固定上限。Host 重启会清除 processing 租约并使未完成 effect 回到可恢复队列，已完成 effect
+不会被重置或再次结算。恢复、claim、complete、fail、dead 和 needs_reconcile 事件只包含 effect
+ID、状态、attempts、固定 code 和 UTC 时间，不包含 payload、路径、token 或底层诊断。
+
+`GET /api/v1/outbox?status=pending&limit=50` 仅允许 `host:admin` 调用，用于受控检查和恢复诊断。
 
 外部副作用由 effect worker 在事务提交后执行。命令确认表示意图已经持久化，不代表 Agent
 已经启动或 Git 操作已经完成。
