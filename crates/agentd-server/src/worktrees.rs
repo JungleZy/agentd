@@ -268,17 +268,10 @@ pub(crate) async fn create_worktree(
     let branch = request
         .branch
         .unwrap_or_else(|| format!("agentd/{}/{}", project.id, task_fragment));
-    let record = state.database.create_worktree_record(
-        project_id,
-        request.task_id,
-        path.to_string_lossy().to_string(),
-        branch.clone(),
-        WorktreeStatus::Provisioning,
-    )?;
     let operation = state.database.create_or_get_operation_scoped(
         request.request_id,
         "worktree.create",
-        serde_json::json!({"worktree_id": record.id, "project_id": project_id}),
+        serde_json::json!({"worktree_id": worktree_id, "project_id": project_id}),
         Some(project_id),
         request.task_id,
         None,
@@ -292,6 +285,13 @@ pub(crate) async fn create_worktree(
     let operation = state
         .database
         .claim_operation(operation.id, operation.version)?;
+    let record = state.database.create_worktree_record(
+        project_id,
+        request.task_id,
+        path.to_string_lossy().to_string(),
+        branch.clone(),
+        WorktreeStatus::Provisioning,
+    )?;
     let created = state
         .worktrees
         .create(
@@ -617,7 +617,7 @@ pub(crate) async fn push_project(
     let operation = state
         .database
         .claim_operation(operation.id, operation.version)?;
-    let result = state
+    let result = match state
         .worktrees
         .push_with_retry_options(
             &project.root_path,
@@ -626,7 +626,17 @@ pub(crate) async fn push_project(
             request.retries,
             request.allow_protected_branch,
         )
-        .await?;
+        .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            let _ =
+                state
+                    .database
+                    .fail_operation(operation.id, operation.version, "git_push_failed");
+            return Err(ApiError::Worktree(error));
+        }
+    };
     state
         .database
         .succeed_operation(operation.id, operation.version, result.commit.clone())?;
