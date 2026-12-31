@@ -20,6 +20,13 @@ impl Default for ProcessManager {
 }
 
 impl ProcessManager {
+    /// Create a process manager using the dedicated host execution guard
+    /// environment variables.  Missing or invalid values retain the same
+    /// compatibility defaults as [`ProcessManager::default`].
+    pub fn from_environment() -> Self {
+        Self::with_guards(ExecutionGuards::from_environment())
+    }
+
     /// Create a process manager whose legacy spawn methods use `guards`.
     pub fn with_guards(guards: ExecutionGuards) -> Self {
         Self {

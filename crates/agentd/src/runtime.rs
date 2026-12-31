@@ -99,7 +99,7 @@ pub(crate) async fn serve_command(bind: SocketAddr, data_dir: Option<PathBuf>) -
         .with_context(|| format!("bind agentd to {bind}"))?;
     let state = AppState {
         database,
-        processes: ProcessManager::default(),
+        processes: ProcessManager::from_environment(),
         worktrees: GitWorktreeManager,
         artifact_root: data_dir.join("artifacts"),
         artifact_upload_lock: Arc::new(tokio::sync::Mutex::new(())),
