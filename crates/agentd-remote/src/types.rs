@@ -639,6 +639,16 @@ pub enum MessageDeliveryStatusDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MessageDeliveryDto {
+    #[serde(default)]
+    pub operation_id: Option<Uuid>,
+    #[serde(default)]
+    pub causation_id: Option<Uuid>,
+    #[serde(default)]
+    pub correlation_id: Option<Uuid>,
+    #[serde(default)]
+    pub host_id: Option<Uuid>,
+    #[serde(default)]
+    pub accepted_at: Option<String>,
     pub id: Uuid,
     pub project_id: Uuid,
     pub message_id: Uuid,
@@ -677,6 +687,16 @@ pub enum HumanDecisionStatusDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HumanDecisionDto {
+    #[serde(default)]
+    pub operation_id: Option<Uuid>,
+    #[serde(default)]
+    pub causation_id: Option<Uuid>,
+    #[serde(default)]
+    pub correlation_id: Option<Uuid>,
+    #[serde(default)]
+    pub host_id: Option<Uuid>,
+    #[serde(default)]
+    pub accepted_at: Option<String>,
     pub id: Uuid,
     pub project_id: Uuid,
     pub question: String,
@@ -1021,6 +1041,59 @@ impl Default for SnapshotResponseDto {
             snapshot_required: false,
             snapshot_reason: None,
             extra: Map::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CommandResponseDto {
+    pub request_id: Uuid,
+    pub command: String,
+    pub accepted: bool,
+    pub result: Value,
+    pub operation_id: Option<Uuid>,
+    pub causation_id: Option<Uuid>,
+    pub correlation_id: Option<Uuid>,
+    pub host_id: Option<Uuid>,
+    pub accepted_at: Option<String>,
+}
+impl Default for CommandResponseDto {
+    fn default() -> Self {
+        Self {
+            request_id: Uuid::nil(),
+            command: String::new(),
+            accepted: false,
+            result: Value::Null,
+            operation_id: None,
+            causation_id: None,
+            correlation_id: None,
+            host_id: None,
+            accepted_at: None,
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct EventEnvelopeDto {
+    pub r#type: String,
+    pub protocol: u32,
+    pub event: Value,
+    pub operation_id: Option<Uuid>,
+    pub causation_id: Option<Uuid>,
+    pub correlation_id: Option<Uuid>,
+    pub host_id: Option<Uuid>,
+}
+impl Default for EventEnvelopeDto {
+    fn default() -> Self {
+        Self {
+            r#type: String::new(),
+            protocol: PROTOCOL_VERSION,
+            event: Value::Null,
+            operation_id: None,
+            causation_id: None,
+            correlation_id: None,
+            host_id: None,
         }
     }
 }

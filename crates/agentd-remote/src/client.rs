@@ -1,11 +1,11 @@
 use super::*;
 use crate::types::{
-    AnswerHumanDecisionRequest, BindMessageDeliveryRunRequest, CreateHumanDecisionRequest,
-    CreateMessageDeliveryRequest, HumanDecisionResponseDto, HumanDecisionsResponseDto,
-    IncrementMessageDeliveryAttemptRequest, MemoryProposalCreateRequest, MemoryProposalDto,
-    MemoryProposalListResponseDto, MemoryProposalResponseDto, MemoryProposalTransitionRequest,
-    MessageDeliveriesResponseDto, MessageDeliveryResponseDto, TransitionHumanDecisionRequest,
-    TransitionMessageDeliveryRequest,
+    AnswerHumanDecisionRequest, BindMessageDeliveryRunRequest, CommandResponseDto,
+    CreateHumanDecisionRequest, CreateMessageDeliveryRequest, EventEnvelopeDto,
+    HumanDecisionResponseDto, HumanDecisionsResponseDto, IncrementMessageDeliveryAttemptRequest,
+    MemoryProposalCreateRequest, MemoryProposalDto, MemoryProposalListResponseDto,
+    MemoryProposalResponseDto, MemoryProposalTransitionRequest, MessageDeliveriesResponseDto,
+    MessageDeliveryResponseDto, TransitionHumanDecisionRequest, TransitionMessageDeliveryRequest,
 };
 use http::Request;
 use reqwest::StatusCode;
@@ -2110,6 +2110,19 @@ impl RemoteClient {
             .json::<Value>()
             .await
             .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    /// Execute a command and decode only the stable acknowledgement projection.
+    pub async fn command_typed(&self, request: &Value) -> Result<CommandResponseDto, RemoteError> {
+        typed_response(self.command(request).await?)
+    }
+
+    /// Decode one event envelope while ignoring additive unknown fields.
+    pub async fn event_envelope_typed(
+        &self,
+        value: Value,
+    ) -> Result<EventEnvelopeDto, RemoteError> {
+        typed_response(value)
     }
 
     pub async fn merge_task(
