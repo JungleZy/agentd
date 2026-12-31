@@ -86,6 +86,22 @@ fn map_proposal(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryProposal> {
     })
 }
 impl Database {
+    pub fn transition_memory_proposal_with_request_id(
+        &self,
+        id: uuid::Uuid,
+        expected: i64,
+        target: MemoryProposalState,
+        request_id: &str,
+    ) -> Result<MemoryProposal, StorageError> {
+        let current = self.get_memory_proposal(id)?;
+        if current.request_id == request_id
+            && current.version == expected
+            && current.state == target
+        {
+            return Ok(current);
+        }
+        self.transition_memory_proposal(id, expected, target)
+    }
     pub fn create_memory_proposal(
         &self,
         input: MemoryProposalInput,
