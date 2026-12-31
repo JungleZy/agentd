@@ -275,6 +275,23 @@ pub(crate) async fn create_worktree(
         branch.clone(),
         WorktreeStatus::Provisioning,
     )?;
+    let operation = state.database.create_or_get_operation_scoped(
+        request.request_id,
+        "worktree.create",
+        serde_json::json!({"worktree_id": record.id, "project_id": project_id}),
+        Some(project_id),
+        request.task_id.map(|id| id.into()),
+        None,
+    )?;
+    if matches!(operation.status, agentd_storage::OperationStatus::Succeeded) {
+        return Ok((
+            StatusCode::OK,
+            Json(json!({"operation_id": operation.id, "status": operation.status})),
+        ));
+    }
+    let operation = state
+        .database
+        .claim_operation(operation.id, operation.version)?;
     let created = state
         .worktrees
         .create(
@@ -291,13 +308,26 @@ pub(crate) async fn create_worktree(
                 record.version,
                 WorktreeStatus::Ready,
             )?;
-            Ok((StatusCode::CREATED, Json(json!({ "worktree": worktree }))))
+            state.database.succeed_operation(
+                operation.id,
+                operation.version,
+                record.id.to_string(),
+            )?;
+            Ok((
+                StatusCode::CREATED,
+                Json(json!({ "worktree": worktree, "operation_id": operation.id })),
+            ))
         }
         Err(error) => {
             let _ = state.database.update_worktree_status(
                 record.id,
                 record.version,
                 WorktreeStatus::RetainedWithError,
+            );
+            let _ = state.database.fail_operation(
+                operation.id,
+                operation.version,
+                "worktree_create_failed",
             );
             Err(ApiError::Worktree(error))
         }
