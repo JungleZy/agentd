@@ -1,6 +1,7 @@
 use crate::{
     cli::{ConfigCommand, HostsCommand, McpRole, PairCommand, RemoteCommand, SecretsCommand},
     config_sync::{self, SyncSummary},
+    doctor,
     host_config::{HostEntry, HostStore},
     paths, project_config,
     secrets::{validate_secret_name, SecretStore},
@@ -217,6 +218,7 @@ pub fn run_hosts_add(
         name,
         url,
         host_id,
+        client_id: None,
         default_labels,
         credential_ref,
     })
@@ -501,6 +503,7 @@ pub(crate) async fn pair_exchange_output(
         name: alias.clone(),
         url: metadata.base_url.clone(),
         host_id: Some(metadata.host_id.to_string()),
+        client_id: Some(metadata.client_id.to_string()),
         default_labels: Vec::new(),
         credential_ref: Some(credential_ref.clone()),
     };
@@ -563,34 +566,7 @@ pub(crate) async fn remote_probe_output(
     config_dir: Option<PathBuf>,
     data_dir: Option<PathBuf>,
 ) -> Result<serde_json::Value> {
-    crate::host_config::validate_alias(alias)?;
-    let host_store = HostStore::new(config_dir.unwrap_or_else(paths::default_config_dir));
-    let entry = host_store
-        .list()?
-        .into_iter()
-        .find(|entry| entry.name == alias)
-        .ok_or_else(|| anyhow!("host alias not found"))?;
-    let credential_ref = entry
-        .credential_ref
-        .ok_or_else(|| anyhow!("host has no credential reference"))?;
-    let host_id = entry
-        .host_id
-        .as_deref()
-        .ok_or_else(|| anyhow!("host has no host id"))?
-        .parse::<uuid::Uuid>()
-        .map_err(|_| anyhow!("host id is invalid"))?;
-    let token =
-        SecretStore::new(data_dir.unwrap_or_else(paths::default_data_dir)).read(&credential_ref)?;
-    let client = RemoteClient::from_metadata(
-        RemoteClientMetadata {
-            protocol: REMOTE_PROTOCOL_VERSION,
-            base_url: entry.url,
-            client_id: uuid::Uuid::nil(),
-            host_id,
-        },
-        token,
-    )
-    .map_err(|_| anyhow!("host metadata is invalid"))?;
+    let client = remote_client_for_alias(alias, config_dir, data_dir, false)?;
     client
         .probe_agents(!skip_version)
         .await
@@ -635,6 +611,292 @@ pub async fn run_remote_probe(
     Ok(())
 }
 
+fn remote_client_for_alias(
+    alias: &str,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    require_client_id: bool,
+) -> Result<RemoteClient> {
+    crate::host_config::validate_alias(alias)?;
+    let host_store = HostStore::new(config_dir.unwrap_or_else(paths::default_config_dir));
+    let entry = host_store
+        .list()?
+        .into_iter()
+        .find(|entry| entry.name == alias)
+        .ok_or_else(|| anyhow!("host alias not found"))?;
+    let credential_ref = entry
+        .credential_ref
+        .ok_or_else(|| anyhow!("host has no credential reference"))?;
+    let host_id = entry
+        .host_id
+        .as_deref()
+        .ok_or_else(|| anyhow!("host has no host id"))?
+        .parse::<uuid::Uuid>()
+        .map_err(|_| anyhow!("host id is invalid"))?;
+    let client_id = match entry.client_id.as_deref() {
+        Some(value) => value
+            .parse::<uuid::Uuid>()
+            .map_err(|_| anyhow!("host client id is invalid"))?,
+        None if require_client_id => {
+            return Err(anyhow!(
+                "host has no client id; pair the host again before connecting"
+            ))
+        }
+        None => uuid::Uuid::nil(),
+    };
+    let token = SecretStore::new(data_dir.unwrap_or_else(paths::default_data_dir))
+        .read(&credential_ref)
+        .map_err(|_| anyhow!("host credential could not be read"))?;
+    RemoteClient::from_metadata(
+        RemoteClientMetadata {
+            protocol: REMOTE_PROTOCOL_VERSION,
+            base_url: entry.url,
+            client_id,
+            host_id,
+        },
+        token,
+    )
+    .map_err(|_| anyhow!("host metadata is invalid"))
+}
+
+pub(crate) async fn remote_connect_output(
+    alias: &str,
+    after: i64,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    let client = remote_client_for_alias(alias, config_dir, data_dir, true)?;
+    let response = client
+        .connect(after)
+        .await
+        .map_err(|_| anyhow!("remote connect request failed"))?;
+    let fields = ["host_id", "granted_scopes", "capabilities", "event_replay"];
+    if fields.iter().any(|field| response.get(*field).is_none()) {
+        return Err(anyhow!("remote connect response was invalid"));
+    }
+    let mut output = serde_json::Map::new();
+    for field in fields {
+        output.insert(field.to_string(), response[field].clone());
+    }
+    if let Some(last_event_seq) = response.get("last_event_seq") {
+        output.insert("last_event_seq".to_string(), last_event_seq.clone());
+    }
+    Ok(serde_json::Value::Object(output))
+}
+
+pub async fn run_remote_connect(
+    alias: String,
+    after: i64,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output = remote_connect_output(&alias, after, config_dir, data_dir).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        println!("host_id: {}", output["host_id"]);
+        println!(
+            "granted_scopes: {}",
+            format_json_list(&output["granted_scopes"])
+        );
+        println!(
+            "capabilities: {}",
+            format_json_list(&output["capabilities"])
+        );
+        println!("event_replay: {}", output["event_replay"]);
+        if let Some(last_event_seq) = output.get("last_event_seq") {
+            println!("last_event_seq: {last_event_seq}");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn remote_projects_output(
+    alias: &str,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    let client = remote_client_for_alias(alias, config_dir, data_dir, false)?;
+    let snapshot = client
+        .snapshot()
+        .await
+        .map_err(|_| anyhow!("remote snapshot request failed"))?;
+    let projects = snapshot
+        .get("projects")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow!("remote snapshot response was invalid"))?;
+    let bots = snapshot
+        .get("bots")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow!("remote snapshot response was invalid"))?;
+    let tasks = snapshot
+        .get("tasks")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow!("remote snapshot response was invalid"))?;
+    let bot_counts = count_by_project(bots);
+    let task_counts = count_by_project(tasks);
+    let mut output_projects = Vec::with_capacity(projects.len());
+    for project in projects {
+        let id = project
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow!("remote snapshot project was invalid"))?;
+        let name = project
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow!("remote snapshot project was invalid"))?;
+        output_projects.push(serde_json::json!({
+            "id": id,
+            "name": name,
+            "bot_count": bot_counts.get(id).copied().unwrap_or(0),
+            "task_count": task_counts.get(id).copied().unwrap_or(0),
+        }));
+    }
+    Ok(serde_json::json!({
+        "host_id": snapshot.get("host").and_then(|host| host.get("id")).cloned(),
+        "projects": output_projects,
+    }))
+}
+
+fn count_by_project(values: &[serde_json::Value]) -> std::collections::BTreeMap<String, usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    for value in values {
+        if let Some(project_id) = value.get("project_id").and_then(serde_json::Value::as_str) {
+            *counts.entry(project_id.to_string()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+pub async fn run_remote_projects(
+    alias: String,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output = remote_projects_output(&alias, config_dir, data_dir).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        println!("host_id: {}", output["host_id"]);
+        let projects = output["projects"]
+            .as_array()
+            .ok_or_else(|| anyhow!("remote projects response was invalid"))?;
+        if projects.is_empty() {
+            println!("projects: -");
+        } else {
+            for project in projects {
+                println!(
+                    "project {} ({}) bots={} tasks={}",
+                    project["name"], project["id"], project["bot_count"], project["task_count"]
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn remote_schedule_output(
+    alias: &str,
+    project_id: uuid::Uuid,
+    coordinator_bot_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    let client = remote_client_for_alias(alias, config_dir, data_dir, false)?;
+    let result = client
+        .schedule_project(project_id, coordinator_bot_id)
+        .await
+        .map_err(|_| anyhow!("remote schedule request failed"))?;
+    let dispatched = result
+        .get("dispatched")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow!("remote schedule response was invalid"))?
+        .iter()
+        .map(|record| {
+            let task_id = record
+                .get("task")
+                .and_then(|task| task.get("id"))
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow!("remote schedule response was invalid"))?;
+            let run_id = record
+                .get("run")
+                .and_then(|run| run.get("id"))
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow!("remote schedule response was invalid"))?;
+            Ok(serde_json::json!({"task_id": task_id, "run_id": run_id}))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let blocked = result
+        .get("blocked")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow!("remote schedule response was invalid"))?
+        .iter()
+        .map(|record| {
+            let task_id = record
+                .get("task_id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow!("remote schedule response was invalid"))?;
+            let reason = record
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow!("remote schedule response was invalid"))?;
+            Ok(serde_json::json!({"task_id": task_id, "reason": reason}))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(serde_json::json!({
+        "project_id": project_id,
+        "coordinator_bot_id": coordinator_bot_id,
+        "dispatched": dispatched,
+        "blocked": blocked,
+    }))
+}
+
+pub async fn run_remote_schedule(
+    alias: String,
+    project_id: uuid::Uuid,
+    coordinator_bot_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output =
+        remote_schedule_output(&alias, project_id, coordinator_bot_id, config_dir, data_dir)
+            .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        println!("project_id: {}", output["project_id"]);
+        println!("coordinator_bot_id: {}", output["coordinator_bot_id"]);
+        let dispatched = output["dispatched"].as_array().cloned().unwrap_or_default();
+        println!("dispatched: {}", dispatched.len());
+        for record in dispatched {
+            println!("  task {} -> run {}", record["task_id"], record["run_id"]);
+        }
+        let blocked = output["blocked"].as_array().cloned().unwrap_or_default();
+        println!("blocked: {}", blocked.len());
+        for record in blocked {
+            println!("  task {}: {}", record["task_id"], record["reason"]);
+        }
+    }
+    Ok(())
+}
+
+fn format_json_list(value: &serde_json::Value) -> String {
+    value
+        .as_array()
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "-".to_string())
+}
+
 fn host_to_json(entry: &HostEntry) -> serde_json::Value {
     let mut output = serde_json::Map::new();
     output.insert("name".into(), serde_json::Value::String(entry.name.clone()));
@@ -675,6 +937,12 @@ pub async fn dispatch(command: crate::cli::Command) -> Result<()> {
             data_dir,
         } => run_mcp(project_id, role, bot_id, scope, data_dir),
         crate::cli::Command::Probe { json, skip_version } => run_probe(json, skip_version),
+        crate::cli::Command::Doctor {
+            data_dir,
+            config_dir,
+            skip_version,
+            json,
+        } => doctor::run(data_dir, config_dir, skip_version, json),
         crate::cli::Command::Config {
             command: ConfigCommand::Validate { project_root, json },
         } => run_validate(project_root, json),
@@ -780,6 +1048,37 @@ pub async fn dispatch(command: crate::cli::Command) -> Result<()> {
                 data_dir,
                 json,
             } => run_remote_probe(host_alias, skip_version, config_dir, data_dir, json).await,
+            RemoteCommand::Connect {
+                host_alias,
+                after,
+                config_dir,
+                data_dir,
+                json,
+            } => run_remote_connect(host_alias, after, config_dir, data_dir, json).await,
+            RemoteCommand::Projects {
+                host_alias,
+                config_dir,
+                data_dir,
+                json,
+            } => run_remote_projects(host_alias, config_dir, data_dir, json).await,
+            RemoteCommand::Schedule {
+                host_alias,
+                project_id,
+                coordinator_bot_id,
+                config_dir,
+                data_dir,
+                json,
+            } => {
+                run_remote_schedule(
+                    host_alias,
+                    project_id,
+                    coordinator_bot_id,
+                    config_dir,
+                    data_dir,
+                    json,
+                )
+                .await
+            }
         },
     }
 }

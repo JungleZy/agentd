@@ -20,6 +20,7 @@ pub(crate) struct HostEntry {
     pub(crate) name: String,
     pub(crate) url: String,
     pub(crate) host_id: Option<String>,
+    pub(crate) client_id: Option<String>,
     pub(crate) default_labels: Vec<String>,
     pub(crate) credential_ref: Option<String>,
 }
@@ -216,6 +217,18 @@ fn validate_entry(entry: &HostEntry) -> Result<()> {
             return Err(anyhow!("invalid host id"));
         }
     }
+    if let Some(client_id) = &entry.client_id {
+        if client_id.is_empty()
+            || client_id.len() > 256
+            || client_id.chars().any(char::is_control)
+            || client_id.chars().any(char::is_whitespace)
+        {
+            return Err(anyhow!("invalid client id"));
+        }
+        if client_id.parse::<uuid::Uuid>().is_err() {
+            return Err(anyhow!("invalid client id"));
+        }
+    }
     for label in &entry.default_labels {
         if label.is_empty() || label.len() > 128 || label.chars().any(char::is_control) {
             return Err(anyhow!("invalid default label"));
@@ -356,6 +369,7 @@ fn parse_hosts(text: &str) -> Result<Vec<HostEntry>> {
             "name" => builder.set_string("name", value, line_number)?,
             "url" => builder.set_string("url", value, line_number)?,
             "host_id" => builder.set_string("host_id", value, line_number)?,
+            "client_id" => builder.set_string("client_id", value, line_number)?,
             "credential_ref" => builder.set_string("credential_ref", value, line_number)?,
             "default_label" => builder.set_string("default_label", value, line_number)?,
             "default_labels" | "labels" => builder.set_labels(value, line_number)?,
@@ -392,6 +406,7 @@ struct HostBuilder {
     name: Option<String>,
     url: Option<String>,
     host_id: Option<String>,
+    client_id: Option<String>,
     default_labels: Vec<String>,
     credential_ref: Option<String>,
     seen: HashSet<String>,
@@ -413,6 +428,7 @@ impl HostBuilder {
             "name" => self.name = Some(value),
             "url" => self.url = Some(value),
             "host_id" => self.host_id = Some(value),
+            "client_id" => self.client_id = Some(value),
             "credential_ref" => self.credential_ref = Some(value),
             "default_label" => self.default_labels.push(value),
             _ => unreachable!("validated host string key"),
@@ -438,6 +454,7 @@ impl HostBuilder {
             name,
             url,
             host_id: self.host_id,
+            client_id: self.client_id,
             default_labels: self.default_labels,
             credential_ref: self.credential_ref,
         })
@@ -458,6 +475,11 @@ fn serialize_hosts(entries: &[HostEntry]) -> Result<String> {
         if let Some(host_id) = &entry.host_id {
             text.push_str("host_id = ");
             text.push_str(&quote(host_id));
+            text.push('\n');
+        }
+        if let Some(client_id) = &entry.client_id {
+            text.push_str("client_id = ");
+            text.push_str(&quote(client_id));
             text.push('\n');
         }
         if !entry.default_labels.is_empty() {

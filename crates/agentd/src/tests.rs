@@ -1,7 +1,11 @@
 use super::{
     cli::Cli,
-    commands::{pair_create_output, pair_exchange_output, remote_probe_output},
+    commands::{
+        pair_create_output, pair_exchange_output, remote_connect_output, remote_probe_output,
+        remote_projects_output, remote_schedule_output,
+    },
     config_sync,
+    doctor::{build_report, CheckStatus},
     host_config::{HostEntry, HostStore},
     mcp::serve_stdio,
     paths,
@@ -179,6 +183,17 @@ fn cli_parses_commands() {
     ])
     .is_ok());
     assert!(Cli::try_parse_from(["agentd", "probe", "--json"]).is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "doctor",
+        "--data-dir",
+        "/tmp/agentd-state",
+        "--config-dir",
+        "/tmp/agentd-config",
+        "--skip-version",
+        "--json"
+    ])
+    .is_ok());
     assert!(Cli::try_parse_from(["agentd", "config", "validate", ".", "--json"]).is_ok());
     assert!(Cli::try_parse_from([
         "agentd",
@@ -306,6 +321,48 @@ fn cli_parses_commands() {
         "--json"
     ])
     .is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "remote",
+        "connect",
+        "build-host",
+        "--after",
+        "12",
+        "--config-dir",
+        "/tmp/agentd-config",
+        "--data-dir",
+        "/tmp/agentd-state",
+        "--json"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "remote",
+        "projects",
+        "build-host",
+        "--config-dir",
+        "/tmp/agentd-config",
+        "--data-dir",
+        "/tmp/agentd-state",
+        "--json"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "remote",
+        "schedule",
+        "build-host",
+        "--project-id",
+        "00000000-0000-0000-0000-000000000001",
+        "--coordinator-bot-id",
+        "00000000-0000-0000-0000-000000000002",
+        "--config-dir",
+        "/tmp/agentd-config",
+        "--data-dir",
+        "/tmp/agentd-state",
+        "--json"
+    ])
+    .is_ok());
 }
 
 #[tokio::test]
@@ -381,6 +438,224 @@ async fn pair_and_remote_cli_round_trip_persists_secret_and_host_without_leaking
     .unwrap();
     assert_eq!(probe["protocol"], 1);
     assert_eq!(probe["agents"].as_array().unwrap().len(), 5);
+
+    server.abort();
+    fs::remove_dir_all(config_dir).unwrap();
+    fs::remove_dir_all(data_dir).unwrap();
+}
+
+#[test]
+fn doctor_report_checks_local_state_and_agent_inventory() {
+    let data_dir = temp();
+    let config_dir = temp();
+    let report = build_report(Some(data_dir.clone()), Some(config_dir.clone()), true);
+    assert!(report.agents.len() >= 5);
+    assert_eq!(
+        report
+            .checks
+            .iter()
+            .find(|check| check.name == "data_dir")
+            .unwrap()
+            .status,
+        CheckStatus::Ok
+    );
+    assert_eq!(
+        report
+            .checks
+            .iter()
+            .find(|check| check.name == "database")
+            .unwrap()
+            .status,
+        CheckStatus::Ok
+    );
+    assert_eq!(
+        report
+            .checks
+            .iter()
+            .find(|check| check.name == "config_hosts")
+            .unwrap()
+            .status,
+        CheckStatus::Ok
+    );
+    assert_eq!(
+        report
+            .checks
+            .iter()
+            .find(|check| check.name == "secrets")
+            .unwrap()
+            .status,
+        CheckStatus::Ok
+    );
+    let serialized = serde_json::to_string(&report).unwrap();
+    assert!(!serialized.contains("refresh_token"));
+    fs::remove_dir_all(config_dir).unwrap();
+    fs::remove_dir_all(data_dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_report_fails_for_broad_secrets_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let data_dir = temp();
+    let config_dir = temp();
+    SecretStore::new(&data_dir)
+        .set("safe", "TOPSECRET")
+        .unwrap();
+    fs::set_permissions(data_dir.join("secrets"), fs::Permissions::from_mode(0o755)).unwrap();
+    let report = build_report(Some(data_dir.clone()), Some(config_dir.clone()), true);
+    let check = report
+        .checks
+        .iter()
+        .find(|check| check.name == "secrets")
+        .unwrap();
+    assert_eq!(check.status, CheckStatus::Fail);
+    assert!(!serde_json::to_string(&report)
+        .unwrap()
+        .contains("TOPSECRET"));
+    fs::set_permissions(data_dir.join("secrets"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_dir_all(config_dir).unwrap();
+    fs::remove_dir_all(data_dir).unwrap();
+}
+
+#[test]
+fn doctor_report_detects_invalid_hosts_toml() {
+    let data_dir = temp();
+    let config_dir = temp();
+    fs::write(config_dir.join("hosts.toml"), "not valid hosts data\n").unwrap();
+    let report = build_report(Some(data_dir.clone()), Some(config_dir.clone()), true);
+    let check = report
+        .checks
+        .iter()
+        .find(|check| check.name == "config_hosts")
+        .unwrap();
+    assert_eq!(check.status, CheckStatus::Fail);
+    fs::remove_dir_all(config_dir).unwrap();
+    fs::remove_dir_all(data_dir).unwrap();
+}
+
+#[tokio::test]
+async fn remote_connect_projects_and_schedule_round_trip_without_token_output() {
+    let database = Arc::new(Database::open_in_memory().unwrap());
+    let project = database
+        .create_project("remote-project".into(), "/tmp/remote-project".into())
+        .unwrap();
+    let coordinator = database
+        .create_bot(
+            project.id,
+            "coordinator".into(),
+            "coordinator".into(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .unwrap();
+    let worker = database
+        .create_bot(
+            project.id,
+            "worker".into(),
+            "developer".into(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .unwrap();
+    let task = database
+        .create_task(
+            project.id,
+            "remote task".into(),
+            "remote description".into(),
+            Some(worker.id),
+        )
+        .unwrap();
+    database
+        .transition_task(task.id, task.version, agentd_domain::TaskStatus::Ready)
+        .unwrap();
+
+    let app = agentd_server::router(database);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let requested_scopes = vec![
+        "host:read".to_string(),
+        "project:read".to_string(),
+        "task:write".to_string(),
+    ];
+    let created = pair_create_output(
+        "remote-cli",
+        &format!("http://{address}"),
+        requested_scopes.clone(),
+    )
+    .await
+    .unwrap();
+    let invitation = serde_json::to_value(created).unwrap()["invitation"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let config_dir = temp();
+    let data_dir = temp();
+    let exchanged = pair_exchange_output(
+        &invitation,
+        "remote-host".into(),
+        None,
+        requested_scopes,
+        None,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    let exchanged_json = serde_json::to_value(&exchanged).unwrap();
+    let token = SecretStore::new(&data_dir)
+        .read("host-remote-host-token")
+        .unwrap();
+
+    let connected = remote_connect_output(
+        "remote-host",
+        0,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(connected["host_id"], exchanged_json["host_id"]);
+    assert_eq!(connected["event_replay"], "available");
+    assert!(connected["granted_scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|scope| scope == "project:read"));
+
+    let projects = remote_projects_output(
+        "remote-host",
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(projects["projects"].as_array().unwrap().len(), 1);
+    assert_eq!(projects["projects"][0]["bot_count"], 2);
+    assert_eq!(projects["projects"][0]["task_count"], 1);
+
+    let scheduled = remote_schedule_output(
+        "remote-host",
+        project.id,
+        coordinator.id,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(scheduled["dispatched"].as_array().unwrap().len(), 1);
+    assert!(scheduled["blocked"].as_array().unwrap().is_empty());
+    let serialized = serde_json::to_string(&scheduled).unwrap();
+    assert!(!serialized.contains(&token));
 
     server.abort();
     fs::remove_dir_all(config_dir).unwrap();
@@ -616,6 +891,7 @@ fn hosts_store_add_list_remove_and_rejects_duplicates() {
         name: "local".into(),
         url: "https://127.0.0.1:8732".into(),
         host_id: Some("host-1".into()),
+        client_id: None,
         default_labels: vec!["dev".into(), "local".into()],
         credential_ref: Some("local-token".into()),
     };
@@ -638,6 +914,7 @@ fn hosts_store_rejects_invalid_values_and_sensitive_fields() {
             name: "../escape".into(),
             url: "https://example.test".into(),
             host_id: None,
+            client_id: None,
             default_labels: Vec::new(),
             credential_ref: None,
         })
@@ -647,6 +924,7 @@ fn hosts_store_rejects_invalid_values_and_sensitive_fields() {
             name: "ftp".into(),
             url: "ftp://example.test".into(),
             host_id: None,
+            client_id: None,
             default_labels: Vec::new(),
             credential_ref: None,
         })
