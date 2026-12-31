@@ -64,6 +64,21 @@
     done: '已完成',
     failed: '投递失败',
   });
+  // Mention planner receipts are intentionally a small, stable vocabulary.
+  // Keep the code visible in the UI so an operator can correlate it with the
+  // host protocol without exposing provider diagnostics or message content.
+  const DISPATCH_RECEIPT_CODE_LABELS = Object.freeze({
+    accepted: '已接受',
+    unknown_mention: '未知提及',
+    duplicate_target: '重复目标',
+    policy_never: '策略禁止',
+    active_run: '已有活动 Run',
+    dependencies_blocked: '依赖未满足',
+    permission_denied: '无权限',
+    missing_task: '缺少任务',
+    task_creation_denied: '禁止创建任务',
+  });
+  const DISPATCH_RECEIPT_CODES = Object.freeze(Object.keys(DISPATCH_RECEIPT_CODE_LABELS));
   const OPERATION_STATUS_LABELS = Object.freeze({
     pending: '等待执行',
     running: '执行中',
@@ -514,6 +529,245 @@
     return /^[a-z0-9][a-z0-9_.-]{0,96}$/.test(code) ? code : '';
   }
 
+  function safeDeliveryIdentity(value) {
+    const id = safeCollaborationId(value);
+    // IDs in a receipt are opaque identifiers. Reject paths and URI-like
+    // values even when a malformed host response tries to put one here.
+    return id && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$/.test(id) ? id : '';
+  }
+
+  function receiptBoolean(value, fallback = false) {
+    if (typeof value === 'boolean') return value;
+    if (value === 1 || value === '1') return true;
+    if (value === 0 || value === '0') return false;
+    if (typeof value === 'string') {
+      const normalized = value.trim().toLowerCase();
+      if (normalized === 'true' || normalized === 'yes') return true;
+      if (normalized === 'false' || normalized === 'no') return false;
+    }
+    return fallback;
+  }
+
+  function dispatchReceiptCode(value, fallback = '') {
+    const code = safeCollaborationCode(value);
+    return DISPATCH_RECEIPT_CODE_LABELS[code] ? code : fallback;
+  }
+
+  function formatDispatchReceiptCode(code) {
+    const normalized = dispatchReceiptCode(code, '');
+    return normalized ? `${normalized} · ${DISPATCH_RECEIPT_CODE_LABELS[normalized]}` : '未知回执';
+  }
+
+  function formatRequestIdSummary(value) {
+    const id = safeDeliveryIdentity(value);
+    if (!id) return '';
+    // A bounded suffix is enough to correlate retries while avoiding a large
+    // opaque value taking over a compact card.
+    return `request_id …${id.slice(-8)}`;
+  }
+
+  function normalizeDispatchReceipt(raw = {}, context = {}) {
+    const source = raw?.receipt && typeof raw.receipt === 'object' ? raw.receipt : raw;
+    const delivery = source?.delivery && typeof source.delivery === 'object' ? source.delivery : {};
+    const projectId = safeDeliveryIdentity(
+      source?.project_id || source?.projectId || delivery.project_id || delivery.projectId || context?.projectId,
+    );
+    const messageId = safeDeliveryIdentity(
+      source?.message_id || source?.messageId || delivery.message_id || delivery.messageId || context?.messageId,
+    );
+    const deliveryId = safeDeliveryIdentity(
+      source?.delivery_id || source?.deliveryId || delivery.id || context?.deliveryId,
+    );
+    const rawCode = dispatchReceiptCode(
+      source?.code || source?.receipt_code || source?.receiptCode || source?.reason,
+      '',
+    );
+    const requestId = safeDeliveryIdentity(
+      source?.request_id || source?.requestId || delivery.request_id || delivery.requestId
+        || (rawCode === 'unknown_mention' ? '' : context?.requestId),
+    );
+    const code = dispatchReceiptCode(
+      source?.code || source?.receipt_code || source?.receiptCode || source?.reason,
+      String(delivery?.status || '').toLowerCase() === 'accepted' ? 'accepted' : '',
+    );
+    const ordinalValue = Number(source?.ordinal ?? context?.ordinal);
+    const ordinal = Number.isFinite(ordinalValue) ? Math.max(0, Math.floor(ordinalValue)) : null;
+    const botId = safeDeliveryIdentity(source?.bot_id || source?.botId || delivery.bot_id || delivery.botId);
+    const taskId = safeDeliveryIdentity(source?.task_id || source?.taskId || delivery.task_id || delivery.taskId);
+    const status = normalizeCollaborationStatus(
+      source?.status || delivery?.status,
+      MESSAGE_DELIVERY_STATUS_LABELS,
+      'unknown',
+    );
+    const receiptKey = safeDeliveryIdentity(source?.receipt_id || source?.receiptId)
+      || `${messageId || projectId || 'receipt'}:${ordinal === null ? 'x' : ordinal}:${deliveryId || requestId || code || 'unknown'}`;
+    return {
+      id: receiptKey,
+      receiptKey,
+      ordinal,
+      projectId,
+      messageId,
+      deliveryId,
+      requestId,
+      botId,
+      taskId,
+      action: safeCollaborationCode(source?.action || source?.dispatch_action || source?.dispatchAction),
+      code: code || 'unknown',
+      codeLabel: formatDispatchReceiptCode(code),
+      persisted: receiptBoolean(source?.persisted, Boolean(deliveryId)),
+      reused: receiptBoolean(source?.reused),
+      status,
+      attempt: safeCollaborationNumber(source?.attempt ?? delivery?.attempt, 0),
+      version: safeCollaborationNumber(source?.version ?? delivery?.version, 0),
+      sequence: safeCollaborationNumber(source?.sequence ?? context?.sequence, 0),
+      occurredAt: eventOccurredAt(source) || String(source?.updated_at || source?.updatedAt || delivery?.updated_at || '').slice(0, 80),
+    };
+  }
+
+  function normalizeDispatchReceipts(response = {}, context = {}) {
+    const source = Array.isArray(response)
+      ? response
+      : Array.isArray(response?.receipts)
+        ? response.receipts
+        : Array.isArray(response?.dispatch_receipts)
+          ? response.dispatch_receipts
+          : Array.isArray(response?.delivery_receipts)
+            ? response.delivery_receipts
+            : Array.isArray(response?.targets)
+              ? response.targets
+              : response?.receipt && typeof response.receipt === 'object'
+                ? [response.receipt]
+                : response?.delivery && typeof response.delivery === 'object'
+                  ? [response.delivery]
+                  : [];
+    return source.map((receipt, index) => normalizeDispatchReceipt(receipt, { ...context, ordinal: index }));
+  }
+
+  function formatDispatchReceiptSummary(receipt = {}) {
+    const normalized = normalizeDispatchReceipt(receipt);
+    const parts = [formatDispatchReceiptCode(normalized.code)];
+    parts.push(normalized.persisted ? 'persisted' : '未持久化');
+    if (normalized.reused) parts.push('reused');
+    const requestSummary = formatRequestIdSummary(normalized.requestId);
+    if (requestSummary) parts.push(requestSummary);
+    return parts.join(' · ');
+  }
+
+  function mergeDeliveryReceipt(current, incoming) {
+    if (!current) return incoming;
+    const currentVersion = safeCollaborationNumber(current.version, 0);
+    const incomingVersion = safeCollaborationNumber(incoming.version, 0);
+    const currentSequence = safeCollaborationNumber(current.sequence, 0);
+    const incomingSequence = safeCollaborationNumber(incoming.sequence, 0);
+    if (incomingVersion < currentVersion || (incomingVersion === currentVersion && incomingSequence < currentSequence)) {
+      return current;
+    }
+    return {
+      ...current,
+      ...incoming,
+      projectId: incoming.projectId || current.projectId,
+      messageId: incoming.messageId || current.messageId,
+      deliveryId: incoming.deliveryId || current.deliveryId,
+      requestId: incoming.requestId || current.requestId,
+      botId: incoming.botId || current.botId,
+      taskId: incoming.taskId || current.taskId,
+      code: incoming.code && incoming.code !== 'unknown' ? incoming.code : current.code,
+      codeLabel: incoming.code && incoming.code !== 'unknown' ? incoming.codeLabel : current.codeLabel,
+      persisted: incoming.persisted || current.persisted,
+      reused: incoming.reused || current.reused,
+    };
+  }
+
+  function mergeCollaborationDeliveries(previous = {}, deliveries = [], receipts = []) {
+    const next = copyCollaborationState(previous);
+    const rows = Array.isArray(deliveries) ? deliveries : [];
+    const incomingReceipts = Array.isArray(receipts) ? receipts : [];
+    const explicitByDelivery = new Map();
+    incomingReceipts.forEach((raw, index) => {
+      const normalized = normalizeDispatchReceipt(raw, { ordinal: index });
+      if (!normalized.projectId && !normalized.messageId && !normalized.deliveryId && !normalized.requestId) return;
+      const current = next.deliveryReceipts[normalized.receiptKey];
+      next.deliveryReceipts[normalized.receiptKey] = mergeDeliveryReceipt(current, normalized);
+      if (normalized.deliveryId) explicitByDelivery.set(normalized.deliveryId, normalized);
+    });
+    rows.forEach((raw, index) => {
+      const source = raw?.delivery && typeof raw.delivery === 'object' ? raw.delivery : raw;
+      const deliveryId = safeDeliveryIdentity(source?.id || source?.delivery_id || source?.deliveryId);
+      if (!deliveryId) return;
+      const prior = next.deliveries[deliveryId];
+      const normalized = normalizeDispatchReceipt({
+        ...source,
+        delivery_id: deliveryId,
+        persisted: source?.persisted ?? true,
+        code: source?.code || source?.receipt_code || explicitByDelivery.get(deliveryId)?.code
+          || (String(source?.status || '').toLowerCase() === 'accepted' ? 'accepted' : ''),
+        reused: source?.reused ?? explicitByDelivery.get(deliveryId)?.reused,
+      }, { ordinal: index });
+      const current = prior && prior.version > normalized.version ? prior : null;
+      next.deliveries[deliveryId] = {
+        ...(current || prior || {}),
+        id: deliveryId,
+        deliveryId,
+        projectId: normalized.projectId,
+        messageId: normalized.messageId,
+        taskId: normalized.taskId,
+        botId: normalized.botId,
+        runId: safeDeliveryIdentity(source?.run_id || source?.runId || prior?.runId),
+        requestId: normalized.requestId,
+        status: normalized.status,
+        attempt: normalized.attempt,
+        version: normalized.version,
+        sequence: normalized.sequence,
+        occurredAt: normalized.occurredAt,
+        code: normalized.code,
+        persisted: normalized.persisted,
+        reused: normalized.reused,
+      };
+      const receiptKey = explicitByDelivery.get(deliveryId)?.receiptKey || normalized.receiptKey;
+      const priorReceipts = Object.entries(next.deliveryReceipts)
+        .filter(([, receipt]) => receipt?.deliveryId === deliveryId);
+      const priorReceipt = next.deliveryReceipts[receiptKey] || priorReceipts[0]?.[1];
+      const receipt = mergeDeliveryReceipt(priorReceipt, {
+        ...normalized,
+        receiptKey,
+        id: receiptKey,
+        deliveryId,
+      });
+      if (priorReceipt && priorReceipt.code && priorReceipt.code !== 'unknown'
+        && !source?.code && !source?.receipt_code && !source?.receiptCode) {
+        receipt.code = priorReceipt.code;
+        receipt.codeLabel = formatDispatchReceiptCode(receipt.code);
+      }
+      priorReceipts.forEach(([priorKey]) => {
+        if (priorKey !== receiptKey) delete next.deliveryReceipts[priorKey];
+      });
+      next.deliveryReceipts[receiptKey] = receipt;
+    });
+    // A duplicate message target is a receipt-level outcome. Preserve the
+    // first identity and mark subsequent rows as reused without creating a
+    // second delivery card identity.
+    const targets = new Map();
+    Object.values(next.deliveries).sort((left, right) => (
+      String(left?.occurredAt || '').localeCompare(String(right?.occurredAt || ''))
+        || String(left?.id || '').localeCompare(String(right?.id || ''))
+    )).forEach((delivery) => {
+      const key = `${delivery.messageId || ''}:${delivery.botId || ''}:${delivery.taskId || ''}`;
+      if (!delivery.messageId || !delivery.botId || targets.has(key)) {
+        if (!delivery.messageId || !delivery.botId) return;
+        const first = targets.get(key);
+        Object.values(next.deliveryReceipts).forEach((receipt) => {
+          if (receipt.deliveryId !== delivery.id) return;
+          if (first && receipt.code === 'accepted') receipt.code = 'duplicate_target';
+          receipt.codeLabel = formatDispatchReceiptCode(receipt.code);
+          receipt.reused = true;
+        });
+        return;
+      }
+      targets.set(key, delivery);
+    });
+    return next;
+  }
+
   function safeCollaborationNumber(value, fallback = 0) {
     const number = Number(value);
     return Number.isFinite(number) ? Math.max(0, Math.floor(number)) : fallback;
@@ -840,6 +1094,7 @@
   function emptyCollaborationState() {
     return {
       deliveries: {},
+      deliveryReceipts: {},
       decisions: {},
       operations: {},
       taskDeliveries: {},
@@ -853,6 +1108,7 @@
     const source = previous && typeof previous === 'object' ? previous : {};
     return {
       deliveries: { ...(source.deliveries || {}) },
+      deliveryReceipts: { ...(source.deliveryReceipts || {}) },
       decisions: { ...(source.decisions || {}) },
       operations: { ...(source.operations || {}) },
       taskDeliveries: { ...(source.taskDeliveries || {}) },
@@ -939,21 +1195,45 @@
       const prior = next.deliveries[entityId];
       if (!isNewerProjectionEvent(event, prior)) return next;
       const status = normalizeCollaborationStatus(eventStatus(event, prior?.status), MESSAGE_DELIVERY_STATUS_LABELS, prior?.status || 'unknown');
+      const receipt = normalizeDispatchReceipt({
+        ...payload,
+        delivery_id: entityId,
+        status,
+        sequence,
+        persisted: payload.persisted ?? true,
+      }, { sequence });
       next.deliveries[entityId] = {
         ...(prior || {}),
         id: entityId,
         deliveryId: entityId,
         projectId: safeCollaborationId(payload.project_id || prior?.projectId),
+        messageId: safeCollaborationId(payload.message_id || prior?.messageId),
         taskId: safeCollaborationId(payload.task_id || prior?.taskId),
         runId: safeCollaborationId(payload.run_id || prior?.runId),
         botId: safeCollaborationId(payload.bot_id || prior?.botId),
         requestId: safeCollaborationId(payload.request_id || prior?.requestId),
         status,
+        code: receipt.code,
+        persisted: receipt.persisted,
+        reused: receipt.reused,
         attempt: safeCollaborationNumber(payload.attempt, prior?.attempt || 0),
         version: eventVersion(event, prior?.version || 0),
         sequence,
         occurredAt,
       };
+      const receiptKey = receipt.receiptKey || `delivery:${entityId}`;
+      next.deliveryReceipts[receiptKey] = mergeDeliveryReceipt(next.deliveryReceipts[receiptKey], {
+        ...receipt,
+        id: receiptKey,
+        receiptKey,
+        deliveryId: entityId,
+        projectId: next.deliveries[entityId].projectId,
+        messageId: next.deliveries[entityId].messageId,
+        taskId: next.deliveries[entityId].taskId,
+        botId: next.deliveries[entityId].botId,
+        requestId: next.deliveries[entityId].requestId,
+        version: next.deliveries[entityId].version,
+      });
       return next;
     }
     if (entityKind === 'human_decision' || name.startsWith('human_decision.')) {
@@ -1007,7 +1287,7 @@
     return next;
   }
 
-  function seedCollaborationState(events = [], tasks = []) {
+  function seedCollaborationState(events = [], tasks = [], deliveries = [], receipts = []) {
     let state = emptyCollaborationState();
     const snapshotTasks = Array.isArray(tasks) ? tasks : [];
     snapshotTasks.forEach((task) => {
@@ -1052,6 +1332,9 @@
       delete current.snapshotVersion;
       delete current.snapshotStatus;
     });
+    if (Array.isArray(deliveries) || Array.isArray(receipts)) {
+      state = mergeCollaborationDeliveries(state, deliveries, receipts);
+    }
     return state;
   }
 
@@ -1091,9 +1374,21 @@
         transitions: Array.isArray(delivery.transitions) ? delivery.transitions.slice() : [],
       });
     });
+    const receipts = Object.values(collaboration?.deliveryReceipts || {});
+    const receiptsByDelivery = new Map();
+    receipts.forEach((receipt) => {
+      if (receipt?.deliveryId) receiptsByDelivery.set(String(receipt.deliveryId), receipt);
+    });
+    const consumedReceiptKeys = new Set();
     Object.values(collaboration?.deliveries || {}).forEach((delivery) => {
+      // Lifecycle events intentionally omit project references. Do not render
+      // an unscoped event inside a selected project until the scoped delivery
+      // read supplies its project ID.
+      if (projectId && !delivery?.projectId) return;
       if (projectId && delivery?.projectId && String(delivery.projectId) !== String(projectId)) return;
       if (projectId && delivery?.taskId && !taskIds.has(String(delivery.taskId))) return;
+      const receipt = receiptsByDelivery.get(String(delivery?.id || delivery?.deliveryId || ''));
+      if (receipt?.receiptKey) consumedReceiptKeys.add(receipt.receiptKey);
       cards.push({
         type: 'message_delivery',
         id: `delivery:${delivery.id}`,
@@ -1105,6 +1400,46 @@
         attempt: delivery.attempt || 0,
         sequence: delivery.sequence || 0,
         version: delivery.version || 0,
+        messageId: String(delivery.messageId || ''),
+        botId: String(delivery.botId || ''),
+        requestId: String(receipt?.requestId || delivery.requestId || ''),
+        requestIdSummary: formatRequestIdSummary(receipt?.requestId || delivery.requestId),
+        receiptKey: receipt?.receiptKey || `delivery:${delivery.id}`,
+        receiptCode: receipt?.code || delivery.code || '',
+        code: receipt?.code || delivery.code || '',
+        receiptCodeLabel: formatDispatchReceiptCode(receipt?.code || delivery.code),
+        persisted: receipt?.persisted ?? delivery.persisted ?? true,
+        reused: receipt?.reused ?? delivery.reused ?? false,
+        receiptSummary: receipt ? formatDispatchReceiptSummary(receipt) : '',
+      });
+    });
+    receipts.forEach((receipt) => {
+      if (consumedReceiptKeys.has(receipt.receiptKey)) return;
+      if (projectId && !receipt?.projectId) return;
+      if (projectId && receipt?.projectId && String(receipt.projectId) !== String(projectId)) return;
+      if (projectId && receipt?.taskId && !taskIds.has(String(receipt.taskId))) return;
+      cards.push({
+        type: 'delivery_receipt',
+        id: `receipt:${receipt.receiptKey}`,
+        receiptKey: String(receipt.receiptKey || receipt.id || ''),
+        deliveryId: String(receipt.deliveryId || ''),
+        messageId: String(receipt.messageId || ''),
+        botId: String(receipt.botId || ''),
+        taskId: String(receipt.taskId || ''),
+        title: receipt.taskId ? (taskNames[receipt.taskId] || receipt.taskId) : '提及投递回执',
+        status: receipt.code || receipt.status || 'unknown',
+        statusLabel: receipt.codeLabel || formatDispatchReceiptCode(receipt.code),
+        receiptCode: receipt.code || 'unknown',
+        code: receipt.code || 'unknown',
+        receiptCodeLabel: receipt.codeLabel || formatDispatchReceiptCode(receipt.code),
+        requestId: String(receipt.requestId || ''),
+        requestIdSummary: formatRequestIdSummary(receipt.requestId),
+        persisted: Boolean(receipt.persisted),
+        reused: Boolean(receipt.reused),
+        attempt: receipt.attempt || 0,
+        version: receipt.version || 0,
+        sequence: receipt.sequence || 0,
+        receiptSummary: formatDispatchReceiptSummary(receipt),
       });
     });
     Object.values(collaboration?.decisions || {}).forEach((decision) => {
@@ -1148,6 +1483,41 @@
   }
 
   const selectCollaborationCards = buildCollaborationCards;
+
+  function buildDeliveryRetryRequest(receipt = {}, projectId = '', delivery = null) {
+    const normalized = normalizeDispatchReceipt(receipt, { projectId });
+    const project = safeDeliveryIdentity(projectId || normalized.projectId);
+    const requestId = safeDeliveryIdentity(normalized.requestId || delivery?.requestId);
+    const deliveryId = safeDeliveryIdentity(normalized.deliveryId || delivery?.deliveryId || delivery?.id);
+    if (!project || !requestId) return null;
+    const status = String(delivery?.status || normalized.status || '').trim().toLowerCase();
+    if (deliveryId && status === 'failed') {
+      return {
+        method: 'POST',
+        path: `/deliveries/${encodeURIComponent(deliveryId)}/transition`,
+        body: {
+          request_id: requestId,
+          expected_version: safeCollaborationNumber(delivery?.version ?? normalized.version, 0),
+          status: 'running',
+          actor_role: 'authorized_user',
+        },
+        requestId,
+      };
+    }
+    if (!normalized.messageId || !normalized.botId) return null;
+    return {
+      method: 'POST',
+      path: `/projects/${encodeURIComponent(project)}/deliveries`,
+      body: {
+        request_id: requestId,
+        message_id: normalized.messageId,
+        bot_id: normalized.botId,
+        ...(normalized.taskId ? { task_id: normalized.taskId } : {}),
+        actor_role: 'authorized_user',
+      },
+      requestId,
+    };
+  }
 
   function buildRetryRequest(intent = {}, requestId = '') {
     const source = intent && typeof intent === 'object' ? intent : {};
@@ -1305,6 +1675,13 @@
       projectMessagesLoading: false,
       projectMessagesError: '',
       projectMessagesRequest: nonNegativeInteger(previous.projectMessagesRequest) + 1,
+      projectDeliveries: [],
+      projectDeliveriesHostId: null,
+      projectDeliveriesProjectId: null,
+      projectDeliveriesLoading: false,
+      projectDeliveriesError: '',
+      projectDeliveriesRequest: nonNegativeInteger(previous.projectDeliveriesRequest) + 1,
+      deliveryRetryPending: {},
       collaborationState: emptyCollaborationState(),
       decisionRecords: [],
       decisionHostId: null,
@@ -1614,6 +1991,8 @@
     MERGE_DECISION_LABELS,
     ADAPTER_DEFINITIONS,
     ADAPTER_STATUS_LABELS,
+    DISPATCH_RECEIPT_CODE_LABELS,
+    DISPATCH_RECEIPT_CODES,
     buildMessageQuery,
     applyMessagePage,
     unreadLabel,
@@ -1651,6 +2030,12 @@
     formatDeliveryStatus,
     formatHumanDecisionStatus,
     formatMessageDeliveryStatus,
+    formatDispatchReceiptCode,
+    formatRequestIdSummary,
+    formatDispatchReceiptSummary,
+    normalizeDispatchReceipt,
+    normalizeDispatchReceipts,
+    mergeCollaborationDeliveries,
     formatOperationStatus,
     redactSensitiveText,
     sanitizeDecisionText,
@@ -1679,6 +2064,7 @@
     mergeCollaborationEvents,
     buildCollaborationCards,
     selectCollaborationCards,
+    buildDeliveryRetryRequest,
     buildRetryRequest,
     buildSafeRetryRequest,
     formatScheduleResultSummary,
