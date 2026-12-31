@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use portable_pty::{
     native_pty_system, Child as PtyChild, ChildKiller, CommandBuilder, MasterPty, PtySize,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
     io::{Read, Write},
@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex as StdMutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use thiserror::Error;
 use tokio::{
@@ -31,13 +31,15 @@ mod types;
 
 pub(crate) use lifecycle::*;
 pub use manager::ProcessManager;
+#[allow(unused_imports)]
 pub(crate) use types::{
     Completion, ManagedProcess, OutputRedactor, ProcessInput, ProcessStopper, WaitableChild,
     OUTPUT_DRAIN_TIMEOUT, OUTPUT_LIMIT_BYTES, STOP_TIMEOUT,
 };
 pub use types::{
-    OutputChunk, OutputStream, ProcessError, ProcessEvent, ProcessId, ProcessSnapshot,
-    ProcessStatus, ProcessTreeIdentity, TerminalAttachment, TerminalSize,
+    ExecutionGuards, GuardTrigger, OutputChunk, OutputStream, ProcessError, ProcessEvent,
+    ProcessId, ProcessSnapshot, ProcessStatus, ProcessTreeIdentity, TerminalAttachment,
+    TerminalSize,
 };
 
 #[cfg(test)]

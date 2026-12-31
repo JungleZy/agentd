@@ -711,6 +711,326 @@ async fn spawn_pty_with_env_injects_values_into_pty_processes() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn output_guard_stops_a_pty_and_keeps_diagnostics_safe() {
+    let manager = ProcessManager::default();
+    let process_id = manager
+        .spawn_pty_with_guards(
+            None,
+            "sh",
+            &["-c".to_string(), "yes pty-guard".to_string()],
+            ".",
+            TerminalSize::default(),
+            ExecutionGuards::default().with_max_output_bytes(1024),
+        )
+        .await
+        .expect("PTY process starts");
+    assert_eq!(
+        timeout(Duration::from_secs(3), manager.wait(process_id))
+            .await
+            .expect("PTY guard exits")
+            .expect("PTY status reads"),
+        ProcessStatus::Stopped
+    );
+    let snapshot = manager
+        .inspect(process_id)
+        .await
+        .expect("PTY snapshot reads");
+    assert_eq!(snapshot.guard_triggered, Some(GuardTrigger::OutputLimit));
+    assert!(!format!("{snapshot:?}").contains("pty-guard"));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn output_guard_stops_a_pty_and_keeps_diagnostics_safe() {
+    let manager = ProcessManager::default();
+    let process_id = manager
+        .spawn_pty_with_guards(
+            None,
+            "cmd.exe",
+            &[
+                "/C".to_string(),
+                "for /L %i in (1,1,2147483647) do @echo pty-guard".to_string(),
+            ],
+            ".",
+            TerminalSize::default(),
+            ExecutionGuards::default().with_max_output_bytes(1024),
+        )
+        .await
+        .expect("PTY process starts");
+    assert_eq!(
+        timeout(Duration::from_secs(3), manager.wait(process_id))
+            .await
+            .expect("PTY guard exits")
+            .expect("PTY status reads"),
+        ProcessStatus::Stopped
+    );
+    let snapshot = manager
+        .inspect(process_id)
+        .await
+        .expect("PTY snapshot reads");
+    assert_eq!(snapshot.guard_triggered, Some(GuardTrigger::OutputLimit));
+    assert!(!format!("{snapshot:?}").contains("pty-guard"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn output_guard_stops_a_pipe_without_unbounded_retention() {
+    let manager = ProcessManager::default();
+    let guards = ExecutionGuards::default().with_max_output_bytes(1024);
+    let process_id = manager
+        .spawn_with_guards(
+            None,
+            "sh",
+            &["-c".to_string(), "yes guard".to_string()],
+            ".",
+            guards,
+        )
+        .await
+        .expect("process starts");
+    let status = timeout(Duration::from_secs(3), manager.wait(process_id))
+        .await
+        .expect("guarded process exits")
+        .expect("status reads");
+    assert_eq!(status, ProcessStatus::Stopped);
+    let snapshot = manager.inspect(process_id).await.expect("snapshot reads");
+    assert_eq!(snapshot.guard_triggered, Some(GuardTrigger::OutputLimit));
+    assert!(snapshot.total_output_bytes >= 1024);
+    assert!(snapshot.buffered_bytes <= 256 * 1024);
+    assert!(!format!("{snapshot:?}").contains("yes guard"));
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn zero_output_guard_stops_on_the_first_non_empty_chunk() {
+    let manager = ProcessManager::default();
+    #[cfg(unix)]
+    let process_id = manager
+        .spawn_with_guards(
+            None,
+            "sh",
+            &["-c".to_string(), "yes zero-guard".to_string()],
+            ".",
+            ExecutionGuards::default().with_max_output_bytes(0),
+        )
+        .await
+        .expect("process starts");
+    #[cfg(windows)]
+    let process_id = manager
+        .spawn_with_guards(
+            None,
+            "cmd.exe",
+            &[
+                "/C".to_string(),
+                "for /L %i in (1,1,2147483647) do @echo zero-guard".to_string(),
+            ],
+            ".",
+            ExecutionGuards::default().with_max_output_bytes(0),
+        )
+        .await
+        .expect("process starts");
+    assert_eq!(
+        timeout(Duration::from_secs(3), manager.wait(process_id))
+            .await
+            .expect("guarded process exits")
+            .expect("status reads"),
+        ProcessStatus::Stopped
+    );
+    let snapshot = manager.inspect(process_id).await.expect("snapshot reads");
+    assert_eq!(snapshot.guard_triggered, Some(GuardTrigger::OutputLimit));
+    assert!(snapshot.total_output_bytes > 0);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn output_guard_stops_a_pipe_without_unbounded_retention() {
+    let manager = ProcessManager::default();
+    let guards = ExecutionGuards::default().with_max_output_bytes(1024);
+    let process_id = manager
+        .spawn_with_guards(
+            None,
+            "cmd.exe",
+            &[
+                "/C".to_string(),
+                "for /L %i in (1,1,2147483647) do @echo guard".to_string(),
+            ],
+            ".",
+            guards,
+        )
+        .await
+        .expect("process starts");
+    let status = timeout(Duration::from_secs(3), manager.wait(process_id))
+        .await
+        .expect("guarded process exits")
+        .expect("status reads");
+    assert_eq!(status, ProcessStatus::Stopped);
+    let snapshot = manager.inspect(process_id).await.expect("snapshot reads");
+    assert_eq!(snapshot.guard_triggered, Some(GuardTrigger::OutputLimit));
+    assert!(snapshot.total_output_bytes >= 1024);
+    assert!(snapshot.buffered_bytes <= 256 * 1024);
+    assert!(!format!("{snapshot:?}").contains("2147483647"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn idle_and_total_guards_stop_processes_with_safe_reasons() {
+    let manager = ProcessManager::default();
+    let idle_id = manager
+        .spawn_with_guards(
+            None,
+            "sh",
+            &["-c".to_string(), "sleep 30".to_string()],
+            ".",
+            ExecutionGuards::default().with_idle_timeout(Duration::from_millis(40)),
+        )
+        .await
+        .expect("idle process starts");
+    assert_eq!(
+        manager.wait(idle_id).await.expect("idle status"),
+        ProcessStatus::Stopped
+    );
+    assert_eq!(
+        manager
+            .inspect(idle_id)
+            .await
+            .expect("idle snapshot")
+            .guard_triggered,
+        Some(GuardTrigger::IdleTimeout)
+    );
+
+    let total_id = manager
+        .spawn_with_guards(
+            None,
+            "sh",
+            &[
+                "-c".to_string(),
+                "while :; do printf x; sleep 0.01; done".to_string(),
+            ],
+            ".",
+            ExecutionGuards::default()
+                .with_idle_timeout(Duration::from_secs(1))
+                .with_total_wait_timeout(Duration::from_millis(80)),
+        )
+        .await
+        .expect("total process starts");
+    assert_eq!(
+        manager.wait(total_id).await.expect("total status"),
+        ProcessStatus::Stopped
+    );
+    assert_eq!(
+        manager
+            .inspect(total_id)
+            .await
+            .expect("total snapshot")
+            .guard_triggered,
+        Some(GuardTrigger::TotalWaitTimeout)
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn idle_guard_stops_a_quiet_pipe() {
+    let manager = ProcessManager::default();
+    let process_id = manager
+        .spawn_with_guards(
+            None,
+            "cmd.exe",
+            &["/C".to_string(), "ping 127.0.0.1 -n 30 > NUL".to_string()],
+            ".",
+            ExecutionGuards::default().with_idle_timeout(Duration::from_millis(40)),
+        )
+        .await
+        .expect("idle process starts");
+    assert_eq!(
+        timeout(Duration::from_secs(3), manager.wait(process_id))
+            .await
+            .expect("idle process exits")
+            .expect("idle status"),
+        ProcessStatus::Stopped
+    );
+    assert_eq!(
+        manager
+            .inspect(process_id)
+            .await
+            .expect("idle snapshot")
+            .guard_triggered,
+        Some(GuardTrigger::IdleTimeout)
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn wait_timeout_cancels_only_the_caller_wait() {
+    let manager = ProcessManager::default();
+    #[cfg(unix)]
+    let process_id = manager
+        .spawn(None, "sh", &["-c".to_string(), "sleep 1".to_string()], ".")
+        .await
+        .expect("process starts");
+    #[cfg(windows)]
+    let process_id = manager
+        .spawn(
+            None,
+            "cmd.exe",
+            &["/C".to_string(), "ping 127.0.0.1 -n 30 > NUL".to_string()],
+            ".",
+        )
+        .await
+        .expect("process starts");
+    assert_eq!(
+        manager
+            .wait_timeout(process_id, Duration::from_millis(10))
+            .await
+            .expect("wait timeout reads"),
+        None
+    );
+    manager
+        .stop(process_id)
+        .await
+        .expect("stop remains available");
+    assert_eq!(
+        manager.wait(process_id).await.expect("status reads"),
+        ProcessStatus::Stopped
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn wait_with_cancel_returns_without_stopping_the_process() {
+    let manager = ProcessManager::default();
+    #[cfg(unix)]
+    let process_id = manager
+        .spawn(None, "sh", &["-c".to_string(), "sleep 1".to_string()], ".")
+        .await
+        .expect("process starts");
+    #[cfg(windows)]
+    let process_id = manager
+        .spawn(
+            None,
+            "cmd.exe",
+            &["/C".to_string(), "ping 127.0.0.1 -n 30 > NUL".to_string()],
+            ".",
+        )
+        .await
+        .expect("process starts");
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let wait = {
+        let manager = manager.clone();
+        tokio::spawn(async move { manager.wait_with_cancel(process_id, cancel_rx).await })
+    };
+    cancel_tx.send(true).expect("cancellation sends");
+    assert_eq!(
+        wait.await.expect("wait task joins").expect("wait succeeds"),
+        None
+    );
+    assert_eq!(
+        manager.status(process_id).await.expect("status reads"),
+        ProcessStatus::Running
+    );
+    manager.stop(process_id).await.expect("process stops");
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn redacted_env_values_do_not_enter_process_output() {
     let manager = ProcessManager::default();
     let process_id = manager

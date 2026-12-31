@@ -10,7 +10,7 @@ pub(crate) async fn stop_process(process: &Arc<ManagedProcess>) -> Result<(), Pr
             return Err(error);
         }
     }
-    if timeout(STOP_TIMEOUT, process.child_reaped.wait())
+    if timeout(process.guards.stop_timeout, process.child_reaped.wait())
         .await
         .is_err()
     {
@@ -27,13 +27,13 @@ pub(crate) async fn stop_process(process: &Arc<ManagedProcess>) -> Result<(), Pr
         }
         return Ok(());
     }
-    if timeout(OUTPUT_DRAIN_TIMEOUT, process.finished.wait())
+    if timeout(process.guards.output_drain_timeout, process.finished.wait())
         .await
         .is_err()
     {
         process.close_pty_handles();
         process.abort_readers().await;
-        if timeout(OUTPUT_DRAIN_TIMEOUT, process.finished.wait())
+        if timeout(process.guards.output_drain_timeout, process.finished.wait())
             .await
             .is_err()
         {
@@ -44,6 +44,84 @@ pub(crate) async fn stop_process(process: &Arc<ManagedProcess>) -> Result<(), Pr
         }
     }
     Ok(())
+}
+
+/// Run resource guards independently of the process readers. Keeping the
+/// stop request outside a reader task prevents a reader from waiting on its own
+/// `readers_done` completion while it is reporting a limit breach.
+pub(crate) fn spawn_guard(process: Arc<ManagedProcess>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let has_output_guard = process.guards.effective_max_output_bytes().is_some();
+        let idle_timeout = process.guards.idle_timeout;
+        let total_timeout = process.guards.effective_total_wait_timeout();
+        if !has_output_guard && idle_timeout.is_none() && total_timeout.is_none() {
+            return;
+        }
+
+        let mut signal = process.guard_signal.subscribe();
+        loop {
+            if process.finished.is_done() {
+                return;
+            }
+            let signaled_reason = *signal.borrow();
+            if let Some(reason) = signaled_reason {
+                process.mark_guard_triggered(reason);
+                let _ = stop_process(&process).await;
+                return;
+            }
+
+            let now = Instant::now();
+            let idle_deadline = idle_timeout.and_then(|duration| {
+                process
+                    .activity_at
+                    .lock()
+                    .ok()
+                    .map(|activity| *activity + duration)
+            });
+            let total_deadline = total_timeout.map(|duration| process.started_at + duration);
+            let deadline = match (idle_deadline, total_deadline) {
+                (Some(idle), Some(total)) => Some(idle.min(total)),
+                (Some(idle), None) => Some(idle),
+                (None, Some(total)) => Some(total),
+                (None, None) => None,
+            };
+
+            let Some(deadline) = deadline else {
+                tokio::select! {
+                    _ = process.finished.wait() => return,
+                    changed = signal.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                }
+                continue;
+            };
+            if deadline <= now {
+                let reason = match total_deadline {
+                    Some(total) if total <= now && total <= deadline => {
+                        GuardTrigger::TotalWaitTimeout
+                    }
+                    _ => GuardTrigger::IdleTimeout,
+                };
+                process.mark_guard_triggered(reason);
+                let _ = stop_process(&process).await;
+                return;
+            }
+
+            let activity = process.activity_notify.notified();
+            tokio::select! {
+                _ = process.finished.wait() => return,
+                _ = tokio::time::sleep_until(deadline.into()) => {}
+                _ = activity => {}
+                changed = signal.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    })
 }
 
 pub(crate) async fn request_stop(process: &ManagedProcess) -> Result<(), ProcessError> {
@@ -177,6 +255,8 @@ pub(crate) async fn record_output(process: Arc<ManagedProcess>, chunk: OutputChu
     if process.completion_reported.load(Ordering::Acquire) {
         return;
     }
+    process.note_output_activity();
+    process.account_output(chunk.data.len());
     let Some(chunk) = redact_output_chunk(&process, chunk) else {
         return;
     };
@@ -192,10 +272,14 @@ async fn record_output_raw(process: Arc<ManagedProcess>, chunk: OutputChunk) {
         return;
     }
     let mut chunk = chunk;
-    if chunk.data.len() > OUTPUT_LIMIT_BYTES {
-        let start = chunk.data.len() - OUTPUT_LIMIT_BYTES;
+    let output_limit = process.guards.effective_output_limit_bytes();
+    if chunk.data.len() > output_limit {
+        let start = chunk.data.len() - output_limit;
         chunk.data = chunk.data[start..].to_vec();
         process.output_truncated.store(true, Ordering::Release);
+    }
+    if chunk.data.is_empty() {
+        return;
     }
     let sequence = loop {
         let current = process.next_sequence.load(Ordering::Acquire);
@@ -223,7 +307,7 @@ async fn record_output_raw(process: Arc<ManagedProcess>, chunk: OutputChunk) {
     process.last_sequence.store(sequence, Ordering::Release);
     output.push_back(chunk.clone());
     let mut size: usize = output.iter().map(|item| item.data.len()).sum();
-    while size > OUTPUT_LIMIT_BYTES {
+    while size > output_limit {
         if let Some(oldest) = output.pop_front() {
             size = size.saturating_sub(oldest.data.len());
             process.output_truncated.store(true, Ordering::Release);
@@ -329,6 +413,50 @@ pub(crate) fn spawn_waiter(process: Arc<ManagedProcess>, child: WaitableChild) -
 }
 
 impl ManagedProcess {
+    pub(crate) fn note_output_activity(&self) {
+        if let Ok(mut activity_at) = self.activity_at.lock() {
+            *activity_at = Instant::now();
+        }
+        self.activity_notify.notify_waiters();
+    }
+
+    pub(crate) fn account_output(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let previous = loop {
+            let current = self.total_output_bytes.load(Ordering::Acquire);
+            let next = current.saturating_add(bytes);
+            match self.total_output_bytes.compare_exchange(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break current,
+                Err(_) => continue,
+            }
+        };
+        let Some(limit) = self.guards.effective_max_output_bytes() else {
+            return;
+        };
+        let total = previous.saturating_add(bytes);
+        if (limit == 0 || total >= limit) && self.mark_guard_triggered(GuardTrigger::OutputLimit) {
+            let _ = self.guard_signal.send(Some(GuardTrigger::OutputLimit));
+        }
+    }
+
+    pub(crate) fn mark_guard_triggered(&self, reason: GuardTrigger) -> bool {
+        let Ok(mut triggered) = self.guard_triggered.lock() else {
+            return false;
+        };
+        if triggered.is_some() {
+            return false;
+        }
+        *triggered = Some(reason);
+        true
+    }
+
     pub(crate) fn close_pty_handles(&self) {
         if let ProcessInput::Pty(writer) = &self.input {
             if let Ok(mut writer) = writer.lock() {
@@ -354,6 +482,9 @@ impl ManagedProcess {
         self.close_pty_handles();
         self.abort_readers().await;
         if let Some(task) = self.waiter_task.lock().await.take() {
+            task.abort();
+        }
+        if let Some(task) = self.guard_task.lock().await.take() {
             task.abort();
         }
     }
@@ -383,5 +514,8 @@ impl ManagedProcess {
             }
         }
         self.finished.finish_one();
+        if let Some(task) = self.guard_task.lock().await.take() {
+            task.abort();
+        }
     }
 }

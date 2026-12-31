@@ -746,6 +746,22 @@ POST /api/v1/runs/{run_id}/read
 终端 WebSocket 读取。进程退出后，Host 会先排空输出读取任务，再把退出码映射为 Run 的
 completed、failed 或 cancelled，并写入状态事件。
 
+执行层的 `ExecutionGuards` 是可序列化的 Host 侧配置。缺少新增字段时使用向后兼容的默认值，
+保留输出窗口最多 256 KiB，硬输出上限、空闲超时和总等待超时默认关闭，stop 阶段最多等待 2 秒，
+输出排空阶段最多等待 1 秒。设置硬输出上限后，管道和 PTY 在累计读取的原始输出达到上限时停止
+整个 process tree，值为零时在第一个非空输出 chunk 到达时停止。空闲超时在任一输出流读取到字节时重置，
+即使这些字节随后被 redaction 过滤，
+总等待超时从启动开始计时并停止进程。`ProcessManager::with_guards`、
+`spawn_with_env_redacted_and_guards` 和 `spawn_pty_with_env_redacted_and_guards` 是显式配置入口，
+现有 legacy spawn 方法继续使用上述兼容默认值。这样当前 server 仍可保持旧行为，Host 配置接入时
+应通过这些构造入口提供默认 guard，而不能从客户端或项目 checkout 继承隐式环境。
+
+等待方可以使用 `wait_timeout` 或 `wait_with_cancel` 取消自己的等待而不停止进程。显式 `stop` 和
+`shutdown` 可以重复调用，且不会重复发送终态。`ProcessSnapshot` 只增加字节计数、序列边界、
+生命周期标志和安全的 `guard_triggered` 原因，永远不包含命令、参数、环境、工作目录、stdin、
+原始输出或 secret。pipe 与 PTY 使用相同的 guard 和 drain 生命周期，平台差异只存在于已有的
+Unix process-group 与 Windows process-tree/ConPTY 终止实现。
+
 现阶段 `/start` 接口接收显式 command 和 args，方便验证本地执行链路。`/start-agent` 会根据
 Bot 的 agent_kind 选择 `codex`、`claude`、`opencode`、`agy` 或 Custom command，并把由
 `system_prompt`、`SOUL.md` 和 `MEMORY.md` 组合出的系统上下文以及任务提示通过 PTY stdin 注入。
