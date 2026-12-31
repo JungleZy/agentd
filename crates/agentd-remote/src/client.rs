@@ -11,6 +11,7 @@ use http::Request;
 use reqwest::StatusCode;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
+use std::{collections::HashSet, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, SeekFrom};
 use tokio_tungstenite::connect_async;
 
@@ -1848,7 +1849,11 @@ impl RemoteClient {
         last_event_sequence: i64,
     ) -> Result<EventReplayPage, RemoteError> {
         let value = self.events_page(last_event_sequence).await?;
-        serde_json::from_value(value).map_err(|_| RemoteError::InvalidResponse)
+        let mut page: EventReplayPage =
+            serde_json::from_value(value).map_err(|_| RemoteError::InvalidResponse)?;
+        page.classify_cursor(last_event_sequence);
+        validate_event_replay_page(&page, last_event_sequence)?;
+        Ok(page)
     }
 
     /// Alias for [`Self::event_replay_page`] that makes the replay intent explicit.
@@ -1861,53 +1866,151 @@ impl RemoteClient {
 
     /// Continue an event stream from the caller's last observed sequence.
     ///
-    /// The Host bounds each response page.  This helper follows the last event
-    /// in each page until it reaches the Host's current sequence, while still
-    /// returning a snapshot request when the cursor falls outside the replay
-    /// window.
+    /// The Host bounds each response page. This helper follows each page until
+    /// it reaches the Host sequence observed at the start of the reconnect.
+    /// Duplicate event sequences are discarded and an out-of-order page is
+    /// rejected before it can reach a caller. A snapshot or cursor-ahead page
+    /// is returned as an explicit outcome and is never retried.
     pub async fn reconnect(
         &self,
         last_event_sequence: i64,
     ) -> Result<EventReplayPage, RemoteError> {
-        let mut page = self.event_replay_page(last_event_sequence).await?;
-        if page.snapshot_required || page.events.is_empty() {
-            return Ok(page);
+        self.reconnect_with_backoff(
+            last_event_sequence,
+            Self::DEFAULT_RECONNECT_ATTEMPTS,
+            Self::DEFAULT_RECONNECT_BACKOFF,
+        )
+        .await
+    }
+
+    /// Maximum total HTTP attempts made by [`Self::reconnect_with_backoff`].
+    /// The caller may request fewer attempts, but a large value is clamped so
+    /// a reconnect cannot become an unbounded request loop.
+    pub const MAX_RECONNECT_ATTEMPTS: usize = 8;
+
+    /// Maximum number of event pages followed by one reconnect operation.
+    pub const MAX_RECONNECT_PAGES: usize = 64;
+
+    /// Conservative default for transient network failures.
+    pub const DEFAULT_RECONNECT_ATTEMPTS: usize = 3;
+
+    /// Deterministic default delay before the first retry.
+    pub const DEFAULT_RECONNECT_BACKOFF: Duration = Duration::from_millis(25);
+
+    /// Maximum delay used by the exponential reconnect schedule.
+    pub const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
+
+    /// Calculate a bounded exponential delay without introducing randomness.
+    /// Keeping this logic pure makes retry behavior deterministic in tests and
+    /// gives callers an inspectable backoff schedule.
+    pub fn reconnect_backoff(initial: Duration, retry_index: usize) -> Duration {
+        let initial = initial.min(Self::MAX_RECONNECT_BACKOFF);
+        if initial.is_zero() {
+            return Duration::ZERO;
+        }
+        let multiplier = 1u128 << retry_index.min(16);
+        let millis = initial.as_millis().saturating_mul(multiplier);
+        let bounded = millis.min(Self::MAX_RECONNECT_BACKOFF.as_millis());
+        Duration::from_millis(bounded as u64)
+    }
+
+    /// Reconnect with a bounded retry schedule. Only transport and explicitly
+    /// transient HTTP failures are retried. Authentication and authorization
+    /// failures return immediately so a revoked or expired token is never
+    /// hammered with blind retries.
+    ///
+    /// `max_attempts` counts the initial request. Values above
+    /// [`Self::MAX_RECONNECT_ATTEMPTS`] are clamped.
+    pub async fn reconnect_with_backoff(
+        &self,
+        last_event_sequence: i64,
+        max_attempts: usize,
+        initial_backoff: Duration,
+    ) -> Result<EventReplayPage, RemoteError> {
+        validate_after(last_event_sequence)?;
+        if max_attempts == 0 {
+            return Err(RemoteError::InvalidReconnectAttempts);
+        }
+        let attempts = max_attempts.min(Self::MAX_RECONNECT_ATTEMPTS);
+        for attempt in 0..attempts {
+            match self.reconnect_once(last_event_sequence).await {
+                Ok(page) => return Ok(page),
+                Err(error) if attempt + 1 < attempts && error.is_retryable_reconnect_error() => {
+                    let delay = Self::reconnect_backoff(initial_backoff, attempt);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(RemoteError::InvalidReconnectAttempts)
+    }
+
+    async fn reconnect_once(
+        &self,
+        last_event_sequence: i64,
+    ) -> Result<EventReplayPage, RemoteError> {
+        let first_page = self.event_replay_page(last_event_sequence).await?;
+        if first_page.snapshot_required
+            || first_page.reason.is_snapshot_required()
+            || first_page.events.is_empty()
+        {
+            return Ok(first_page);
         }
 
-        let mut cursor = page
-            .events
-            .last()
-            .and_then(|event| event.get("sequence"))
-            .and_then(Value::as_i64)
-            .ok_or(RemoteError::InvalidResponse)?;
-        if cursor > page.last_event_seq {
+        let mut result = first_page.clone();
+        let first_events = first_page.events.clone();
+        result.events.clear();
+        let mut seen = HashSet::new();
+        let mut cursor = last_event_sequence;
+        merge_event_page(&mut result.events, &mut seen, &mut cursor, &first_events)?;
+        let mut target = first_page.last_event_seq;
+        if target > last_event_sequence && cursor == last_event_sequence {
             return Err(RemoteError::InvalidResponse);
         }
-        while cursor < page.last_event_seq {
+        let mut pages = 1usize;
+
+        while cursor < target {
+            if pages >= Self::MAX_RECONNECT_PAGES {
+                return Err(RemoteError::ReconnectPageLimit);
+            }
             let next_page = self.event_replay_page(cursor).await?;
-            if next_page.snapshot_required {
+            if next_page.snapshot_required
+                || next_page.reason.is_snapshot_required()
+                || next_page.reason.is_cursor_ahead()
+            {
                 return Ok(next_page);
             }
-            if next_page.events.is_empty() {
+            let next_target = next_page.last_event_seq;
+            if next_target < target || next_target < cursor {
                 return Err(RemoteError::InvalidResponse);
             }
-            let next_cursor = next_page
-                .events
-                .last()
-                .and_then(|event| event.get("sequence"))
-                .and_then(Value::as_i64)
-                .ok_or(RemoteError::InvalidResponse)?;
-            if next_cursor <= cursor {
+            if next_page.events.is_empty() && next_target > cursor {
                 return Err(RemoteError::InvalidResponse);
             }
-            page.events.extend(next_page.events);
-            page.oldest_event_seq = next_page.oldest_event_seq;
-            page.last_event_seq = next_page.last_event_seq;
-            page.extra.extend(next_page.extra);
-            page.reason = next_page.reason;
-            cursor = next_cursor;
+            let next_events = next_page.events.clone();
+            let previous_cursor = cursor;
+            merge_event_page(&mut result.events, &mut seen, &mut cursor, &next_events)?;
+            if cursor == previous_cursor && next_target > previous_cursor {
+                return Err(RemoteError::InvalidResponse);
+            }
+            result.oldest_event_seq = next_page.oldest_event_seq;
+            result.extra.extend(next_page.extra);
+            target = next_target;
+            pages += 1;
         }
-        Ok(page)
+
+        result.snapshot_required = false;
+        result.last_event_seq = target;
+        result.reason = if result.events.is_empty() {
+            EventReplayReason::Empty
+        } else if matches!(&result.reason, EventReplayReason::Unknown(_)) {
+            result.reason.clone()
+        } else {
+            EventReplayReason::Available
+        };
+        Ok(result)
     }
 
     pub async fn snapshot(&self) -> Result<Value, RemoteError> {
@@ -2901,6 +3004,78 @@ impl RemoteClient {
         }
         Ok(stream)
     }
+}
+
+fn validate_event_replay_page(page: &EventReplayPage, after: i64) -> Result<(), RemoteError> {
+    if page.oldest_event_seq < 0
+        || page.last_event_seq < 0
+        || page.oldest_event_seq > page.last_event_seq
+    {
+        return Err(RemoteError::InvalidResponse);
+    }
+    if page.snapshot_required {
+        if !page.events.is_empty() {
+            return Err(RemoteError::InvalidResponse);
+        }
+        return Ok(());
+    }
+
+    let mut previous = None;
+    for event in &page.events {
+        let sequence = event
+            .get("sequence")
+            .and_then(Value::as_i64)
+            .ok_or(RemoteError::InvalidResponse)?;
+        if sequence < 0
+            || sequence > page.last_event_seq
+            || (page.oldest_event_seq > 0 && sequence < page.oldest_event_seq)
+        {
+            return Err(RemoteError::InvalidResponse);
+        }
+        if previous.is_some_and(|previous| sequence < previous) {
+            return Err(RemoteError::InvalidResponse);
+        }
+        previous = Some(sequence);
+    }
+    if page.events.is_empty() && after < page.last_event_seq {
+        return Err(RemoteError::InvalidResponse);
+    }
+    Ok(())
+}
+
+fn merge_event_page(
+    events: &mut Vec<Value>,
+    seen: &mut HashSet<i64>,
+    cursor: &mut i64,
+    incoming: &[Value],
+) -> Result<(), RemoteError> {
+    let mut previous = None;
+    for event in incoming {
+        let sequence = event
+            .get("sequence")
+            .and_then(Value::as_i64)
+            .ok_or(RemoteError::InvalidResponse)?;
+        if sequence < 0 {
+            return Err(RemoteError::InvalidResponse);
+        }
+        if previous.is_some_and(|previous| sequence < previous) {
+            return Err(RemoteError::InvalidResponse);
+        }
+        previous = Some(sequence);
+
+        // A sequence at or below the caller's cursor was already consumed.
+        // Silently dropping it makes a retried page idempotent while the
+        // ordering check above still rejects a genuinely out-of-order page.
+        if sequence <= *cursor || !seen.insert(sequence) {
+            continue;
+        }
+        if sequence != (*cursor).saturating_add(1) {
+            return Err(RemoteError::InvalidResponse);
+        }
+        events.push(event.clone());
+        *cursor = sequence;
+    }
+    Ok(())
 }
 
 fn typed_response<T: DeserializeOwned>(value: Value) -> Result<T, RemoteError> {

@@ -660,8 +660,18 @@ HTTP `GET /api/v1/events?after=<seq>` 返回 `events`、`snapshot_required`、
 再使用返回的最新序列重连。远程客户端的 `events_page` 方法继续返回原始 JSON 以保持 Rust API
 兼容，`event_replay_page` 和 `replay_events` 提供带 `events`、序列范围、`snapshot_required` 与
 reason 的类型安全视图。客户端不推断权威状态，缺少 reason 时按事件页内容推导空页或 snapshot，
-并同时接受 `reason` 与 `snapshot_reason` 字段。分页重连会使用每页最后一条事件的 sequence 继续请求，
+并使用 floor 和 ceiling 区分 `cursor_too_old` 与 `cursor_ahead`，同时接受 `reason` 与
+`snapshot_reason` 字段。分页重连会使用每页最后一条事件的 sequence 继续请求，
 直到追上服务端返回的 `last_event_seq`。
+
+RemoteClient 的 `reconnect` 使用有界的三次尝试和确定性的指数退避。调用方可以使用
+`reconnect_with_backoff` 提供更小的尝试上限和初始退避，客户端将总尝试限制在八次，单次退避限制在
+两秒。只有传输失败、408、425、429 和 5xx 响应会进入重试，401 和 403 以及其他 HTTP、协议和
+响应校验错误立即返回。`snapshot_required`、`cursor_too_old` 和 `cursor_ahead` 都是成功收到的
+回放结果，调用方必须按原因选择 snapshot 或重新建立游标，不能把这些结果当作传输失败重试。
+客户端在拼接分页时按 sequence 丢弃已经消费的重复事件，并拒绝同一页中的倒序或缺失序列，避免
+重连把同一个事件交给上层两次。重连达到页数上限时返回有限重连错误，调用方可以使用自己保存的
+最后确认游标重新发起下一次重连。
 
 #### 事件 replay 的 floor、ceiling 和兼容字段
 
