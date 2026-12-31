@@ -1119,3 +1119,12 @@ optimistic version and emit redacted lifecycle events. Attempts increment the ve
 Human decisions persist pending, answered, expired, and cancelled states. Creation is
 idempotent by caller request ID. Answers, cancellation, and expiration require an actor
 and request identity, enforce optimistic versions, and emit redacted lifecycle events.
+
+## 15. Operation intents and crash recovery
+
+外部副作用命令先以 caller supplied request ID 写入 operation intent，再以
+expected version claim。claim 成功后才允许执行 Git、进程或 worktree 副作用，
+并通过 succeed、fail 或 needs_reconcile 结算。重复 request ID 返回已有 operation
+和 command receipt，不重新执行副作用。Host 重启时保留 pending、running 和
+needs_reconcile 记录，协调器依据当前领域状态决定完成、失败或保持待人工处理，
+不会从不确定状态自动重新 spawn、merge 或 push。

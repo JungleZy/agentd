@@ -280,7 +280,7 @@ pub(crate) async fn create_worktree(
         "worktree.create",
         serde_json::json!({"worktree_id": record.id, "project_id": project_id}),
         Some(project_id),
-        request.task_id.map(|id| id.into()),
+        request.task_id,
         None,
     )?;
     if matches!(operation.status, agentd_storage::OperationStatus::Succeeded) {
