@@ -170,6 +170,7 @@
     commandPaletteQuery: '',
     commandPaletteSelected: 0,
     commandPaletteItems: [],
+    commandPaletteReturnFocus: null,
     taskRetryPending: false,
     noticeLockUntil: 0,
   };
@@ -902,6 +903,7 @@
     const list = $('command-palette-list');
     if (!dialog || !input || !list) return;
     if (!state.commandPaletteOpen) {
+      input.removeAttribute('aria-activedescendant');
       if (dialog.open) dialog.close();
       return;
     }
@@ -913,6 +915,7 @@
     if (input.value !== state.commandPaletteQuery) input.value = state.commandPaletteQuery;
     clearElement(list);
     if (!items.length) {
+      input.removeAttribute('aria-activedescendant');
       const empty = document.createElement('p');
       empty.className = 'command-palette-empty';
       empty.textContent = '没有匹配的命令。';
@@ -923,6 +926,8 @@
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'command-palette-item';
+      button.id = `command-palette-option-${index}`;
+      button.tabIndex = -1;
       button.setAttribute('role', 'option');
       button.setAttribute('aria-selected', String(index === state.commandPaletteSelected));
       const content = document.createElement('span');
@@ -942,12 +947,18 @@
       list.appendChild(button);
     });
     const selected = list.querySelector('[aria-selected="true"]');
+    if (selected) input.setAttribute('aria-activedescendant', selected.id);
+    else input.removeAttribute('aria-activedescendant');
     selected?.scrollIntoView?.({ block: 'nearest' });
   }
 
   function openCommandPalette() {
     const dialog = $('command-palette-dialog');
     if (!dialog) return;
+    if (!state.commandPaletteOpen) {
+      const active = document.activeElement;
+      state.commandPaletteReturnFocus = active && active !== document.body ? active : null;
+    }
     state.commandPaletteOpen = true;
     state.commandPaletteQuery = '';
     state.commandPaletteSelected = 0;
@@ -961,7 +972,12 @@
     state.commandPaletteQuery = '';
     state.commandPaletteSelected = 0;
     state.commandPaletteItems = [];
+    const returnFocus = state.commandPaletteReturnFocus;
+    state.commandPaletteReturnFocus = null;
     renderCommandPalette();
+    if (returnFocus && returnFocus.isConnected && typeof returnFocus.focus === 'function') {
+      returnFocus.focus({ preventScroll: true });
+    }
   }
 
   function executeCommandPalette(index = state.commandPaletteSelected) {
@@ -980,17 +996,44 @@
       return;
     }
     if (!state.commandPaletteOpen) return;
+    const itemCount = state.commandPaletteItems.length;
+    const moveSelection = (offset) => {
+      if (!itemCount) return;
+      const current = Math.max(0, Math.min(state.commandPaletteSelected, itemCount - 1));
+      const next = (current + offset + itemCount) % itemCount;
+      if (next !== state.commandPaletteSelected) {
+        state.commandPaletteSelected = next;
+        renderCommandPalette();
+      }
+    };
     if (event.key === 'Escape') {
       event.preventDefault();
       closeCommandPalette();
     } else if (event.key === 'ArrowDown') {
       event.preventDefault();
-      state.commandPaletteSelected = Math.min(state.commandPaletteSelected + 1, Math.max(0, state.commandPaletteItems.length - 1));
-      renderCommandPalette();
+      moveSelection(1);
     } else if (event.key === 'ArrowUp') {
       event.preventDefault();
-      state.commandPaletteSelected = Math.max(0, state.commandPaletteSelected - 1);
-      renderCommandPalette();
+      moveSelection(-1);
+    } else if (event.key === 'PageDown') {
+      event.preventDefault();
+      moveSelection(5);
+    } else if (event.key === 'PageUp') {
+      event.preventDefault();
+      moveSelection(-5);
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      if (itemCount && state.commandPaletteSelected !== 0) {
+        state.commandPaletteSelected = 0;
+        renderCommandPalette();
+      }
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      const last = Math.max(0, itemCount - 1);
+      if (itemCount && state.commandPaletteSelected !== last) {
+        state.commandPaletteSelected = last;
+        renderCommandPalette();
+      }
     } else if (event.key === 'Enter') {
       event.preventDefault();
       executeCommandPalette();

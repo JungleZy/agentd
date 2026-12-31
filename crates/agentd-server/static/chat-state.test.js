@@ -1,6 +1,24 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const chatState = require('./chat-state.js');
+
+test('command palette exposes keyboard and active-descendant accessibility contracts', () => {
+  const appSource = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  for (const token of [
+    'aria-activedescendant',
+    "event.key === 'ArrowDown'",
+    "event.key === 'ArrowUp'",
+    "event.key === 'PageDown'",
+    "event.key === 'PageUp'",
+    "event.key === 'Home'",
+    "event.key === 'End'",
+    'commandPaletteReturnFocus',
+  ]) {
+    assert.ok(appSource.includes(token), `missing command palette accessibility contract: ${token}`);
+  }
+});
 
 test('summarizes project home from host snapshot run and recovery state', () => {
   const summary = chatState.buildProjectHomeSummary({
