@@ -452,4 +452,55 @@ pub(crate) enum RemoteCommand {
         #[arg(long)]
         json: bool,
     },
+    WorktreeRoot {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        project_id: Uuid,
+        #[arg(long)]
+        expected_version: i64,
+        #[arg(long, conflicts_with = "clear", required_unless_present = "clear")]
+        path: Option<String>,
+        #[arg(long, conflicts_with = "path")]
+        clear: bool,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Outbox {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long, value_enum)]
+        status: Option<OutboxStatusArg>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum OutboxStatusArg {
+    Pending,
+    Processing,
+    Completed,
+    Failed,
+}
+
+impl OutboxStatusArg {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Processing => "processing",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
 }

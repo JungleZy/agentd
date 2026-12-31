@@ -3,7 +3,9 @@ use super::*;
 impl Database {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let connection = Connection::open(path)?;
+        connection.busy_timeout(std::time::Duration::from_millis(5000))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
+        connection.pragma_update(None, "synchronous", "NORMAL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         let (event_updates, _) = watch::channel(0_i64);
         let database = Self {
@@ -20,6 +22,7 @@ impl Database {
 
     pub fn open_in_memory() -> Result<Self, StorageError> {
         let connection = Connection::open_in_memory()?;
+        connection.busy_timeout(std::time::Duration::from_millis(5000))?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         let (event_updates, _) = watch::channel(0_i64);
         let database = Self {

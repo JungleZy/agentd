@@ -122,6 +122,8 @@ agentd-x86_64-pc-windows-msvc.exe.sha256
 | `agentd remote schedule HOST_ALIAS --project-id UUID --coordinator-bot-id UUID [--config-dir DIR] [--data-dir DIR] [--json]` | 在远程 Host 原子调度 Coordinator，显示已 dispatch 和 blocked 的任务。 |
 | `agentd remote project-policy HOST_ALIAS --project-id UUID --policy manual\|auto_after_tests\|auto_after_review\|coordinator_decides --expected-version N [--config-dir DIR] [--data-dir DIR] [--json]` | 使用版本检查更新远程项目合并策略。 |
 | `agentd remote task-policy HOST_ALIAS --task-id UUID --expected-version N (--policy POLICY\|--clear) [--config-dir DIR] [--data-dir DIR] [--json]` | 使用版本检查更新或清除远程任务的合并策略覆盖。 |
+| `agentd remote worktree-root HOST_ALIAS --project-id UUID --expected-version N (--path ABS_PATH\|--clear) [--config-dir DIR] [--data-dir DIR] [--json]` | 使用版本检查设置或清除远程项目的 Worktree 根目录。 |
+| `agentd remote outbox HOST_ALIAS [--status pending\|processing\|completed\|failed] [--limit N] [--config-dir DIR] [--data-dir DIR] [--json]` | 列出远程 Host 的持久化 Outbox effect，可按状态过滤。 |
 | `agentd remote schedule-provision HOST_ALIAS --project-id UUID --coordinator-bot-id UUID [--base-branch BRANCH] [--no-worktree] [--config-dir DIR] [--data-dir DIR] [--json]` | 在远程 Host 调度任务，并按需自动创建和绑定托管 Worktree。 |
 | `agentd remote bot-soul HOST_ALIAS --bot-id UUID [--set-file PATH --expected-version N] [--config-dir DIR] [--data-dir DIR] [--json]` | 读取远程 Bot Soul 和版本，或从常规文件安全更新 Soul。符号链接会被拒绝。 |
 | `agentd remote bot-memory HOST_ALIAS --bot-id UUID [--append-fact TEXT --expected-version N]` / `[--search QUERY --limit N]` | 读取主 Memory，追加带版本检查的事实，或显示有界搜索命中。 |
@@ -154,6 +156,10 @@ agentd remote task-policy build-host \
   --task-id TASK_UUID --policy auto_after_review --expected-version TASK_VERSION
 agentd remote task-policy build-host \
   --task-id TASK_UUID --clear --expected-version TASK_VERSION
+agentd remote worktree-root build-host \
+  --project-id PROJECT_UUID --path /var/lib/agentd/worktrees \
+  --expected-version PROJECT_VERSION
+agentd remote outbox build-host --status pending --limit 50
 agentd remote schedule-provision build-host \
   --project-id PROJECT_UUID --coordinator-bot-id COORDINATOR_BOT_UUID \
   --base-branch main

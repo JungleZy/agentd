@@ -1,11 +1,12 @@
 use super::{
-    cli::{Cli, McpConfigFormat, McpRole, MergePolicyArg},
+    cli::{Cli, McpConfigFormat, McpRole, MergePolicyArg, OutboxStatusArg},
     commands::{
         mcp_config_output, pair_create_output, pair_exchange_output, remote_bot_memory_output,
         remote_bot_soul_output, remote_connect_output, remote_mcp_config_output,
-        remote_probe_output, remote_project_policy_output, remote_projects_output,
-        remote_schedule_output, remote_schedule_provision_output, remote_task_policy_output,
-        remote_task_retry_output, remote_worktree_diff_output,
+        remote_outbox_output, remote_probe_output, remote_project_policy_output,
+        remote_projects_output, remote_schedule_output, remote_schedule_provision_output,
+        remote_task_policy_output, remote_task_retry_output, remote_worktree_diff_output,
+        remote_worktree_root_output,
     },
     config_sync,
     doctor::{build_report, CheckStatus},
@@ -1006,7 +1007,7 @@ async fn remote_bot_worktree_mcp_and_retry_cli_round_trip_without_token_output()
         )
         .unwrap();
     let run = database
-        .create_run(project.id, task.id, bot.id, Some(root_string))
+        .create_run(project.id, task.id, bot.id, Some(root_string.clone()))
         .unwrap();
 
     let app = agentd_server::router(database);
@@ -1027,6 +1028,7 @@ async fn remote_bot_worktree_mcp_and_retry_cli_round_trip_without_token_output()
         "project:write".to_string(),
         "task:write".to_string(),
         "run:control".to_string(),
+        "host:admin".to_string(),
     ];
     let created = pair_create_output(
         "remote-cli-ops",
@@ -1055,6 +1057,51 @@ async fn remote_bot_worktree_mcp_and_retry_cli_round_trip_without_token_output()
     let token = SecretStore::new(&data_dir)
         .read("host-remote-cli-host-token")
         .unwrap();
+    let canonical_root = fs::canonicalize(&root)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let configured_root = remote_worktree_root_output(
+        "remote-cli-host",
+        project.id,
+        project.version,
+        Some(root_string.clone()),
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(configured_root["project"]["id"], project.id.to_string());
+    assert_eq!(
+        configured_root["project"]["worktree_root"],
+        canonical_root.as_str()
+    );
+    let cleared_root = remote_worktree_root_output(
+        "remote-cli-host",
+        project.id,
+        configured_root["project"]["version"].as_i64().unwrap(),
+        None,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(cleared_root["project"]["worktree_root"].is_null());
+    let outbox = remote_outbox_output(
+        "remote-cli-host",
+        Some(OutboxStatusArg::Pending),
+        50,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(outbox["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|effect| effect["kind"] == "project.worktree_root_updated"));
 
     let soul = remote_bot_soul_output(
         "remote-cli-host",
@@ -1187,7 +1234,18 @@ async fn remote_bot_worktree_mcp_and_retry_cli_round_trip_without_token_output()
     .unwrap();
     assert_eq!(retried["task"]["status"], "ready");
 
-    for output in [&soul, &memory, &appended, &search, &diff, &mcp, &retried] {
+    for output in [
+        &configured_root,
+        &cleared_root,
+        &outbox,
+        &soul,
+        &memory,
+        &appended,
+        &search,
+        &diff,
+        &mcp,
+        &retried,
+    ] {
         assert!(!output.to_string().contains(&token));
     }
     server.abort();

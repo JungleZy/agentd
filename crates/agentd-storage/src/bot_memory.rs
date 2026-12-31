@@ -4,6 +4,8 @@ use sha2::{Digest, Sha256};
 
 pub(crate) const MAX_BOT_MEMORY_BYTES: i64 = 256 * 1024;
 const MAX_SEARCH_SNIPPET_BYTES: usize = 256;
+const MAX_JOURNAL_SUMMARY_BYTES: usize = 1_024;
+const MAX_JOURNAL_TASK_TITLE_BYTES: usize = 256;
 
 pub(crate) fn ensure_memory_size(kind: &'static str, content: &str) -> Result<(), StorageError> {
     let size_bytes = content.len() as i64;
@@ -24,6 +26,27 @@ fn invalid_memory(kind: &'static str, reason: &'static str) -> StorageError {
 fn digest(content: &str) -> String {
     let hash = Sha256::digest(content.as_bytes());
     hash.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn normalize_journal_text(value: &str, max_bytes: usize) -> String {
+    let mut normalized = String::with_capacity(value.len().min(max_bytes));
+    for character in value.chars() {
+        if character == '\r' || character == '\n' {
+            normalized.push(' ');
+        } else if !character.is_control() {
+            normalized.push(character);
+        }
+    }
+    let normalized = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.len() <= max_bytes {
+        return normalized;
+    }
+
+    let mut end = max_bytes;
+    while end > 0 && !normalized.is_char_boundary(end) {
+        end -= 1;
+    }
+    normalized[..end].trim_end().to_string()
 }
 
 impl Database {
@@ -200,6 +223,157 @@ impl Database {
         drop(connection);
         self.notify_events();
         Ok(updated)
+    }
+
+    /// Record one bounded, single-line entry in the bot's daily run journal.
+    ///
+    /// The run marker is the idempotency key. It is checked and the note
+    /// update plus event append happen in one transaction so a retry cannot
+    /// create a second entry or a second event.
+    pub fn record_bot_run_journal(
+        &self,
+        run_id: RunId,
+        summary: &str,
+    ) -> Result<BotMemoryNote, StorageError> {
+        let summary = normalize_journal_text(summary, MAX_JOURNAL_SUMMARY_BYTES);
+        if summary.is_empty() {
+            return Err(invalid_memory(
+                "journal summary",
+                "summary must be a non-empty single line",
+            ));
+        }
+
+        let now = Utc::now();
+        let topic = format!("journal/{}", now.format("%Y-%m-%d"));
+        let marker = format!("[run:{run_id}]");
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        let run = transaction
+            .query_row(
+                "SELECT id, project_id, task_id, bot_id, agent_kind, worktree_path, process_id, status, created_at, updated_at, version FROM bot_runs WHERE id = ?1",
+                [run_id.to_string()],
+                map_run,
+            )
+            .optional()?
+            .ok_or_else(|| StorageError::NotFound {
+                kind: "run",
+                id: run_id.to_string(),
+            })?;
+        let task =
+            find_task_tx(&transaction, run.task_id)?.ok_or_else(|| StorageError::NotFound {
+                kind: "task",
+                id: run.task_id.to_string(),
+            })?;
+        if task.project_id != run.project_id {
+            return Err(StorageError::InvalidIdentifier(
+                "run and task must belong to the same project".to_string(),
+            ));
+        }
+
+        if let Some(existing) = find_bot_memory_note(&transaction, run.bot_id, &topic)? {
+            if existing.content.contains(&marker) {
+                transaction.commit()?;
+                drop(connection);
+                return Ok(existing);
+            }
+        }
+
+        let task_title = normalize_journal_text(&task.title, MAX_JOURNAL_TASK_TITLE_BYTES);
+        let task_title = if task_title.is_empty() {
+            "untitled"
+        } else {
+            task_title.as_str()
+        };
+        let line = format!(
+            "- [{}] [task:{}] [status:{}] {} {}",
+            now.format("%H:%MZ"),
+            task_title,
+            encode_run_status(run.status),
+            summary,
+            marker,
+        );
+        let existing = find_bot_memory_note(&transaction, run.bot_id, &topic)?;
+        let (content, note_id, next_version, created_at) = match existing {
+            Some(note) => {
+                let mut content = note.content;
+                if content.is_empty() {
+                    content.push_str(&line);
+                    content.push('\n');
+                } else {
+                    if !content.ends_with(['\r', '\n']) {
+                        content.push('\n');
+                    }
+                    content.push_str(&line);
+                    content.push('\n');
+                }
+                (content, note.id, note.version + 1, note.created_at)
+            }
+            None => (format!("{line}\n"), Uuid::new_v4(), 1_i64, now),
+        };
+        ensure_memory_size("journal", &content)?;
+        let hash = digest(&content);
+        let size_bytes = content.len() as i64;
+        if note_id == Uuid::nil() {
+            unreachable!("journal note id must not be nil");
+        }
+        let existing_note = find_bot_memory_note(&transaction, run.bot_id, &topic)?;
+        if let Some(existing_note) = existing_note {
+            transaction.execute(
+                "UPDATE bot_memory_notes SET content = ?1, sha256 = ?2, size_bytes = ?3, updated_at = ?4, version = ?5 WHERE bot_id = ?6 AND topic = ?7 AND version = ?8",
+                params![
+                    &content,
+                    &hash,
+                    size_bytes,
+                    now.to_rfc3339(),
+                    next_version,
+                    run.bot_id.to_string(),
+                    &topic,
+                    existing_note.version,
+                ],
+            )?;
+        } else {
+            transaction.execute(
+                "INSERT INTO bot_memory_notes (id, bot_id, project_id, topic, content, sha256, size_bytes, created_at, updated_at, version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    note_id.to_string(),
+                    run.bot_id.to_string(),
+                    run.project_id.to_string(),
+                    &topic,
+                    &content,
+                    &hash,
+                    size_bytes,
+                    created_at.to_rfc3339(),
+                    now.to_rfc3339(),
+                    next_version,
+                ],
+            )?;
+        }
+        append_event_tx(
+            &transaction,
+            "bot.memory_note_saved",
+            "bot_memory_note",
+            note_id.to_string(),
+            serde_json::json!({
+                "bot_id": run.bot_id,
+                "project_id": run.project_id,
+                "topic": topic,
+                "version": next_version,
+                "sha256": hash,
+                "size_bytes": size_bytes,
+                "run_id": run_id,
+            }),
+            now,
+        )?;
+        let note = find_bot_memory_note(&transaction, run.bot_id, &topic)?.ok_or_else(|| {
+            StorageError::NotFound {
+                kind: "bot memory note",
+                id: format!("{}/{topic}", run.bot_id),
+            }
+        })?;
+        transaction.commit()?;
+        drop(connection);
+        self.notify_events();
+        Ok(note)
     }
 
     pub fn list_bot_memory_notes(&self, bot_id: BotId) -> Result<Vec<BotMemoryNote>, StorageError> {
