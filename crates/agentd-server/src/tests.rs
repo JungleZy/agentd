@@ -4885,3 +4885,61 @@ async fn project_tools_endpoints_enforce_scope_role_and_project() {
         .expect("cross-project response arrives");
     assert_eq!(cross_project.status(), StatusCode::FORBIDDEN);
 }
+
+#[test]
+fn worktree_create_duplicate_request_reuses_operation() {
+    let database = Database::open_in_memory().expect("database opens");
+    let request_id = Uuid::new_v4();
+    let first = database
+        .create_or_get_operation(
+            request_id,
+            "worktree.create",
+            serde_json::json!({"worktree_id":"w1"}),
+        )
+        .expect("operation creates");
+    let second = database
+        .create_or_get_operation(
+            request_id,
+            "worktree.create",
+            serde_json::json!({"worktree_id":"w2"}),
+        )
+        .expect("operation reuses");
+    assert_eq!(first.id, second.id);
+    assert_eq!(first.intent_json, second.intent_json);
+}
+
+#[test]
+fn git_push_failure_transitions_operation_to_failed() {
+    let database = Database::open_in_memory().expect("database opens");
+    let operation = database
+        .create_or_get_operation(
+            Uuid::new_v4(),
+            "git.push",
+            serde_json::json!({"project_id":"p1"}),
+        )
+        .expect("operation creates");
+    let claimed = database
+        .claim_operation(operation.id, operation.version)
+        .expect("operation claims");
+    let failed = database
+        .fail_operation(claimed.id, claimed.version, "git_push_failed")
+        .expect("operation fails");
+    assert_eq!(failed.status, agentd_storage::OperationStatus::Failed);
+    assert_eq!(failed.error_code.as_deref(), Some("git_push_failed"));
+}
+
+#[test]
+fn command_operation_intent_redacts_free_form_command_text() {
+    let database = Database::open_in_memory().expect("database opens");
+    let token = "secret-token-value";
+    let name = super::commands::safe_command_name(&format!("run.stop {token}"));
+    let operation = database
+        .create_or_get_operation(
+            Uuid::new_v4(),
+            format!("command.{name}"),
+            serde_json::json!({"command": name}),
+        )
+        .expect("operation creates");
+    assert!(!operation.intent_json.contains(token));
+    assert!(!operation.kind.contains(token));
+}

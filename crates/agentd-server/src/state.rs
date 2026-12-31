@@ -100,6 +100,8 @@ pub struct CreateRunRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct CreateWorktreeRequest {
+    #[serde(default = "Uuid::new_v4")]
+    pub request_id: Uuid,
     pub task_id: Option<Uuid>,
     pub path: Option<String>,
     pub branch: Option<String>,
@@ -195,6 +197,8 @@ pub struct MergeTaskRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct PushProjectRequest {
+    #[serde(default = "Uuid::new_v4")]
+    pub request_id: Uuid,
     pub remote: String,
     pub branch: Option<String>,
     #[serde(default)]

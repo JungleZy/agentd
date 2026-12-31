@@ -268,6 +268,23 @@ pub(crate) async fn create_worktree(
     let branch = request
         .branch
         .unwrap_or_else(|| format!("agentd/{}/{}", project.id, task_fragment));
+    let operation = state.database.create_or_get_operation_scoped(
+        request.request_id,
+        "worktree.create",
+        serde_json::json!({"worktree_id": worktree_id, "project_id": project_id}),
+        Some(project_id),
+        request.task_id,
+        None,
+    )?;
+    if matches!(operation.status, agentd_storage::OperationStatus::Succeeded) {
+        return Ok((
+            StatusCode::OK,
+            Json(json!({"operation_id": operation.id, "status": operation.status})),
+        ));
+    }
+    let operation = state
+        .database
+        .claim_operation(operation.id, operation.version)?;
     let record = state.database.create_worktree_record(
         project_id,
         request.task_id,
@@ -291,13 +308,26 @@ pub(crate) async fn create_worktree(
                 record.version,
                 WorktreeStatus::Ready,
             )?;
-            Ok((StatusCode::CREATED, Json(json!({ "worktree": worktree }))))
+            state.database.succeed_operation(
+                operation.id,
+                operation.version,
+                record.id.to_string(),
+            )?;
+            Ok((
+                StatusCode::CREATED,
+                Json(json!({ "worktree": worktree, "operation_id": operation.id })),
+            ))
         }
         Err(error) => {
             let _ = state.database.update_worktree_status(
                 record.id,
                 record.version,
                 WorktreeStatus::RetainedWithError,
+            );
+            let _ = state.database.fail_operation(
+                operation.id,
+                operation.version,
+                "worktree_create_failed",
             );
             Err(ApiError::Worktree(error))
         }
@@ -571,7 +601,23 @@ pub(crate) async fn push_project(
         ));
     }
     let project = state.database.get_project(project_id)?;
-    let result = state
+    let operation = state.database.create_or_get_operation_scoped(
+        request.request_id,
+        "git.push",
+        serde_json::json!({"project_id": project_id}),
+        Some(project_id),
+        None,
+        None,
+    )?;
+    if matches!(operation.status, agentd_storage::OperationStatus::Succeeded) {
+        return Ok(Json(
+            json!({"operation_id": operation.id, "status": operation.status}),
+        ));
+    }
+    let operation = state
+        .database
+        .claim_operation(operation.id, operation.version)?;
+    let result = match state
         .worktrees
         .push_with_retry_options(
             &project.root_path,
@@ -580,9 +626,23 @@ pub(crate) async fn push_project(
             request.retries,
             request.allow_protected_branch,
         )
-        .await?;
+        .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            let _ =
+                state
+                    .database
+                    .fail_operation(operation.id, operation.version, "git_push_failed");
+            return Err(ApiError::Worktree(error));
+        }
+    };
+    state
+        .database
+        .succeed_operation(operation.id, operation.version, result.commit.clone())?;
     Ok(Json(json!({
         "project_id": project_id,
+        "operation_id": operation.id,
         "remote": result.remote,
         "branch": result.branch,
         "commit": result.commit,
