@@ -12,6 +12,14 @@
     { kind: 'agy', displayName: 'Agy' },
     { kind: 'custom', displayName: 'Custom' },
   ]);
+  const TASK_STATUS_FILTERS = Object.freeze([
+    { id: 'all', label: '全部', statuses: null },
+    { id: 'backlog', label: '待办 Backlog+Ready', statuses: Object.freeze(['backlog', 'ready']) },
+    { id: 'active', label: '进行中 Dispatching+Running+WaitingUser', statuses: Object.freeze(['dispatching', 'running', 'waiting_user']) },
+    { id: 'review', label: '待审阅 Review', statuses: Object.freeze(['review']) },
+    { id: 'failed', label: '异常 Failed', statuses: Object.freeze(['failed']) },
+    { id: 'completed', label: '已完成 Completed', statuses: Object.freeze(['completed', 'archived']) },
+  ]);
   const MERGE_POLICY_LABELS = Object.freeze({
     manual: '手动',
     auto_after_tests: '测试通过后自动',
@@ -304,6 +312,85 @@
     return filter ? items.filter((message) => String(message?.task_id || '') === filter) : items.slice();
   }
 
+  function taskStatusFilter(id) {
+    const value = String(id || '').trim().toLowerCase();
+    return TASK_STATUS_FILTERS.find((filter) => filter.id === value) || TASK_STATUS_FILTERS[0];
+  }
+
+  function taskStatusGroup(status) {
+    const value = String(status || '').trim().toLowerCase();
+    return TASK_STATUS_FILTERS.find((filter) => filter.id !== 'all' && filter.statuses.includes(value))?.id || 'all';
+  }
+
+  function taskStatusFilterCounts(tasks) {
+    const values = Array.isArray(tasks) ? tasks : [];
+    return TASK_STATUS_FILTERS.map((filter) => ({
+      id: filter.id,
+      label: filter.label,
+      count: filter.id === 'all'
+        ? values.length
+        : values.filter((task) => filter.statuses.includes(String(task?.status || '').trim().toLowerCase())).length,
+      statuses: filter.statuses ? [...filter.statuses] : null,
+    }));
+  }
+
+  function filterTasks(tasks, { status = 'all', query = '', botId = '', assigneeBotId = '' } = {}) {
+    const values = Array.isArray(tasks) ? tasks : [];
+    const filter = taskStatusFilter(status);
+    const keyword = String(query || '').trim().toLowerCase();
+    const assignee = String(botId || assigneeBotId || '').trim();
+    return values.filter((task) => {
+      const taskStatus = String(task?.status || '').trim().toLowerCase();
+      if (filter.id !== 'all' && !filter.statuses.includes(taskStatus)) return false;
+      if (assignee && String(task?.assignee_bot_id || '') !== assignee) return false;
+      if (!keyword) return true;
+      const haystack = [task?.title, task?.description, task?.id, task?.status]
+        .map((value) => String(value || '').toLowerCase())
+        .join(' ');
+      return haystack.includes(keyword);
+    });
+  }
+
+  function parseBotMentionSegments(body = '', botNames = {}) {
+    const text = String(body ?? '');
+    const entries = Array.isArray(botNames)
+      ? botNames.map((bot) => [String(bot?.id || ''), String(bot?.name || bot || '')])
+      : Object.entries(botNames && typeof botNames === 'object' ? botNames : {})
+        .map(([id, name]) => [String(id), String(name || '')]);
+    const known = entries
+      .filter(([, name]) => name)
+      .sort((left, right) => right[1].length - left[1].length);
+    if (!known.length || !text.includes('@')) return [{ type: 'text', text }];
+    const segments = [];
+    let cursor = 0;
+    let scanCursor = 0;
+    while (scanCursor < text.length) {
+      const at = text.indexOf('@', scanCursor);
+      if (at < 0) break;
+      const previous = at > 0 ? text[at - 1] : '';
+      if (previous && /[\p{L}\p{N}_]/u.test(previous)) {
+        scanCursor = at + 1;
+        continue;
+      }
+      const match = known.find(([id, name]) => {
+        if (!text.startsWith(`@${name}`, at)) return false;
+        const after = text[at + name.length + 1] || '';
+        return !after || /[\s\p{P}\p{S}]/u.test(after);
+      });
+      if (!match) {
+        scanCursor = at + 1;
+        continue;
+      }
+      if (at > cursor) segments.push({ type: 'text', text: text.slice(cursor, at) });
+      const [botId, name] = match;
+      segments.push({ type: 'mention', text: `@${name}`, name, botId });
+      cursor = at + name.length + 1;
+      scanCursor = cursor;
+    }
+    if (cursor < text.length) segments.push({ type: 'text', text: text.slice(cursor) });
+    return segments.length ? segments : [{ type: 'text', text }];
+  }
+
   function formatProjectMessageTime(value) {
     if (!value) return '未知时间';
     const date = new Date(value);
@@ -486,6 +573,9 @@
       scheduleRequest: nonNegativeInteger(previous.scheduleRequest) + 1,
       projectPolicySaving: false,
       projectPolicyRequest: nonNegativeInteger(previous.projectPolicyRequest) + 1,
+      taskFilterStatus: 'all',
+      taskFilterQuery: '',
+      taskFilterBotId: '',
     };
   }
 
@@ -598,6 +688,7 @@
   return {
     DEFAULT_LIMIT,
     MAX_LIMIT,
+    TASK_STATUS_FILTERS,
     MERGE_POLICY_LABELS,
     MERGE_DECISION_LABELS,
     ADAPTER_DEFINITIONS,
@@ -626,6 +717,14 @@
     filterCommandPalette: filterCommandPaletteItems,
     formatAdapterProbe,
     filterProjectMessages,
+    taskStatusFilter,
+    taskStatusGroup,
+    taskStatusFilterCounts,
+    taskStatusCounts: taskStatusFilterCounts,
+    filterTasks,
+    filterProjectTasks: filterTasks,
+    parseBotMentionSegments,
+    parseMentions: parseBotMentionSegments,
     formatProjectMessageTime,
     formatProjectMessage,
     formatScheduleResultSummary,

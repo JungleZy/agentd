@@ -4,6 +4,7 @@
   const STORAGE_KEY = 'agentd.web.hosts.v1';
   const ACTIVE_HOST_KEY = 'agentd.web.active_host.v1';
   const ACTIVE_PROJECT_KEY = 'agentd.web.active_project.v1';
+  const COMPACT_MODE_KEY = 'agentd.web.compact_mode.v1';
   const SCOPES = ['host:read', 'project:read', 'project:write', 'task:write', 'run:control', 'terminal:operate', 'file:read', 'file:write'];
   const MAX_WORKTREE_DIFF_BYTES = 256 * 1024;
 
@@ -12,6 +13,7 @@
     hosts: loadHosts(),
     activeHostId: localStorage.getItem(ACTIVE_HOST_KEY) || 'local',
     activeProjectId: localStorage.getItem(ACTIVE_PROJECT_KEY) || null,
+    compactMode: localStorage.getItem(COMPACT_MODE_KEY) === 'true',
     data: null,
     hello: null,
     adapterProbe: null,
@@ -56,6 +58,9 @@
     projectMessagesLoading: false,
     projectMessagesError: '',
     projectMessagesRequest: 0,
+    taskFilterStatus: 'all',
+    taskFilterQuery: '',
+    taskFilterBotId: '',
     taskDependencies: {},
     taskDependenciesLoading: {},
     taskDependenciesErrors: {},
@@ -267,6 +272,21 @@
       unreadBadge.className = `status-pill${count ? ' error' : ''}`;
       unreadBadge.textContent = count ? `Run 未读 ${count}` : '';
     }
+    renderCompactMode();
+  }
+
+  function renderCompactMode() {
+    document.body.classList.toggle('compact-mode', Boolean(state.compactMode));
+    const button = $('compact-mode-toggle');
+    if (!button) return;
+    button.setAttribute('aria-pressed', String(Boolean(state.compactMode)));
+    button.textContent = state.compactMode ? '紧凑视图：开' : '紧凑视图：关';
+  }
+
+  function toggleCompactMode() {
+    state.compactMode = !state.compactMode;
+    localStorage.setItem(COMPACT_MODE_KEY, String(state.compactMode));
+    renderCompactMode();
   }
 
   function escapeHtml(value) {
@@ -438,6 +458,9 @@
       state.scheduleRequest = Number(state.scheduleRequest || 0) + 1;
       state.projectPolicySaving = false;
       state.projectPolicyRequest = Number(state.projectPolicyRequest || 0) + 1;
+      state.taskFilterStatus = 'all';
+      state.taskFilterQuery = '';
+      state.taskFilterBotId = '';
     }
     state.projectTools = [];
     state.toolsProjectId = null;
@@ -1425,6 +1448,65 @@
       && selectedProject()?.id === project?.id;
   }
 
+  function renderProjectMessageMentions(bots = projectBots()) {
+    const container = $('project-message-mentions');
+    if (!container) return;
+    clearElement(container);
+    bots.forEach((bot) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'project-message-mention-button';
+      button.dataset.mentionBotId = String(bot.id || '');
+      button.textContent = `@${String(bot.name || bot.id || 'Bot')}`;
+      button.title = `提及 ${String(bot.name || bot.id || 'Bot')}`;
+      container.appendChild(button);
+    });
+    if (!bots.length) {
+      const empty = document.createElement('span');
+      empty.className = 'muted';
+      empty.textContent = '项目内暂无 Bot';
+      container.appendChild(empty);
+    }
+  }
+
+  function insertProjectBotMention(botId) {
+    const bot = projectBots().find((item) => item.id === botId);
+    const body = $('project-message-body');
+    const recipient = $('project-message-recipient');
+    if (!bot || !body || !recipient) return;
+    recipient.value = bot.id;
+    const mention = `@${String(bot.name || bot.id)} `;
+    const start = Number.isFinite(body.selectionStart) ? body.selectionStart : body.value.length;
+    const end = Number.isFinite(body.selectionEnd) ? body.selectionEnd : start;
+    body.value = `${body.value.slice(0, start)}${mention}${body.value.slice(end)}`;
+    const caret = start + mention.length;
+    body.focus();
+    body.setSelectionRange(caret, caret);
+    renderProjectMessages();
+  }
+
+  function appendProjectMessageBody(content, body, botNames) {
+    const formatter = chatStateApi();
+    const parseMentions = formatter.parseBotMentionSegments || formatter.parseMentions;
+    if (!parseMentions) {
+      content.textContent = body;
+      return;
+    }
+    const segments = parseMentions(body, botNames);
+    segments.forEach((segment) => {
+      if (segment.type !== 'mention') {
+        content.appendChild(document.createTextNode(segment.text));
+        return;
+      }
+      const badge = document.createElement('span');
+      badge.className = 'project-message-mention';
+      badge.dataset.mentionBotId = String(segment.botId || '');
+      badge.textContent = segment.text;
+      badge.title = `提及 ${segment.name}`;
+      content.appendChild(badge);
+    });
+  }
+
   function renderProjectMessages() {
     const list = $('project-messages-list');
     const status = $('project-messages-state');
@@ -1438,6 +1520,7 @@
     const host = activeHost();
     const tasks = projectTasks(project);
     const bots = projectBots(project);
+    renderProjectMessageMentions(bots);
     const selectedTask = state.projectMessagesFilterTaskId || '';
     const selectedSender = sender.value;
     const selectedRecipient = recipient.value;
@@ -1513,12 +1596,24 @@
           const identity = document.createElement('strong');
           identity.textContent = `${message.senderName} → ${message.recipientName}`;
           const metadata = document.createElement('span');
-          metadata.className = 'muted';
-          metadata.textContent = `${message.taskName} · ${message.timeLabel}`;
+          metadata.className = 'project-message-metadata muted';
+          if (message.taskId) {
+            const taskLink = document.createElement('button');
+            taskLink.type = 'button';
+            taskLink.className = 'project-message-task-link';
+            taskLink.dataset.taskId = message.taskId;
+            taskLink.textContent = message.taskName;
+            metadata.appendChild(taskLink);
+          } else {
+            const taskLabel = document.createElement('span');
+            taskLabel.textContent = message.taskName;
+            metadata.appendChild(taskLabel);
+          }
+          metadata.appendChild(document.createTextNode(` · ${message.timeLabel}`));
           heading.append(identity, metadata);
           const content = document.createElement('p');
           content.className = 'project-message-body';
-          content.textContent = message.body;
+          appendProjectMessageBody(content, message.body, botNames);
           row.append(heading, content);
           list.appendChild(row);
         });
@@ -2157,6 +2252,55 @@
     </div>`;
   }
 
+  function renderTaskFilters(project = selectedProject(), tasks = projectTasks(project)) {
+    const toolbar = $('task-filters');
+    const statusList = $('task-status-filters');
+    const search = $('task-search-input');
+    const botFilter = $('task-bot-filter');
+    if (!toolbar || !statusList || !search || !botFilter) return;
+    const formatter = chatStateApi();
+    const groups = formatter.taskStatusFilterCounts
+      ? formatter.taskStatusFilterCounts(tasks)
+      : [{ id: 'all', label: '全部', count: tasks.length, statuses: null }];
+    clearElement(statusList);
+    groups.forEach((group) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = `task-filter-chip${state.taskFilterStatus === group.id ? ' active' : ''}`;
+      button.dataset.taskStatusFilter = group.id;
+      button.setAttribute('aria-pressed', String(state.taskFilterStatus === group.id));
+      button.textContent = `${group.label} ${group.count}`;
+      statusList.appendChild(button);
+    });
+    search.value = state.taskFilterQuery;
+    const selectedBotId = state.taskFilterBotId;
+    clearElement(botFilter);
+    const allBots = document.createElement('option');
+    allBots.value = '';
+    allBots.textContent = '全部指派 Bot';
+    botFilter.appendChild(allBots);
+    projectBots(project).forEach((bot) => {
+      const option = document.createElement('option');
+      option.value = bot.id;
+      option.textContent = bot.name || bot.id;
+      botFilter.appendChild(option);
+    });
+    botFilter.value = projectBots(project).some((bot) => bot.id === selectedBotId) ? selectedBotId : '';
+    toolbar.hidden = !project;
+  }
+
+  function filteredTaskList(tasks) {
+    const formatter = chatStateApi();
+    if (formatter.filterTasks) {
+      return formatter.filterTasks(tasks, {
+        status: state.taskFilterStatus,
+        query: state.taskFilterQuery,
+        botId: state.taskFilterBotId,
+      });
+    }
+    return tasks;
+  }
+
   function renderTask(task) {
     const project = selectedProject();
     const bots = projectBots(project);
@@ -2194,7 +2338,11 @@
 
   function renderTaskList(project = selectedProject(), tasks = projectTasks(project)) {
     if (!$('tasks-list')) return;
-    $('tasks-list').innerHTML = tasks.length ? tasks.map(renderTask).join('') : '<p class="no-data">还没有任务，创建一个任务开始协作。</p>';
+    renderTaskFilters(project, tasks);
+    const visibleTasks = filteredTaskList(tasks);
+    $('tasks-list').innerHTML = visibleTasks.length
+      ? visibleTasks.map(renderTask).join('')
+      : `<p class="no-data">${tasks.length ? '没有匹配当前筛选条件的任务。' : '还没有任务，创建一个任务开始协作。'}</p>`;
   }
 
   function renderEvents() {
@@ -3397,10 +3545,37 @@
     });
     $('project-message-form').addEventListener('submit', sendProjectMessage);
     $('project-message-body').addEventListener('input', renderProjectMessages);
+    $('project-message-mentions').addEventListener('click', (event) => {
+      const button = event.target.closest('[data-mention-bot-id]');
+      if (button) insertProjectBotMention(button.dataset.mentionBotId);
+    });
+    $('project-messages-list').addEventListener('click', (event) => {
+      const taskLink = event.target.closest('[data-task-id]');
+      if (!taskLink) return;
+      const taskId = taskLink.dataset.taskId;
+      if (!projectTasks().some((task) => task.id === taskId)) return;
+      state.projectMessagesFilterTaskId = taskId;
+      loadProjectMessages(taskId, true);
+    });
     $('project-message-task-filter').addEventListener('change', (event) => {
       state.projectMessagesFilterTaskId = event.target.value;
       loadProjectMessages(state.projectMessagesFilterTaskId, true);
     });
+    $('task-status-filters').addEventListener('click', (event) => {
+      const button = event.target.closest('[data-task-status-filter]');
+      if (!button) return;
+      state.taskFilterStatus = button.dataset.taskStatusFilter || 'all';
+      renderTaskList(selectedProject(), projectTasks(selectedProject()));
+    });
+    $('task-search-input').addEventListener('input', (event) => {
+      state.taskFilterQuery = event.target.value;
+      renderTaskList(selectedProject(), projectTasks(selectedProject()));
+    });
+    $('task-bot-filter').addEventListener('change', (event) => {
+      state.taskFilterBotId = event.target.value;
+      renderTaskList(selectedProject(), projectTasks(selectedProject()));
+    });
+    $('compact-mode-toggle').addEventListener('click', toggleCompactMode);
     $('new-worktree-button').addEventListener('click', () => { $('worktree-form').hidden = false; });
     $('cancel-worktree-button').addEventListener('click', () => { $('worktree-form').reset(); $('worktree-form').hidden = true; });
     $('worktree-form').addEventListener('submit', createWorktree);

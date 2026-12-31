@@ -438,11 +438,22 @@ def main():
             lambda: not bool(devtools.evaluate("document.querySelector('#command-palette-dialog').open")),
             description="command palette Enter executes selected panel",
         )
-        devtools.evaluate("document.querySelector('#project-message-body').value = 'browser project group message'; document.querySelector('#project-message-form').requestSubmit()")
+        devtools.evaluate(f"document.querySelector('[data-mention-bot-id={json.dumps(bot_id)}]').click()")
+        assert devtools.evaluate("document.querySelector('#project-message-recipient').value") == bot_id
+        assert devtools.evaluate("document.querySelector('#project-message-body').value") == "@E2E worker "
+        devtools.evaluate(f"document.querySelector('#project-message-task-filter').value = {json.dumps(task['id'])}; document.querySelector('#project-message-body').value = '@E2E worker <img src=x onerror=alert(1)> browser project group message'; document.querySelector('#project-message-form').requestSubmit()")
         wait_for(
             lambda: "browser project group message" in (devtools.evaluate("document.querySelector('#project-messages-list').textContent") or ""),
             description="project group message sent through Web UI",
         )
+        wait_for(
+            lambda: devtools.evaluate("document.querySelectorAll('#project-messages-list .project-message-mention').length") >= 1,
+            description="project group @Bot mention highlighted safely",
+        )
+        assert devtools.evaluate("document.querySelector('#project-messages-list .project-message-mention').textContent") == '@E2E worker'
+        assert devtools.evaluate("document.querySelector('#project-messages-list .project-message-mention').innerHTML") == '@E2E worker'
+        assert devtools.evaluate("[...document.querySelectorAll('#project-messages-list .project-message-body')].some(item => item.textContent.includes('<img src=x onerror=alert(1)>'))") is True
+        assert devtools.evaluate("document.querySelector('#project-messages-list .project-message-body img')") is None
         dependency_target_json = json.dumps(dependency_target["id"])
         dependency_prerequisite_json = json.dumps(dependency_prerequisite["id"])
         devtools.evaluate(f"""(() => {{
@@ -506,7 +517,11 @@ def main():
             lambda: http_json(f"{base}/api/v1/bots/{bot_id}/soul", token=token)[1]["soul_markdown"] == "# E2E Soul\nBe precise",
             description="Bot soul saved through Web UI",
         )
-        devtools.evaluate("document.querySelector('#bot-memory-fact-input').value = 'browser remembered this fact'; document.querySelector('#bot-memory-fact-form').requestSubmit()")
+        wait_for(
+            lambda: devtools.evaluate("!document.querySelector('#bot-memory-fact-form button[type=submit]').disabled") is True,
+            description="Bot memory fact form enabled",
+        )
+        devtools.evaluate("document.querySelector('#bot-memory-fact-input').value = 'browser remembered this fact'; document.querySelector('#bot-memory-fact-form button[type=submit]').click()")
         wait_for(
             lambda: "browser remembered this fact" in http_json(f"{base}/api/v1/bots/{bot_id}/memory", token=token)[1]["memory_markdown"],
             description="Bot memory fact appended through Web UI",
@@ -520,6 +535,41 @@ def main():
         wait_for(
             lambda: "browser architecture note" in (devtools.evaluate("document.querySelector('#bot-memory-search-results').textContent") or ""),
             description="Bot memory note keyword search hit",
+        )
+        task_filter_text = devtools.evaluate("document.querySelector('#task-status-filters').textContent") or ""
+        live_tasks = [item for item in http_json(f"{base}/api/v1/snapshot", token=token)[1]["tasks"] if item["project_id"] == project_id]
+        expected_filter_counts = {
+            '全部': len(live_tasks),
+            '待办 Backlog+Ready': sum(item["status"] in {"backlog", "ready"} for item in live_tasks),
+            '进行中 Dispatching+Running+WaitingUser': sum(item["status"] in {"dispatching", "running", "waiting_user"} for item in live_tasks),
+            '待审阅 Review': sum(item["status"] == "review" for item in live_tasks),
+            '异常 Failed': sum(item["status"] == "failed" for item in live_tasks),
+            '已完成 Completed': sum(item["status"] in {"completed", "archived"} for item in live_tasks),
+        }
+        for label, count in expected_filter_counts.items():
+            assert f"{label} {count}" in task_filter_text, (label, count, task_filter_text)
+        devtools.evaluate("document.querySelector('#task-status-filters [data-task-status-filter=review]').click()")
+        wait_for(
+            lambda: policy_task["id"] in (json.loads(devtools.evaluate("JSON.stringify([...document.querySelectorAll('#tasks-list > [data-task-id]')].map(item => item.dataset.taskId))")) or [])
+            and devtools.evaluate("[...document.querySelectorAll('#tasks-list > [data-task-id] .task-status')].every(item => item.textContent === 'review')") is True,
+            description="task status shortcut filters review tasks",
+        )
+        devtools.evaluate("document.querySelector('#task-status-filters [data-task-status-filter=all]').click()")
+        devtools.evaluate("document.querySelector('#compact-mode-toggle').click()")
+        assert devtools.evaluate("document.body.classList.contains('compact-mode')") is True
+        assert devtools.evaluate("localStorage.getItem('agentd.web.compact_mode.v1')") == 'true'
+        devtools.evaluate("document.querySelector('#compact-mode-toggle').click()")
+        assert devtools.evaluate("document.body.classList.contains('compact-mode')") is False
+        task_link_selector = f"#project-messages-list .project-message-task-link[data-task-id=\"{task['id']}\"]"
+        devtools.evaluate(f"document.querySelector({json.dumps(task_link_selector)})?.click()")
+        wait_for(
+            lambda: devtools.evaluate("document.querySelector('#project-message-task-filter').value") == task["id"],
+            description="project message task label filters group context",
+        )
+        devtools.evaluate("document.querySelector('#project-message-task-filter').value = ''; document.querySelector('#project-message-task-filter').dispatchEvent(new Event('change', {bubbles: true}))")
+        wait_for(
+            lambda: "browser project group message" in (devtools.evaluate("document.querySelector('#project-messages-list').textContent") or ""),
+            description="project group message filter resets",
         )
         devtools.evaluate("document.querySelector('#project-tools-panel').open = true")
         wait_for(
@@ -537,7 +587,7 @@ def main():
         )
         policy_task_id = policy_task["id"]
         wait_for(
-            lambda: policy_task["title"] in (devtools.evaluate("document.querySelector('#tasks-list').textContent") or ""),
+            lambda: devtools.evaluate(f"document.querySelector('[data-task-policy={json.dumps(policy_task_id)}]') !== null") is True,
             description="proposed delivery task rendered in Web UI",
         )
         policy_id_json = json.dumps(policy_task_id)
@@ -546,7 +596,10 @@ def main():
             lambda: next((item for item in http_json(f"{base}/api/v1/snapshot", token=token)[1]["tasks"] if item["id"] == policy_task_id), {}).get("merge_policy_override") == "coordinator_decides",
             description="task merge policy override saved through Web UI",
         )
-        assert devtools.evaluate(f"document.querySelector('[data-merge-policy={policy_id_json}]').value") == "coordinator_decides"
+        wait_for(
+            lambda: devtools.evaluate(f"document.querySelector('[data-merge-policy={policy_id_json}]')?.value") == "coordinator_decides",
+            description="task merge policy override refreshed in Web UI",
+        )
         devtools.evaluate(f"""(() => {{
             const taskId = {policy_id_json};
             const policy = document.querySelector('[data-merge-policy=\"' + taskId + '\"]');

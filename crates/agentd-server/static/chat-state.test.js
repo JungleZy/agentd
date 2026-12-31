@@ -11,6 +11,51 @@ test('builds a bounded search and pagination query', () => {
   assert.equal(query.get('limit'), '100');
 });
 
+test('groups task statuses and filters by status, keyword, and assignee', () => {
+  const tasks = [
+    { id: 'backlog', title: 'Plan API', status: 'backlog', assignee_bot_id: 'bot-a' },
+    { id: 'ready', title: 'Ready UI', status: 'ready', assignee_bot_id: 'bot-b' },
+    { id: 'running', title: 'Ship chat', status: 'running', assignee_bot_id: 'bot-a' },
+    { id: 'waiting', title: 'Wait for user', status: 'waiting_user', assignee_bot_id: 'bot-b' },
+    { id: 'review', title: 'Review filters', status: 'review', assignee_bot_id: 'bot-a' },
+    { id: 'failed', title: 'Broken build', status: 'failed', assignee_bot_id: 'bot-b' },
+    { id: 'completed', title: 'Done', status: 'completed', assignee_bot_id: 'bot-a' },
+  ];
+  assert.deepEqual(chatState.taskStatusFilterCounts(tasks).map((group) => [group.id, group.count]), [
+    ['all', 7], ['backlog', 2], ['active', 2], ['review', 1], ['failed', 1], ['completed', 1],
+  ]);
+  assert.equal(chatState.taskStatusGroup('dispatching'), 'active');
+  assert.deepEqual(
+    chatState.filterTasks(tasks, { status: 'active', query: 'chat', botId: 'bot-a' }).map((task) => task.id),
+    ['running'],
+  );
+  assert.deepEqual(
+    chatState.filterTasks(tasks, { status: 'backlog', botId: 'bot-b' }).map((task) => task.id),
+    ['ready'],
+  );
+});
+
+test('parses known Bot mentions into safe text and mention segments', () => {
+  assert.deepEqual(
+    chatState.parseBotMentionSegments('请 @Builder 修复，@Builder 之后交给 @Review Bot。', {
+      builder: 'Builder',
+      reviewer: 'Review Bot',
+    }),
+    [
+      { type: 'text', text: '请 ' },
+      { type: 'mention', text: '@Builder', name: 'Builder', botId: 'builder' },
+      { type: 'text', text: ' 修复，' },
+      { type: 'mention', text: '@Builder', name: 'Builder', botId: 'builder' },
+      { type: 'text', text: ' 之后交给 ' },
+      { type: 'mention', text: '@Review Bot', name: 'Review Bot', botId: 'reviewer' },
+      { type: 'text', text: '。' },
+    ],
+  );
+  assert.deepEqual(chatState.parseBotMentionSegments('unsafe@example.test', { bot: 'unsafe' }), [
+    { type: 'text', text: 'unsafe@example.test' },
+  ]);
+});
+
 test('applies a fresh page and keeps older message IDs when prepending', () => {
   const first = chatState.applyMessagePage({}, {
     messages: [{ id: 'm2' }, { id: 'm3' }], next_cursor: 'm1', unread_count: 3,
