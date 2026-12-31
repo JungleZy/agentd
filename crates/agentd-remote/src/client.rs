@@ -2,8 +2,10 @@ use super::*;
 use crate::types::{
     AnswerHumanDecisionRequest, BindMessageDeliveryRunRequest, CreateHumanDecisionRequest,
     CreateMessageDeliveryRequest, HumanDecisionResponseDto, HumanDecisionsResponseDto,
-    IncrementMessageDeliveryAttemptRequest, MessageDeliveriesResponseDto,
-    MessageDeliveryResponseDto, TransitionHumanDecisionRequest, TransitionMessageDeliveryRequest,
+    IncrementMessageDeliveryAttemptRequest, MemoryProposalCreateRequest, MemoryProposalDto,
+    MemoryProposalListResponseDto, MemoryProposalResponseDto, MemoryProposalTransitionRequest,
+    MessageDeliveriesResponseDto, MessageDeliveryResponseDto, TransitionHumanDecisionRequest,
+    TransitionMessageDeliveryRequest,
 };
 use http::Request;
 use reqwest::StatusCode;
@@ -562,6 +564,361 @@ impl RemoteClient {
             .map_err(|_| RemoteError::Transport)?;
         checked_response(response)?;
         Ok(())
+    }
+
+    /// List proposals for one project.  The raw JSON method is retained so
+    /// callers that need additive fields can continue to inspect the wire
+    /// response directly.
+    pub async fn list_memory_proposals(
+        &self,
+        project_id: Uuid,
+        status: Option<&str>,
+        limit: Option<usize>,
+        include_content: bool,
+    ) -> Result<Value, RemoteError> {
+        let mut url = api_url(
+            &self.base_url,
+            &format!("/projects/{project_id}/memory-proposals"),
+        )?;
+        if let Some(status) = status {
+            url.query_pairs_mut().append_pair("status", status);
+        }
+        if let Some(limit) = limit {
+            url.query_pairs_mut()
+                .append_pair("limit", &limit.min(100).to_string());
+        }
+        if include_content {
+            url.query_pairs_mut().append_pair("include_content", "true");
+        }
+        let response = self
+            .authorized(self.client.get(url))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn list_memory_proposals_typed(
+        &self,
+        project_id: Uuid,
+        status: Option<&str>,
+        limit: Option<usize>,
+        include_content: bool,
+    ) -> Result<MemoryProposalListResponseDto, RemoteError> {
+        let value = self
+            .list_memory_proposals(project_id, status, limit, include_content)
+            .await?;
+        let response: MemoryProposalListResponseDto =
+            serde_json::from_value(value).map_err(|_| RemoteError::InvalidResponse)?;
+        validate_memory_proposal_list_response(response, project_id)
+    }
+
+    /// Create one proposal with optional source metadata.  The request ID is
+    /// the idempotency key and is intentionally sent on every retry.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_memory_proposal(
+        &self,
+        project_id: Uuid,
+        bot_id: Uuid,
+        task_id: Option<Uuid>,
+        run_id: Option<Uuid>,
+        summary: &str,
+        content: &str,
+        source_start: Option<i64>,
+        source_end: Option<i64>,
+        source_marker: Option<&str>,
+        request_id: Uuid,
+    ) -> Result<Value, RemoteError> {
+        self.create_memory_proposal_with_request(
+            project_id,
+            MemoryProposalCreateRequest {
+                protocol: PROTOCOL_VERSION,
+                id: None,
+                request_id,
+                bot_id,
+                task_id,
+                run_id,
+                summary: summary.to_owned(),
+                content: content.to_owned(),
+                source_start,
+                source_end,
+                source_marker: source_marker.map(str::to_owned),
+                actor_id: None,
+            },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_memory_proposal_typed(
+        &self,
+        project_id: Uuid,
+        bot_id: Uuid,
+        task_id: Option<Uuid>,
+        run_id: Option<Uuid>,
+        summary: &str,
+        content: &str,
+        source_start: Option<i64>,
+        source_end: Option<i64>,
+        source_marker: Option<&str>,
+        request_id: Uuid,
+    ) -> Result<MemoryProposalResponseDto, RemoteError> {
+        let value = self
+            .create_memory_proposal(
+                project_id,
+                bot_id,
+                task_id,
+                run_id,
+                summary,
+                content,
+                source_start,
+                source_end,
+                source_marker,
+                request_id,
+            )
+            .await?;
+        let response = typed_memory_proposal_response(value)?;
+        validate_memory_proposal_response_scope(&response, project_id, request_id)?;
+        Ok(response)
+    }
+
+    pub async fn create_memory_proposal_with_request(
+        &self,
+        project_id: Uuid,
+        request: MemoryProposalCreateRequest,
+    ) -> Result<Value, RemoteError> {
+        validate_memory_proposal_create_request(&request)?;
+        let response = self
+            .authorized(self.client.post(api_url(
+                &self.base_url,
+                &format!("/projects/{project_id}/memory-proposals"),
+            )?))
+            .json(&request)
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn create_memory_proposal_with_request_typed(
+        &self,
+        project_id: Uuid,
+        request: MemoryProposalCreateRequest,
+    ) -> Result<MemoryProposalResponseDto, RemoteError> {
+        let request_id = request.request_id;
+        let response = typed_memory_proposal_response(
+            self.create_memory_proposal_with_request(project_id, request)
+                .await?,
+        )?;
+        validate_memory_proposal_response_scope(&response, project_id, request_id)?;
+        Ok(response)
+    }
+
+    pub async fn get_memory_proposal(&self, proposal_id: Uuid) -> Result<Value, RemoteError> {
+        self.get_memory_proposal_with_content(proposal_id, true)
+            .await
+    }
+
+    pub async fn get_memory_proposal_with_content(
+        &self,
+        proposal_id: Uuid,
+        include_content: bool,
+    ) -> Result<Value, RemoteError> {
+        let mut url = api_url(&self.base_url, &format!("/memory-proposals/{proposal_id}"))?;
+        if !include_content {
+            url.query_pairs_mut()
+                .append_pair("include_content", "false");
+        }
+        let response = self
+            .authorized(self.client.get(url))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn get_memory_proposal_typed(
+        &self,
+        proposal_id: Uuid,
+    ) -> Result<MemoryProposalResponseDto, RemoteError> {
+        typed_memory_proposal_response(self.get_memory_proposal(proposal_id).await?)
+    }
+
+    pub async fn get_memory_proposal_with_content_typed(
+        &self,
+        proposal_id: Uuid,
+        include_content: bool,
+    ) -> Result<MemoryProposalResponseDto, RemoteError> {
+        typed_memory_proposal_response(
+            self.get_memory_proposal_with_content(proposal_id, include_content)
+                .await?,
+        )
+    }
+
+    pub async fn accept_memory_proposal(
+        &self,
+        proposal_id: Uuid,
+        expected_version: i64,
+        actor_id: Uuid,
+        request_id: Uuid,
+    ) -> Result<Value, RemoteError> {
+        self.transition_memory_proposal(
+            proposal_id,
+            "accept",
+            expected_version,
+            actor_id,
+            request_id,
+        )
+        .await
+    }
+
+    pub async fn accept_memory_proposal_typed(
+        &self,
+        proposal_id: Uuid,
+        expected_version: i64,
+        actor_id: Uuid,
+        request_id: Uuid,
+    ) -> Result<MemoryProposalResponseDto, RemoteError> {
+        typed_memory_proposal_transition_response(
+            self.accept_memory_proposal(proposal_id, expected_version, actor_id, request_id)
+                .await?,
+            request_id,
+        )
+    }
+
+    pub async fn reject_memory_proposal(
+        &self,
+        proposal_id: Uuid,
+        expected_version: i64,
+        actor_id: Uuid,
+        request_id: Uuid,
+    ) -> Result<Value, RemoteError> {
+        self.transition_memory_proposal(
+            proposal_id,
+            "reject",
+            expected_version,
+            actor_id,
+            request_id,
+        )
+        .await
+    }
+
+    pub async fn reject_memory_proposal_typed(
+        &self,
+        proposal_id: Uuid,
+        expected_version: i64,
+        actor_id: Uuid,
+        request_id: Uuid,
+    ) -> Result<MemoryProposalResponseDto, RemoteError> {
+        typed_memory_proposal_transition_response(
+            self.reject_memory_proposal(proposal_id, expected_version, actor_id, request_id)
+                .await?,
+            request_id,
+        )
+    }
+
+    pub async fn supersede_memory_proposal(
+        &self,
+        proposal_id: Uuid,
+        expected_version: i64,
+        actor_id: Uuid,
+        request_id: Uuid,
+    ) -> Result<Value, RemoteError> {
+        self.transition_memory_proposal(
+            proposal_id,
+            "supersede",
+            expected_version,
+            actor_id,
+            request_id,
+        )
+        .await
+    }
+
+    pub async fn supersede_memory_proposal_typed(
+        &self,
+        proposal_id: Uuid,
+        expected_version: i64,
+        actor_id: Uuid,
+        request_id: Uuid,
+    ) -> Result<MemoryProposalResponseDto, RemoteError> {
+        typed_memory_proposal_transition_response(
+            self.supersede_memory_proposal(proposal_id, expected_version, actor_id, request_id)
+                .await?,
+            request_id,
+        )
+    }
+
+    async fn transition_memory_proposal(
+        &self,
+        proposal_id: Uuid,
+        transition: &str,
+        expected_version: i64,
+        actor_id: Uuid,
+        request_id: Uuid,
+    ) -> Result<Value, RemoteError> {
+        if expected_version < 1 {
+            return Err(RemoteError::InvalidMemoryProposalVersion);
+        }
+        let response = self
+            .authorized(self.client.post(api_url(
+                &self.base_url,
+                &format!("/memory-proposals/{proposal_id}/{transition}"),
+            )?))
+            .json(&MemoryProposalTransitionRequest {
+                protocol: PROTOCOL_VERSION,
+                request_id,
+                expected_version,
+                actor_id,
+            })
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn list_proposals(
+        &self,
+        project_id: Uuid,
+        status: Option<&str>,
+        limit: Option<usize>,
+        include_content: bool,
+    ) -> Result<Value, RemoteError> {
+        self.list_memory_proposals(project_id, status, limit, include_content)
+            .await
+    }
+
+    pub async fn list_proposals_typed(
+        &self,
+        project_id: Uuid,
+        status: Option<&str>,
+        limit: Option<usize>,
+        include_content: bool,
+    ) -> Result<MemoryProposalListResponseDto, RemoteError> {
+        self.list_memory_proposals_typed(project_id, status, limit, include_content)
+            .await
+    }
+
+    pub async fn get_proposal(&self, proposal_id: Uuid) -> Result<Value, RemoteError> {
+        self.get_memory_proposal(proposal_id).await
+    }
+
+    pub async fn get_proposal_typed(
+        &self,
+        proposal_id: Uuid,
+    ) -> Result<MemoryProposalResponseDto, RemoteError> {
+        self.get_memory_proposal_typed(proposal_id).await
     }
 
     pub async fn probe_agents(&self, check_version: bool) -> Result<Value, RemoteError> {
@@ -2548,4 +2905,89 @@ impl RemoteClient {
 
 fn typed_response<T: DeserializeOwned>(value: Value) -> Result<T, RemoteError> {
     serde_json::from_value(value).map_err(|_| RemoteError::InvalidResponse)
+}
+
+fn validate_memory_proposal_source(
+    source_start: Option<i64>,
+    source_end: Option<i64>,
+) -> Result<(), RemoteError> {
+    if source_start.is_some_and(|value| value < 0)
+        || source_end.is_some_and(|value| value < 0)
+        || matches!((source_start, source_end), (Some(start), Some(end)) if end < start)
+    {
+        return Err(RemoteError::InvalidMemoryProposalSourceRange);
+    }
+    Ok(())
+}
+
+fn validate_memory_proposal_create_request(
+    request: &MemoryProposalCreateRequest,
+) -> Result<(), RemoteError> {
+    if request.protocol != PROTOCOL_VERSION {
+        return Err(RemoteError::ProtocolMismatch);
+    }
+    validate_memory_proposal_source(request.source_start, request.source_end)
+}
+
+fn validate_memory_proposal_dto(proposal: &MemoryProposalDto) -> Result<(), RemoteError> {
+    if proposal.version < 1 {
+        return Err(RemoteError::InvalidResponse);
+    }
+    validate_memory_proposal_source(proposal.source_start, proposal.source_end)
+}
+
+fn validate_memory_proposal_response(
+    response: MemoryProposalResponseDto,
+) -> Result<MemoryProposalResponseDto, RemoteError> {
+    if response.protocol != PROTOCOL_VERSION {
+        return Err(RemoteError::ProtocolMismatch);
+    }
+    validate_memory_proposal_dto(&response.proposal)?;
+    Ok(response)
+}
+
+fn typed_memory_proposal_response(value: Value) -> Result<MemoryProposalResponseDto, RemoteError> {
+    let response: MemoryProposalResponseDto =
+        serde_json::from_value(value).map_err(|_| RemoteError::InvalidResponse)?;
+    validate_memory_proposal_response(response)
+}
+
+fn validate_memory_proposal_response_scope(
+    response: &MemoryProposalResponseDto,
+    expected_project_id: Uuid,
+    expected_request_id: Uuid,
+) -> Result<(), RemoteError> {
+    if response.proposal.project_id != expected_project_id
+        || response.request_id != expected_request_id
+    {
+        return Err(RemoteError::InvalidResponse);
+    }
+    Ok(())
+}
+
+fn typed_memory_proposal_transition_response(
+    value: Value,
+    expected_request_id: Uuid,
+) -> Result<MemoryProposalResponseDto, RemoteError> {
+    let response = typed_memory_proposal_response(value)?;
+    if response.request_id != expected_request_id {
+        return Err(RemoteError::InvalidResponse);
+    }
+    Ok(response)
+}
+
+fn validate_memory_proposal_list_response(
+    response: MemoryProposalListResponseDto,
+    expected_project_id: Uuid,
+) -> Result<MemoryProposalListResponseDto, RemoteError> {
+    if response.protocol != PROTOCOL_VERSION || response.project_id != expected_project_id {
+        return Err(RemoteError::InvalidResponse);
+    }
+    for proposal in &response.proposals {
+        if proposal.project_id != expected_project_id {
+            return Err(RemoteError::InvalidResponse);
+        }
+        validate_memory_proposal_dto(proposal)?;
+    }
+    Ok(response)
 }

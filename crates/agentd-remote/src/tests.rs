@@ -1,4 +1,5 @@
 use super::*;
+use reqwest::StatusCode;
 
 #[tokio::test]
 async fn control_plane_methods_build_delivery_and_tool_requests() {
@@ -363,6 +364,284 @@ async fn bot_memory_methods_round_trip_through_server() {
         .expect("note deletes");
 
     server.abort();
+}
+
+#[tokio::test]
+async fn memory_proposal_typed_lifecycle_is_scoped_idempotent_and_redacted() {
+    let database =
+        std::sync::Arc::new(agentd_storage::Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project(
+            "typed-proposal".to_string(),
+            "/tmp/typed-proposal".to_string(),
+        )
+        .expect("project creates");
+    let other_project = database
+        .create_project(
+            "typed-proposal-other".to_string(),
+            "/tmp/typed-proposal-other".to_string(),
+        )
+        .expect("other project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "primary".to_string(),
+            "worker".to_string(),
+            serde_json::from_value(serde_json::json!("custom")).expect("agent kind parses"),
+            String::new(),
+        )
+        .expect("bot creates");
+    let second_bot = database
+        .create_bot(
+            project.id,
+            "secondary".to_string(),
+            "worker".to_string(),
+            serde_json::from_value(serde_json::json!("custom")).expect("agent kind parses"),
+            String::new(),
+        )
+        .expect("second bot creates");
+    let scopes = vec![
+        "project:read".to_string(),
+        "project:write".to_string(),
+        "run:control".to_string(),
+    ];
+    let (_, bootstrap_token) = database
+        .create_pairing_grant(
+            "typed-proposal".to_string(),
+            &scopes,
+            chrono::Utc::now() + chrono::Duration::minutes(5),
+        )
+        .expect("pairing grant creates");
+    let (_, read_bootstrap_token) = database
+        .create_pairing_grant(
+            "typed-proposal-read".to_string(),
+            &["project:read".to_string()],
+            chrono::Utc::now() + chrono::Duration::minutes(5),
+        )
+        .expect("read pairing grant creates");
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("listener binds");
+    let address = listener.local_addr().expect("listener address reads");
+    let server_database = database.clone();
+    let server =
+        tokio::spawn(
+            async move { axum::serve(listener, agentd_server::router(server_database)).await },
+        );
+    let invitation = format!("http://127.0.0.1:{}#{bootstrap_token}", address.port());
+    let client = RemoteClient::pair_with_scopes(&invitation, "typed-proposal", &scopes)
+        .await
+        .expect("pairing succeeds");
+    let read_invitation = format!("http://127.0.0.1:{}#{read_bootstrap_token}", address.port());
+    let read_client = RemoteClient::pair_with_scopes(
+        &read_invitation,
+        "typed-proposal-read",
+        &["project:read".to_string()],
+    )
+    .await
+    .expect("read pairing succeeds");
+
+    let empty = client
+        .list_memory_proposals_typed(project.id, None, None, false)
+        .await
+        .expect("empty proposal list succeeds");
+    assert!(empty.proposals.is_empty());
+
+    let request_id = Uuid::new_v4();
+    let actor_id = Uuid::new_v4();
+    let created = client
+        .create_memory_proposal_typed(
+            project.id,
+            bot.id,
+            None,
+            None,
+            "private summary /home/private/prompt.txt",
+            "private content /home/private/prompt.txt token=secret-refresh-token",
+            Some(4),
+            Some(8),
+            Some("run-output-marker"),
+            request_id,
+        )
+        .await
+        .expect("proposal creates");
+    assert_eq!(created.proposal.state, MemoryProposalStateDto::Suggested);
+    assert_eq!(created.proposal.version, 1);
+    assert!(created.proposal.content.is_none());
+    let proposal_id = created.proposal.id;
+
+    let duplicate = client
+        .create_memory_proposal_typed(
+            project.id,
+            bot.id,
+            None,
+            None,
+            "private summary /home/private/prompt.txt",
+            "private content /home/private/prompt.txt token=secret-refresh-token",
+            Some(4),
+            Some(8),
+            Some("run-output-marker"),
+            request_id,
+        )
+        .await
+        .expect("same create request retries");
+    assert_eq!(duplicate.proposal.id, proposal_id);
+
+    let conflict = client
+        .create_memory_proposal(
+            project.id,
+            second_bot.id,
+            None,
+            None,
+            "different scope",
+            "different content",
+            None,
+            None,
+            None,
+            request_id,
+        )
+        .await
+        .expect_err("same request ID with another scope conflicts");
+    assert!(matches!(
+        conflict,
+        RemoteError::HttpStatus(StatusCode::CONFLICT)
+    ));
+
+    let listed = client
+        .list_memory_proposals_typed(project.id, None, None, false)
+        .await
+        .expect("proposal list succeeds");
+    assert_eq!(listed.proposals.len(), 1);
+    assert!(listed.proposals[0].content.is_none());
+    let fetched = client
+        .get_memory_proposal_with_content_typed(proposal_id, true)
+        .await
+        .expect("proposal get succeeds");
+    assert_eq!(
+        fetched.proposal.content.as_deref(),
+        Some("private content /home/private/prompt.txt token=secret-refresh-token")
+    );
+
+    let read_create = read_client
+        .create_memory_proposal(
+            project.id,
+            bot.id,
+            None,
+            None,
+            "read scope",
+            "read scope content",
+            None,
+            None,
+            None,
+            Uuid::new_v4(),
+        )
+        .await
+        .expect_err("read-only scope cannot create");
+    assert!(matches!(
+        read_create,
+        RemoteError::HttpStatus(StatusCode::FORBIDDEN)
+    ));
+
+    let version_conflict = client
+        .accept_memory_proposal(proposal_id, 2, actor_id, Uuid::new_v4())
+        .await
+        .expect_err("stale proposal version conflicts");
+    assert!(matches!(
+        version_conflict,
+        RemoteError::HttpStatus(StatusCode::CONFLICT)
+    ));
+
+    let accepted_request_id = Uuid::new_v4();
+    let accepted = client
+        .accept_memory_proposal_typed(proposal_id, 1, actor_id, accepted_request_id)
+        .await
+        .expect("proposal accepts");
+    assert_eq!(accepted.proposal.state, MemoryProposalStateDto::Accepted);
+    assert_eq!(accepted.proposal.version, 2);
+    assert_eq!(accepted.request_id, accepted_request_id);
+    assert!(accepted.proposal.content.is_none());
+    assert!(database
+        .get_bot(bot.id)
+        .expect("bot reads")
+        .memory_markdown
+        .contains("private content /home/private/prompt.txt"));
+
+    let accepted_retry = client
+        .accept_memory_proposal_typed(proposal_id, 1, actor_id, accepted_request_id)
+        .await
+        .expect("same accept request retries");
+    assert_eq!(accepted_retry.operation_id, accepted.operation_id);
+    assert_eq!(accepted_retry.proposal.version, 2);
+    let memory_after_retry = database
+        .get_bot(bot.id)
+        .expect("bot reads after retry")
+        .memory_markdown;
+    assert_eq!(
+        memory_after_retry
+            .matches("private content /home/private/prompt.txt")
+            .count(),
+        1
+    );
+
+    let cross_project = client
+        .create_memory_proposal(
+            other_project.id,
+            bot.id,
+            None,
+            None,
+            "cross project",
+            "cross project content",
+            None,
+            None,
+            None,
+            Uuid::new_v4(),
+        )
+        .await
+        .expect_err("cross-project bot reference is rejected");
+    assert!(matches!(
+        cross_project,
+        RemoteError::HttpStatus(StatusCode::FORBIDDEN)
+    ));
+
+    let debug = format!("{fetched:?}");
+    let display = fetched.to_string();
+    for secret in [
+        "private content",
+        "/home/private/prompt.txt",
+        "secret-refresh-token",
+    ] {
+        assert!(!debug.contains(secret));
+        assert!(!display.contains(secret));
+    }
+    let redacted_unknown: MemoryProposalResponseDto = serde_json::from_value(serde_json::json!({
+        "protocol": 1,
+        "operation_id": accepted.operation_id,
+        "request_id": accepted_request_id,
+        "proposal": {
+            "id": proposal_id,
+            "project_id": project.id,
+            "bot_id": bot.id,
+            "summary": "summary",
+            "content": "private content",
+            "content_hash": "hash",
+            "state": "accepted",
+            "request_id": request_id,
+            "version": 2,
+            "created_at": "now",
+            "updated_at": "now",
+            "prompt": "private prompt",
+            "path": "/absolute/private/path",
+            "token": "secret-refresh-token"
+        }
+    }))
+    .expect("unknown proposal fields are ignored");
+    let unknown_debug = format!("{redacted_unknown:?}");
+    assert!(!unknown_debug.contains("private content"));
+    assert!(!unknown_debug.contains("private prompt"));
+    assert!(!unknown_debug.contains("/absolute/private/path"));
+    assert!(!unknown_debug.contains("secret-refresh-token"));
+
+    server.abort();
+    let _ = server.await;
 }
 
 #[test]
