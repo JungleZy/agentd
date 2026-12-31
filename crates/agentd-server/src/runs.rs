@@ -848,41 +848,149 @@ pub(crate) fn spawn_run_reconciler(
         let Ok(status) = processes.wait(process_id).await else {
             return;
         };
-        let next_status = match status {
-            ProcessStatus::Exited(Some(0)) => agentd_domain::RunStatus::Completed,
-            ProcessStatus::Stopped => agentd_domain::RunStatus::Cancelled,
-            ProcessStatus::Exited(_) | ProcessStatus::Failed => agentd_domain::RunStatus::Failed,
-            ProcessStatus::Starting | ProcessStatus::Running => return,
-        };
-        let Ok(run) = database.get_run(run_id) else {
-            return;
-        };
-        if !matches!(
-            run.status,
-            agentd_domain::RunStatus::Starting | agentd_domain::RunStatus::Running
-        ) {
-            return;
-        }
-        if let Ok(updated) = database.update_run(run.id, run.version, next_status, Some(process_id))
-        {
-            let task_status = match next_status {
-                agentd_domain::RunStatus::Completed => Some(TaskStatus::Review),
-                agentd_domain::RunStatus::Failed => Some(TaskStatus::Failed),
-                _ => None,
-            };
-            if let Some(task_status) = task_status {
-                let _ = update_task_status_for_run(&database, &updated, task_status);
-            }
-            let worktree_status = match next_status {
-                agentd_domain::RunStatus::Completed => WorktreeStatus::Review,
-                agentd_domain::RunStatus::Cancelled | agentd_domain::RunStatus::Failed => {
-                    WorktreeStatus::Retained
-                }
-                _ => return,
-            };
-            update_worktree_status_for_run(&database, &updated, worktree_status);
-        }
+        reconcile_run(&database, run_id, process_id, status);
     });
+}
+
+fn reconcile_run(
+    database: &Database,
+    run_id: RunId,
+    process_id: ProcessId,
+    process_status: ProcessStatus,
+) {
+    let Some(next_status) = run_status_for_process(process_status) else {
+        return;
+    };
+    let Ok(run) = database.get_run(run_id) else {
+        return;
+    };
+
+    // stop_run_inner persists cancellation before the process waiter wakes up.
+    // Reconcile that already-terminal state here so cancelled runs get the
+    // same journal treatment as runs transitioned by this function.
+    if !matches!(
+        run.status,
+        agentd_domain::RunStatus::Starting | agentd_domain::RunStatus::Running
+    ) {
+        if matches!(
+            run.status,
+            agentd_domain::RunStatus::Completed
+                | agentd_domain::RunStatus::Failed
+                | agentd_domain::RunStatus::Cancelled
+        ) {
+            record_run_journal_or_report(database, &run, process_status);
+        }
+        return;
+    }
+
+    let Ok(updated) = database.update_run(run.id, run.version, next_status, Some(process_id))
+    else {
+        return;
+    };
+    let task_status = match next_status {
+        agentd_domain::RunStatus::Completed => Some(TaskStatus::Review),
+        agentd_domain::RunStatus::Failed => Some(TaskStatus::Failed),
+        _ => None,
+    };
+    if let Some(task_status) = task_status {
+        let _ = update_task_status_for_run(database, &updated, task_status);
+    }
+    let worktree_status = match next_status {
+        agentd_domain::RunStatus::Completed => WorktreeStatus::Review,
+        agentd_domain::RunStatus::Cancelled | agentd_domain::RunStatus::Failed => {
+            WorktreeStatus::Retained
+        }
+        _ => return,
+    };
+    update_worktree_status_for_run(database, &updated, worktree_status);
+    record_run_journal_or_report(database, &updated, process_status);
+}
+
+fn run_status_for_process(status: ProcessStatus) -> Option<agentd_domain::RunStatus> {
+    match status {
+        ProcessStatus::Exited(Some(0)) => Some(agentd_domain::RunStatus::Completed),
+        ProcessStatus::Stopped => Some(agentd_domain::RunStatus::Cancelled),
+        ProcessStatus::Exited(_) | ProcessStatus::Failed => Some(agentd_domain::RunStatus::Failed),
+        ProcessStatus::Starting | ProcessStatus::Running => None,
+    }
+}
+
+fn run_status_label(status: agentd_domain::RunStatus) -> &'static str {
+    match status {
+        agentd_domain::RunStatus::Queued => "queued",
+        agentd_domain::RunStatus::Starting => "starting",
+        agentd_domain::RunStatus::Running => "running",
+        agentd_domain::RunStatus::WaitingUser => "waiting_user",
+        agentd_domain::RunStatus::Completed => "completed",
+        agentd_domain::RunStatus::Failed => "failed",
+        agentd_domain::RunStatus::CancelRequested => "cancel_requested",
+        agentd_domain::RunStatus::Cancelled => "cancelled",
+    }
+}
+
+fn run_journal_summary(
+    run_status: agentd_domain::RunStatus,
+    process_status: ProcessStatus,
+) -> String {
+    let result = match process_status {
+        ProcessStatus::Exited(Some(code)) => format!("exit_code={code}"),
+        ProcessStatus::Exited(None) => "exit_code=unknown".to_string(),
+        ProcessStatus::Stopped => "stopped".to_string(),
+        ProcessStatus::Failed => "process_failed".to_string(),
+        ProcessStatus::Starting | ProcessStatus::Running => "process_incomplete".to_string(),
+    };
+    // record_bot_run_journal resolves the persisted task title and status,
+    // bounds and sanitizes the summary, and appends the run marker atomically.
+    format!("status={} result={result}", run_status_label(run_status))
+}
+
+const RUN_JOURNAL_ERROR_BODY: &str = "run error: bot_run_journal_write_failed";
+
+fn record_run_journal_or_report(
+    database: &Database,
+    run: &agentd_domain::BotRun,
+    process_status: ProcessStatus,
+) {
+    let summary = run_journal_summary(run.status, process_status);
+    if database.record_bot_run_journal(run.id, &summary).is_ok() {
+        return;
+    }
+
+    // Keep the terminal run state authoritative while publishing a bounded,
+    // stable error message. create_run_message also emits the normal persisted
+    // message event with the run ID, without putting a storage error string in
+    // the event payload.
+    tracing::error!(
+        run_id = %run.id,
+        error_code = "bot_run_journal_write_failed",
+        "run journal write failed"
+    );
+    let already_reported = database
+        .list_run_messages(run.id)
+        .map(|messages| {
+            messages.iter().any(|message| {
+                message.role == MessageRole::System && message.body == RUN_JOURNAL_ERROR_BODY
+            })
+        })
+        .unwrap_or(false);
+    if already_reported {
+        return;
+    }
+    if database
+        .create_run_message(
+            run.id,
+            MessageRole::System,
+            RUN_JOURNAL_ERROR_BODY.to_string(),
+            None,
+        )
+        .is_err()
+    {
+        tracing::error!(
+            run_id = %run.id,
+            error_code = "bot_run_journal_error_event_failed",
+            "run journal error event failed"
+        );
+    }
 }
 
 pub(crate) fn update_task_status_for_run(
@@ -1086,5 +1194,240 @@ scopes = ["project:read"]
         .expect("MCP config parses");
         assert_eq!(config.auto_attach_mcp, Some(false));
         assert_eq!(config.servers[0].name.as_deref(), Some("repo"));
+    }
+}
+
+#[cfg(test)]
+mod reconcile_tests {
+    use super::*;
+
+    fn running_run(
+        database: &Database,
+        task_title: String,
+    ) -> (agentd_domain::BotId, agentd_domain::BotRun, ProcessId) {
+        let project = database
+            .create_project(
+                "reconcile-project".to_string(),
+                "/tmp/reconcile".to_string(),
+            )
+            .expect("project creates");
+        let bot = database
+            .create_bot(
+                project.id,
+                "worker".to_string(),
+                "developer".to_string(),
+                AgentKind::Custom,
+                String::new(),
+            )
+            .expect("bot creates");
+        let task = database
+            .create_task(project.id, task_title, String::new(), Some(bot.id))
+            .expect("task creates");
+        let task = database
+            .transition_task(task.id, task.version, TaskStatus::Ready)
+            .expect("task becomes ready");
+        let (dispatched_task, run) = database
+            .dispatch_task(project.id, task.id, bot.id, None)
+            .expect("run dispatches");
+        let process_id = Uuid::new_v4();
+        let starting = database
+            .update_run(
+                run.id,
+                run.version,
+                agentd_domain::RunStatus::Starting,
+                Some(process_id),
+            )
+            .expect("run starts");
+        let running = database
+            .update_run(
+                starting.id,
+                starting.version,
+                agentd_domain::RunStatus::Running,
+                Some(process_id),
+            )
+            .expect("run becomes active");
+        database
+            .transition_task(
+                dispatched_task.id,
+                dispatched_task.version,
+                TaskStatus::Running,
+            )
+            .expect("task becomes active");
+        (bot.id, running, process_id)
+    }
+
+    #[test]
+    fn reconcile_records_completed_failed_and_cancelled_journals_once() {
+        let cases = [
+            (
+                ProcessStatus::Exited(Some(0)),
+                agentd_domain::RunStatus::Completed,
+                "[status:completed]",
+                "result=exit_code=0",
+            ),
+            (
+                ProcessStatus::Exited(Some(9)),
+                agentd_domain::RunStatus::Failed,
+                "[status:failed]",
+                "result=exit_code=9",
+            ),
+            (
+                ProcessStatus::Stopped,
+                agentd_domain::RunStatus::Cancelled,
+                "[status:cancelled]",
+                "result=stopped",
+            ),
+        ];
+
+        for (process_status, expected_status, status_marker, result_marker) in cases {
+            let database = Database::open_in_memory().expect("database opens");
+            let (bot_id, run, process_id) = running_run(&database, "journal task".to_string());
+            reconcile_run(&database, run.id, process_id, process_status);
+
+            let updated = database.get_run(run.id).expect("run loads");
+            assert_eq!(updated.status, expected_status);
+            let notes = database
+                .list_bot_memory_notes(bot_id)
+                .expect("journal notes list");
+            assert_eq!(notes.len(), 1);
+            assert!(notes[0].content.contains(status_marker));
+            assert!(notes[0].content.contains(result_marker));
+            assert_eq!(
+                notes[0]
+                    .content
+                    .matches(&format!("[run:{}]", run.id))
+                    .count(),
+                1
+            );
+            let event_count = database.list_events_after(0).expect("events list").len();
+
+            // A second reconcile observes the terminal state. The storage
+            // marker makes this retry a no-op for both the note and event.
+            reconcile_run(&database, run.id, process_id, process_status);
+            assert_eq!(
+                database
+                    .list_events_after(0)
+                    .expect("events list after retry")
+                    .len(),
+                event_count
+            );
+            let repeated_notes = database
+                .list_bot_memory_notes(bot_id)
+                .expect("repeated journal notes list");
+            assert_eq!(repeated_notes.len(), 1);
+            assert_eq!(
+                repeated_notes[0]
+                    .content
+                    .matches(&format!("[run:{}]", run.id))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn reconcile_journal_sanitizes_long_control_character_task_titles() {
+        let database = Database::open_in_memory().expect("database opens");
+        let task_title = format!("{}\n\t{}", "long-title".repeat(80), '\u{0007}');
+        let (bot_id, run, process_id) = running_run(&database, task_title);
+        reconcile_run(
+            &database,
+            run.id,
+            process_id,
+            ProcessStatus::Exited(Some(0)),
+        );
+
+        let notes = database
+            .list_bot_memory_notes(bot_id)
+            .expect("journal notes list");
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].content.len() < 256 * 1024);
+        assert!(!notes[0]
+            .content
+            .lines()
+            .any(|line| line.chars().any(char::is_control)));
+        assert_eq!(
+            notes[0]
+                .content
+                .matches(&format!("[run:{}]", run.id))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn journal_failure_reports_controlled_run_error_without_changing_terminal_state() {
+        let database = Database::open_in_memory().expect("database opens");
+        let (bot_id, run, process_id) = running_run(&database, "journal failure".to_string());
+        database
+            .upsert_bot_memory_note(
+                bot_id,
+                format!("journal/{}", Utc::now().format("%Y-%m-%d")),
+                "m".repeat(256 * 1024),
+                None,
+            )
+            .expect("journal note fills its bounded limit");
+
+        reconcile_run(
+            &database,
+            run.id,
+            process_id,
+            ProcessStatus::Exited(Some(1)),
+        );
+
+        let updated = database.get_run(run.id).expect("run loads");
+        assert_eq!(updated.status, agentd_domain::RunStatus::Failed);
+        let notes = database
+            .list_bot_memory_notes(bot_id)
+            .expect("journal notes list");
+        assert_eq!(notes.len(), 1);
+        assert!(!notes[0].content.contains(&format!("[run:{}]", run.id)));
+        let messages = database
+            .list_run_messages(run.id)
+            .expect("run messages list");
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| {
+                    message.role == MessageRole::System && message.body == RUN_JOURNAL_ERROR_BODY
+                })
+                .count(),
+            1
+        );
+        let error_message = messages
+            .iter()
+            .find(|message| message.body == RUN_JOURNAL_ERROR_BODY)
+            .expect("controlled error message");
+        let error_event = database
+            .list_events_after(0)
+            .expect("events list")
+            .into_iter()
+            .find(|event| event.entity_id == error_message.id.to_string())
+            .expect("controlled error event");
+        assert_eq!(error_event.name, "message.created");
+        assert_eq!(error_event.payload["run_id"], serde_json::json!(run.id));
+        assert_eq!(error_event.payload["role"], "system");
+
+        // A retry does not create another controlled error event or alter the
+        // already-persisted terminal state.
+        reconcile_run(
+            &database,
+            run.id,
+            process_id,
+            ProcessStatus::Exited(Some(1)),
+        );
+        assert_eq!(
+            database
+                .list_run_messages(run.id)
+                .expect("run messages after retry")
+                .iter()
+                .filter(|message| message.body == RUN_JOURNAL_ERROR_BODY)
+                .count(),
+            1
+        );
+        assert_eq!(
+            database.get_run(run.id).expect("run reloads").status,
+            agentd_domain::RunStatus::Failed
+        );
     }
 }
