@@ -63,6 +63,7 @@ async fn health_endpoint_is_available() {
         Database::open_in_memory().expect("database opens"),
     ));
     let response = app
+        .clone()
         .oneshot(
             Request::builder()
                 .uri("/api/v1/health")
@@ -775,6 +776,228 @@ async fn start_agent_injects_bot_soul_and_memory_context() {
     assert!(output.contains("be calm"), "output was {output:?}");
     assert!(output.contains("## MEMORY.md"), "output was {output:?}");
     assert!(output.contains("remember this"), "output was {output:?}");
+    let _ = tokio::fs::remove_dir_all(root).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn start_agent_attaches_project_mcp_and_model_only_with_granted_scope() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!("agentd-launch-options-{}", Uuid::new_v4()));
+    tokio::fs::create_dir_all(root.join(".agentd"))
+        .await
+        .expect("project root creates");
+    let script = root.join("agent.sh");
+    tokio::fs::write(
+        &script,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 0; fi\nprintf '%s|%s' \"$AGENTD_MODEL\" \"$AGENTD_MCP_SERVERS_JSON\" > observed-launch-options.txt\n",
+    )
+    .await
+    .expect("script writes");
+    let mut permissions = tokio::fs::metadata(&script)
+        .await
+        .expect("script metadata reads")
+        .permissions();
+    permissions.set_mode(0o755);
+    tokio::fs::set_permissions(&script, permissions)
+        .await
+        .expect("script permissions set");
+    tokio::fs::write(
+        root.join(".agentd/project.toml"),
+        r#"name = "launch-options"
+auto_attach_mcp = true
+
+[mcp_servers.repo]
+command = "repo-mcp"
+args = ["--root", "project"]
+scopes = ["project:read"]
+"#,
+    )
+    .await
+    .expect("project config writes");
+
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project(
+            "launch-options".to_string(),
+            root.to_string_lossy().to_string(),
+        )
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot creates");
+    let task = database
+        .create_task(
+            project.id,
+            "launch options".to_string(),
+            String::new(),
+            Some(bot.id),
+        )
+        .expect("task creates");
+    let task = database
+        .transition_task(task.id, task.version, TaskStatus::Ready)
+        .expect("task ready");
+    let (_, run) = database
+        .dispatch_task(project.id, task.id, bot.id, None)
+        .expect("run dispatches");
+    let (_, full_scope_token) = issue_test_client(&database);
+    let processes = ProcessManager::default();
+    let app = router_with_state(AppState {
+        database: database.clone(),
+        processes: processes.clone(),
+        worktrees: GitWorktreeManager,
+        artifact_root: root.join("artifacts"),
+        artifact_upload_lock: Arc::new(tokio::sync::Mutex::new(())),
+    });
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/runs/{}/start-agent", run.id))
+                .header("authorization", format!("Bearer {full_scope_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "command_override": "./agent.sh",
+                        "model": "custom-model",
+                        "auto_attach_mcp": true
+                    })
+                    .to_string(),
+                ))
+                .expect("launch request builds"),
+        )
+        .await
+        .expect("launch response arrives");
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let response_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("launch response body reads"),
+    )
+    .expect("launch response parses");
+    let process_id = response_body["process_id"]
+        .as_str()
+        .expect("process id is returned")
+        .parse::<ProcessId>()
+        .expect("process id parses");
+    processes
+        .wait(process_id)
+        .await
+        .expect("launch process exits");
+    let observed = tokio::fs::read_to_string(root.join("observed-launch-options.txt"))
+        .await
+        .expect("launch observations read");
+    let (model, mcp_json) = observed
+        .split_once('|')
+        .expect("launch observations contain separator");
+    assert_eq!(model, "custom-model");
+    let mcp: serde_json::Value = serde_json::from_str(mcp_json).expect("MCP JSON parses");
+    assert_eq!(mcp["mcpServers"]["repo"]["command"], "repo-mcp");
+    assert_eq!(mcp["mcpServers"]["repo"]["args"][0], "--root");
+
+    let limited_token = issue_scoped_test_client(&database, &["run:control"]);
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/runs/{}/restart", run.id))
+                .header("authorization", format!("Bearer {limited_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "command_override": "./agent.sh",
+                        "model": "custom-model",
+                        "auto_attach_mcp": true
+                    })
+                    .to_string(),
+                ))
+                .expect("restart request builds"),
+        )
+        .await
+        .expect("restart response arrives");
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let response_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("restart response body reads"),
+    )
+    .expect("restart response parses");
+    let process_id = response_body["process_id"]
+        .as_str()
+        .expect("restart process id is returned")
+        .parse::<ProcessId>()
+        .expect("restart process id parses");
+    processes
+        .wait(process_id)
+        .await
+        .expect("restart process exits");
+    let observed = tokio::fs::read_to_string(root.join("observed-launch-options.txt"))
+        .await
+        .expect("limited launch observations read");
+    let (model, mcp_json) = observed
+        .split_once('|')
+        .expect("limited observations contain separator");
+    assert_eq!(model, "custom-model");
+    assert!(
+        mcp_json.is_empty(),
+        "ungranted MCP scope was injected: {mcp_json}"
+    );
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/runs/{}/restart", run.id))
+                .header("authorization", format!("Bearer {full_scope_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "command_override": "./agent.sh",
+                        "model": "custom-model",
+                        "auto_attach_mcp": false
+                    })
+                    .to_string(),
+                ))
+                .expect("disabled MCP restart request builds"),
+        )
+        .await
+        .expect("disabled MCP restart response arrives");
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let response_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("disabled MCP response body reads"),
+    )
+    .expect("disabled MCP response parses");
+    let process_id = response_body["process_id"]
+        .as_str()
+        .expect("disabled MCP process id is returned")
+        .parse::<ProcessId>()
+        .expect("disabled MCP process id parses");
+    processes
+        .wait(process_id)
+        .await
+        .expect("disabled MCP process exits");
+    let observed = tokio::fs::read_to_string(root.join("observed-launch-options.txt"))
+        .await
+        .expect("disabled MCP observations read");
+    let (model, mcp_json) = observed
+        .split_once('|')
+        .expect("disabled observations contain separator");
+    assert_eq!(model, "custom-model");
+    assert!(
+        mcp_json.is_empty(),
+        "MCP was attached without explicit opt-in: {mcp_json}"
+    );
     let _ = tokio::fs::remove_dir_all(root).await;
 }
 

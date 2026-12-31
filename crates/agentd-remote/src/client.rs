@@ -135,6 +135,123 @@ impl RemoteClient {
             .map_err(|_| RemoteError::InvalidResponse)
     }
 
+    /// Start an Agent through the Host adapter.  The payload is generic so
+    /// callers can use [`StartAgentRequest`] or another compatible additive
+    /// request representation without the remote client re-encoding it.
+    pub async fn start_agent<T: Serialize>(
+        &self,
+        run_id: Uuid,
+        request: T,
+    ) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.post(api_url(
+                &self.base_url,
+                &format!("/runs/{run_id}/start-agent"),
+            )?))
+            .json(&request)
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    /// Restart a completed Agent Run with the same launch options accepted by
+    /// [`start_agent`].
+    pub async fn restart_agent<T: Serialize>(
+        &self,
+        run_id: Uuid,
+        request: T,
+    ) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(
+                self.client
+                    .post(api_url(&self.base_url, &format!("/runs/{run_id}/restart"))?),
+            )
+            .json(&request)
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    /// Build and send a launch request without requiring callers to assemble
+    /// the wire struct manually.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_agent_with_options(
+        &self,
+        run_id: Uuid,
+        command_override: Option<&str>,
+        args: &[String],
+        task_prompt: Option<&str>,
+        model: Option<&str>,
+        auto_attach_mcp: bool,
+        env_secret_refs: &[crate::SecretEnvBinding],
+    ) -> Result<Value, RemoteError> {
+        self.start_agent(
+            run_id,
+            crate::StartAgentRequest {
+                command_override: command_override.map(str::to_owned),
+                args: args.to_vec(),
+                task_prompt: task_prompt.map(str::to_owned),
+                model: model.map(str::to_owned),
+                auto_attach_mcp,
+                env_secret_refs: env_secret_refs.to_vec(),
+                ..crate::StartAgentRequest::default()
+            },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn restart_agent_with_options(
+        &self,
+        run_id: Uuid,
+        command_override: Option<&str>,
+        args: &[String],
+        task_prompt: Option<&str>,
+        model: Option<&str>,
+        auto_attach_mcp: bool,
+        env_secret_refs: &[crate::SecretEnvBinding],
+    ) -> Result<Value, RemoteError> {
+        self.restart_agent(
+            run_id,
+            crate::StartAgentRequest {
+                command_override: command_override.map(str::to_owned),
+                args: args.to_vec(),
+                task_prompt: task_prompt.map(str::to_owned),
+                model: model.map(str::to_owned),
+                auto_attach_mcp,
+                env_secret_refs: env_secret_refs.to_vec(),
+                ..crate::StartAgentRequest::default()
+            },
+        )
+        .await
+    }
+
+    /// Explicitly named aliases for callers that use the endpoint's full
+    /// terminology.
+    pub async fn start_agent_run<T: Serialize>(
+        &self,
+        run_id: Uuid,
+        request: T,
+    ) -> Result<Value, RemoteError> {
+        self.start_agent(run_id, request).await
+    }
+
+    pub async fn restart_agent_run<T: Serialize>(
+        &self,
+        run_id: Uuid,
+        request: T,
+    ) -> Result<Value, RemoteError> {
+        self.restart_agent(run_id, request).await
+    }
+
     pub async fn retry_task(
         &self,
         task_id: Uuid,

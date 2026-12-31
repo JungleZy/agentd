@@ -26,8 +26,8 @@ pub(crate) async fn start_agent_run(
     Path(run_id): Path<RunId>,
     Json(request): Json<StartAgentRunRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    authenticate(&headers, &state, "run:control")?;
-    launch_agent_run(state, run_id, request).await
+    let client = authenticate(&headers, &state, "run:control")?;
+    launch_agent_run(state, run_id, request, &client.granted_scopes).await
 }
 
 pub(crate) async fn run_mcp_config(
@@ -88,7 +88,7 @@ pub(crate) async fn restart_run(
     Path(run_id): Path<RunId>,
     Json(request): Json<StartAgentRunRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    authenticate(&headers, &state, "run:control")?;
+    let client = authenticate(&headers, &state, "run:control")?;
     let run = state.database.get_run(run_id)?;
     if matches!(
         run.status,
@@ -107,7 +107,8 @@ pub(crate) async fn restart_run(
         run.bot_id,
         run.worktree_path.clone(),
     )?;
-    let (status, Json(mut response)) = launch_agent_run(state, replacement.id, request).await?;
+    let (status, Json(mut response)) =
+        launch_agent_run(state, replacement.id, request, &client.granted_scopes).await?;
     response["restarted_from"] = json!(run.id);
     Ok((status, Json(response)))
 }
@@ -116,13 +117,17 @@ async fn launch_agent_run(
     state: AppState,
     run_id: RunId,
     request: StartAgentRunRequest,
+    granted_scopes: &[String],
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let secret_env = resolve_secret_env_refs(&state, &request.env_secret_refs).await?;
     let run = state.database.get_run(run_id)?;
     let bot = state.database.get_bot(run.bot_id)?;
     let task = state.database.get_task(run.task_id)?;
     let project = state.database.get_project(run.project_id)?;
-    let working_directory = run.worktree_path.clone().unwrap_or(project.root_path);
+    let working_directory = run
+        .worktree_path
+        .clone()
+        .unwrap_or_else(|| project.root_path.clone());
     let launch_request = AgentLaunchRequest {
         kind: run.agent_kind,
         command_override: request.command_override,
@@ -137,15 +142,21 @@ async fn launch_agent_run(
             }
         }),
     };
-    let launch_plan = build_launch_plan(
-        &launch_request,
-        &AgentLaunchOptions::default()
-            .with_launch_mode(LaunchMode::InteractivePty)
-            .with_prompt_delivery(PromptDelivery::PtyStdin)
-            .with_preflight_probe(true)
-            .with_resolve_program_path(true)
-            .with_probe_options(AgentProbeOptions::default().with_working_dir(working_directory)),
-    )?;
+    let mut launch_options = AgentLaunchOptions::default()
+        .with_launch_mode(LaunchMode::InteractivePty)
+        .with_prompt_delivery(PromptDelivery::PtyStdin)
+        .with_preflight_probe(true)
+        .with_resolve_program_path(true)
+        .with_probe_options(AgentProbeOptions::default().with_working_dir(working_directory));
+    if let Some(model) = request.model.as_deref() {
+        launch_options = launch_options.try_with_model(model.to_string())?;
+    }
+    if request.auto_attach_mcp {
+        for server in load_project_mcp_servers(&project.root_path, granted_scopes).await? {
+            launch_options = launch_options.try_with_mcp_server(server)?;
+        }
+    }
+    let launch_plan = build_launch_plan(&launch_request, &launch_options)?;
     let redacted_values = secret_env
         .iter()
         .map(|(_, value)| value.clone())
@@ -174,6 +185,387 @@ async fn launch_agent_run(
     )
     .await?;
     Ok((status, Json(response)))
+}
+
+#[derive(Debug, Default)]
+struct ProjectMcpConfig {
+    auto_attach_mcp: Option<bool>,
+    servers: Vec<ProjectMcpServerConfig>,
+}
+
+#[derive(Debug, Default)]
+struct ProjectMcpServerConfig {
+    name: Option<String>,
+    command: Option<String>,
+    args: Vec<String>,
+    scopes: Vec<String>,
+    enabled: bool,
+}
+
+/// Read the portable MCP portion of `.agentd/project.toml` without adding a
+/// TOML dependency to the server crate.  The project config grammar already
+/// accepts basic strings, booleans, and string arrays, which are the only
+/// values needed for launch-time MCP declarations.
+async fn load_project_mcp_servers(
+    project_root: &str,
+    granted_scopes: &[String],
+) -> Result<Vec<McpStdioServerConfig>, ApiError> {
+    let config_candidate = FsPath::new(project_root)
+        .join(".agentd")
+        .join("project.toml");
+    let metadata = match tokio::fs::symlink_metadata(&config_candidate).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => {
+            return Err(ApiError::BadRequest(
+                "project MCP configuration unavailable".to_string(),
+            ))
+        }
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > 1024 * 1024 {
+        return Err(ApiError::BadRequest(
+            "project MCP configuration unavailable".to_string(),
+        ));
+    }
+    let (config_path, _) = resolve_project_path(project_root, ".agentd/project.toml", false)
+        .await
+        .map_err(|_| ApiError::BadRequest("project MCP configuration unavailable".to_string()))?;
+    let text = tokio::fs::read_to_string(config_path)
+        .await
+        .map_err(|_| ApiError::BadRequest("project MCP configuration unavailable".to_string()))?;
+    let config = parse_project_mcp_config(&text)
+        .map_err(|_| ApiError::BadRequest("project MCP configuration unavailable".to_string()))?;
+
+    // A project may disable this feature globally.  The request still has to
+    // opt in explicitly, so callers never get MCP attachment as a side effect
+    // of merely creating a project config.
+    if config.auto_attach_mcp == Some(false) {
+        return Ok(Vec::new());
+    }
+
+    let mut output = Vec::new();
+    for server in config.servers {
+        if !server.enabled {
+            continue;
+        }
+        // A configured scope is a requirement for this MCP server.  Requiring
+        // every declared scope prevents a caller with only a partial grant
+        // from receiving a server that was configured for broader access.
+        let required_scopes = if server.scopes.is_empty() {
+            // MCP servers without an explicit declaration are treated as
+            // project tools, so a caller still needs the least-privileged
+            // project read grant before one can be attached.
+            ["project:read".to_string()].to_vec()
+        } else {
+            server.scopes.clone()
+        };
+        if required_scopes
+            .iter()
+            .any(|scope| !granted_scopes.iter().any(|granted| granted == scope))
+        {
+            continue;
+        }
+        let Some(name) = server.name else {
+            return Err(ApiError::BadRequest(
+                "project MCP configuration unavailable".to_string(),
+            ));
+        };
+        let Some(command) = server.command else {
+            return Err(ApiError::BadRequest(
+                "project MCP configuration unavailable".to_string(),
+            ));
+        };
+        output.push(
+            McpStdioServerConfig::new(name, command, server.args).map_err(ApiError::Adapter)?,
+        );
+    }
+    Ok(output)
+}
+
+fn parse_project_mcp_config(text: &str) -> Result<ProjectMcpConfig, ()> {
+    let mut config = ProjectMcpConfig::default();
+    let mut section = String::new();
+    let mut current_server = None;
+
+    for raw_line in text.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("[[") {
+            let table = line
+                .strip_prefix("[[")
+                .and_then(|value| value.strip_suffix("]]"));
+            let Some(table) = table.map(str::trim) else {
+                return Err(());
+            };
+            if is_mcp_array_table(table) {
+                config.servers.push(ProjectMcpServerConfig {
+                    enabled: true,
+                    ..ProjectMcpServerConfig::default()
+                });
+                current_server = Some(config.servers.len() - 1);
+                section = table.to_string();
+            } else {
+                current_server = None;
+                section = table.to_string();
+            }
+            continue;
+        }
+        if line.starts_with('[') {
+            let table = line
+                .strip_prefix('[')
+                .and_then(|value| value.strip_suffix(']'));
+            let Some(table) = table.map(str::trim).filter(|value| !value.is_empty()) else {
+                return Err(());
+            };
+            section = table.to_string();
+            current_server = server_index_for_section(&config.servers, table);
+            if current_server.is_none() {
+                if let Some(name) = server_name_for_section(table) {
+                    config.servers.push(ProjectMcpServerConfig {
+                        name: Some(name),
+                        enabled: true,
+                        ..ProjectMcpServerConfig::default()
+                    });
+                    current_server = Some(config.servers.len() - 1);
+                }
+            }
+            continue;
+        }
+
+        let Some((raw_key, raw_value)) = line.split_once('=') else {
+            return Err(());
+        };
+        let key = raw_key.trim();
+        let value = raw_value.trim();
+        if key.is_empty() || !valid_config_key(key) || sensitive_config_key(key) {
+            return Err(());
+        }
+        if let Some(index) = current_server {
+            let server = config.servers.get_mut(index).ok_or(())?;
+            match key {
+                "name" => server.name = Some(parse_toml_string(value)?),
+                "command" => server.command = Some(parse_toml_string(value)?),
+                "args" => server.args = parse_toml_string_array(value)?,
+                "scopes" | "required_scopes" | "allowed_scopes" => {
+                    server.scopes = parse_scope_values(value)?
+                }
+                "scope" | "required_scope" => server.scopes = parse_scope_values(value)?,
+                "enabled" => server.enabled = parse_toml_bool(value)?,
+                _ => return Err(()),
+            }
+            continue;
+        }
+
+        if section == "mcp_servers" || section == "mcp.servers" {
+            if value.starts_with('{') && value.ends_with('}') {
+                config
+                    .servers
+                    .push(parse_inline_mcp_server(value, Some(key.to_string()))?);
+                continue;
+            }
+            return Err(());
+        }
+        if section.is_empty() && key == "mcp_servers" {
+            for server in parse_inline_mcp_server_array(value)? {
+                config.servers.push(server);
+            }
+            continue;
+        }
+
+        if key == "auto_attach_mcp"
+            && (section.is_empty() || section == "agent" || section == "launch" || section == "mcp")
+        {
+            config.auto_attach_mcp = Some(parse_toml_bool(value)?);
+        }
+    }
+    Ok(config)
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut quoted = None;
+    let mut escaped = false;
+    for (index, character) in line.char_indices() {
+        match (quoted, character) {
+            (None, '#') => return &line[..index],
+            (None, '"') | (None, '\'') => quoted = Some(character),
+            (Some(delimiter), character) if character == delimiter && !escaped => quoted = None,
+            _ => {}
+        }
+        escaped = character == '\\' && !escaped;
+        if character != '\\' {
+            escaped = false;
+        }
+    }
+    line
+}
+
+fn valid_config_key(key: &str) -> bool {
+    key.chars()
+        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+}
+
+fn sensitive_config_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    [
+        "token",
+        "secret",
+        "password",
+        "api_key",
+        "private_key",
+        "credential",
+        "pairing_token",
+    ]
+    .iter()
+    .any(|sensitive| key == *sensitive || key.contains(sensitive))
+}
+
+fn is_mcp_array_table(table: &str) -> bool {
+    matches!(table, "mcp_servers" | "mcp.servers" | "mcp_server")
+}
+
+fn server_index_for_section(servers: &[ProjectMcpServerConfig], table: &str) -> Option<usize> {
+    let name = server_name_for_section(table)?;
+    servers
+        .iter()
+        .position(|server| server.name.as_deref() == Some(name.as_str()))
+}
+
+fn server_name_for_section(table: &str) -> Option<String> {
+    let prefixes = ["mcp_servers.", "mcp.servers.", "mcp.", "mcp_server."];
+    let prefix = prefixes.iter().find(|prefix| table.starts_with(**prefix))?;
+    let name = table.strip_prefix(prefix)?;
+    if name.is_empty() || name.contains('.') {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+fn parse_toml_bool(value: &str) -> Result<bool, ()> {
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(()),
+    }
+}
+
+fn parse_toml_string(value: &str) -> Result<String, ()> {
+    if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+        // JSON and TOML basic strings share the escaping used by config values
+        // here.  Fall back to a small decoder for TOML's ``\'``-free strings.
+        serde_json::from_str(value).map_err(|_| ())
+    } else if value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'') {
+        Ok(value[1..value.len() - 1].to_string())
+    } else {
+        Err(())
+    }
+}
+
+fn parse_toml_string_array(value: &str) -> Result<Vec<String>, ()> {
+    if !(value.starts_with('[') && value.ends_with(']')) {
+        return Err(());
+    }
+    let contents = &value[1..value.len() - 1];
+    split_toml_items(contents)
+        .into_iter()
+        .filter(|item| !item.is_empty())
+        .map(parse_toml_string)
+        .collect()
+}
+
+fn parse_scope_values(value: &str) -> Result<Vec<String>, ()> {
+    if value.starts_with('[') {
+        return parse_toml_string_array(value);
+    }
+    let value = parse_toml_string(value)?;
+    let scopes = value
+        .split(|character: char| character.is_ascii_whitespace() || character == ',')
+        .filter(|scope| !scope.is_empty())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    if scopes.is_empty() {
+        Err(())
+    } else {
+        Ok(scopes)
+    }
+}
+
+fn parse_inline_mcp_server(
+    value: &str,
+    default_name: Option<String>,
+) -> Result<ProjectMcpServerConfig, ()> {
+    if !(value.starts_with('{') && value.ends_with('}')) {
+        return Err(());
+    }
+    let mut server = ProjectMcpServerConfig {
+        name: default_name,
+        enabled: true,
+        ..ProjectMcpServerConfig::default()
+    };
+    for item in split_toml_items(&value[1..value.len() - 1]) {
+        if item.is_empty() {
+            continue;
+        }
+        let Some((raw_key, raw_value)) = item.split_once('=') else {
+            return Err(());
+        };
+        let key = raw_key.trim();
+        let value = raw_value.trim();
+        if !valid_config_key(key) || sensitive_config_key(key) {
+            return Err(());
+        }
+        match key {
+            "name" => server.name = Some(parse_toml_string(value)?),
+            "command" => server.command = Some(parse_toml_string(value)?),
+            "args" => server.args = parse_toml_string_array(value)?,
+            "scopes" | "required_scopes" | "allowed_scopes" => {
+                server.scopes = parse_scope_values(value)?
+            }
+            "scope" | "required_scope" => server.scopes = parse_scope_values(value)?,
+            "enabled" => server.enabled = parse_toml_bool(value)?,
+            _ => return Err(()),
+        }
+    }
+    Ok(server)
+}
+
+fn parse_inline_mcp_server_array(value: &str) -> Result<Vec<ProjectMcpServerConfig>, ()> {
+    if !(value.starts_with('[') && value.ends_with(']')) {
+        return Err(());
+    }
+    split_toml_items(&value[1..value.len() - 1])
+        .into_iter()
+        .filter(|item| !item.is_empty())
+        .map(|item| parse_inline_mcp_server(item, None))
+        .collect()
+}
+
+fn split_toml_items(value: &str) -> Vec<&str> {
+    let mut output = Vec::new();
+    let mut start = 0;
+    let mut quoted = None;
+    let mut escaped = false;
+    let mut depth = 0_u32;
+    for (index, character) in value.char_indices() {
+        match (quoted, character) {
+            (None, '"') | (None, '\'') => quoted = Some(character),
+            (Some(delimiter), character) if character == delimiter && !escaped => quoted = None,
+            (None, '[' | '{') => depth += 1,
+            (None, ']' | '}') if depth > 0 => depth -= 1,
+            (None, ',') if depth == 0 => {
+                output.push(value[start..index].trim());
+                start = index + character.len_utf8();
+            }
+            _ => {}
+        }
+        escaped = character == '\\' && !escaped;
+        if character != '\\' {
+            escaped = false;
+        }
+    }
+    output.push(value[start..].trim());
+    output
 }
 
 pub(crate) async fn launch_run(
@@ -646,4 +1038,53 @@ pub(crate) async fn read_run_output(
         status: state.processes.status(process_id).await?,
         chunks: state.processes.output(process_id).await?,
     }))
+}
+
+#[cfg(test)]
+mod launch_config_tests {
+    use super::*;
+
+    #[test]
+    fn parses_named_and_array_mcp_tables() {
+        let config = parse_project_mcp_config(
+            r#"auto_attach_mcp = true
+
+[mcp_servers.repo]
+command = "repo-mcp"
+args = ["--root", "project"]
+required_scope = "project:read task:write"
+
+[[mcp.servers]]
+name = "search"
+command = "search-mcp"
+args = []
+scopes = ["project:read"]
+"#,
+        )
+        .expect("MCP config parses");
+        assert_eq!(config.auto_attach_mcp, Some(true));
+        assert_eq!(config.servers.len(), 2);
+        assert_eq!(config.servers[0].name.as_deref(), Some("repo"));
+        assert_eq!(
+            config.servers[0].scopes,
+            vec!["project:read".to_string(), "task:write".to_string()]
+        );
+        assert_eq!(config.servers[1].name.as_deref(), Some("search"));
+    }
+
+    #[test]
+    fn rejects_malformed_and_sensitive_project_mcp_values() {
+        assert!(parse_project_mcp_config("[mcp_servers.repo\ncommand = \"mcp\"").is_err());
+        assert!(parse_project_mcp_config("[mcp_servers.repo]\nsecret = \"hidden\"").is_err());
+    }
+
+    #[test]
+    fn project_auto_attach_false_is_preserved_for_launch_gate() {
+        let config = parse_project_mcp_config(
+            "auto_attach_mcp = false\n[mcp_servers.repo]\ncommand = \"mcp\"",
+        )
+        .expect("MCP config parses");
+        assert_eq!(config.auto_attach_mcp, Some(false));
+        assert_eq!(config.servers[0].name.as_deref(), Some("repo"));
+    }
 }

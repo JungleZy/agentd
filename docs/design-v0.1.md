@@ -657,6 +657,13 @@ Host 只接受非空且不含 `=` 或控制字符的 `env_key`。`secret_name` �
 secret 文件为 `0600`。读取的值只在启动进程的内存环境中存在，不能出现在 Run 响应、领域事件、
 任务消息、日志或协议错误中。缺失 secret、权限过宽和非法引用都会在启动前被拒绝。
 
+`start-agent` 请求还可以增量携带 `model` 和 `auto_attach_mcp`。`model` 只用于本次启动的
+adapter launch options，不从项目配置读取。`auto_attach_mcp` 默认是 `false`，只有调用方显式
+设置为 `true` 时，Host 才会读取项目 `.agentd/project.toml` 中声明的 MCP stdio 服务器。
+服务器声明的 `scopes`（或 `required_scopes`）必须全部出现在当前调用方的 `granted_scopes` 中，
+否则该服务器不会注入。MCP 命令、参数和生成的环境变量都不能包含 secret，缺少 scope 不会
+通过事件、日志或错误泄露配置内容。
+
 `POST /api/v1/runs/{run_id}/restart` 只能作用于已结束的 Run。服务会保留旧 Run 的历史输出，
 创建一个同项目、任务、Bot 和 Worktree 的新 Run，再按 Agent adapter 启动新进程。活动 Run
 必须先停止，重启不会复用旧 Run 的版本号或进程 ID。
@@ -908,6 +915,11 @@ AGENTD_BOT_ROLE
 
 显式 `env_secret_refs` 在同名键上拥有更高优先级。环境变量值只描述当前 Run 的实体 ID 和
 Bot 角色，不包含凭据。
+
+当启动请求包含 `model` 时，adapter 按其声明的 model launch option 传递模型。原生支持的
+adapter 使用对应的 CLI 参数，其他 adapter 使用 `AGENTD_MODEL`。项目 MCP 服务器不会因为
+存在配置文件而自动挂载，调用方必须显式设置 `auto_attach_mcp=true`，并且 Host 只向启动
+计划传递满足 `granted_scopes` 的服务器。
 
 ## 11. 项目控制工具
 
