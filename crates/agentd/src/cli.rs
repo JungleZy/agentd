@@ -36,6 +36,24 @@ pub(crate) enum Command {
         #[arg(long, env = "AGENTD_DATA_DIR")]
         data_dir: Option<PathBuf>,
     },
+    /// Print a portable stdio MCP configuration snippet for an external CLI.
+    McpConfig {
+        /// Project whose tools are exposed by this MCP server.
+        #[arg(long)]
+        project_id: Uuid,
+        /// Role used for project-tool authorization.
+        #[arg(long, value_enum)]
+        role: McpRole,
+        /// Bot identity used when the role is a worker or coordinator.
+        #[arg(long)]
+        bot_id: Option<Uuid>,
+        /// Project-tool scopes granted to this actor.
+        #[arg(long, num_args = 1..)]
+        scope: Vec<String>,
+        /// Output format for the generated stdio configuration.
+        #[arg(long, value_enum, default_value = "json")]
+        format: McpConfigFormat,
+    },
     Probe {
         #[arg(long)]
         json: bool,
@@ -93,6 +111,37 @@ pub(crate) enum McpRole {
     Worker,
     Coordinator,
     User,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum McpConfigFormat {
+    Json,
+    #[value(name = "codex-toml")]
+    CodexToml,
+    #[value(name = "claude-json")]
+    ClaudeJson,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum MergePolicyArg {
+    Manual,
+    #[value(name = "auto_after_tests")]
+    AutoAfterTests,
+    #[value(name = "auto_after_review")]
+    AutoAfterReview,
+    #[value(name = "coordinator_decides")]
+    CoordinatorDecides,
+}
+
+impl MergePolicyArg {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::AutoAfterTests => "auto_after_tests",
+            Self::AutoAfterReview => "auto_after_review",
+            Self::CoordinatorDecides => "coordinator_decides",
+        }
+    }
 }
 #[derive(Debug, Subcommand)]
 pub(crate) enum ConfigCommand {
@@ -259,6 +308,63 @@ pub(crate) enum RemoteCommand {
         project_id: Uuid,
         #[arg(long)]
         coordinator_bot_id: Uuid,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    ProjectPolicy {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        project_id: Uuid,
+        #[arg(long, value_enum)]
+        policy: MergePolicyArg,
+        #[arg(long)]
+        expected_version: i64,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    TaskPolicy {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        task_id: Uuid,
+        #[arg(long)]
+        expected_version: i64,
+        #[arg(
+            long,
+            value_enum,
+            conflicts_with = "clear",
+            required_unless_present = "clear"
+        )]
+        policy: Option<MergePolicyArg>,
+        #[arg(long, conflicts_with = "policy")]
+        clear: bool,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    ScheduleProvision {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        project_id: Uuid,
+        #[arg(long)]
+        coordinator_bot_id: Uuid,
+        #[arg(long)]
+        base_branch: Option<String>,
+        #[arg(long)]
+        no_worktree: bool,
         #[arg(long)]
         config_dir: Option<PathBuf>,
         #[arg(long)]

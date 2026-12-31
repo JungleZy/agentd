@@ -120,12 +120,16 @@ agentd-x86_64-pc-windows-msvc.exe.sha256
 | `agentd remote connect HOST_ALIAS [--after SEQ] [--config-dir DIR] [--data-dir DIR] [--json]` | 验证远程 Host 连接，并显示 host ID、授权 scope、能力和事件重放状态。 |
 | `agentd remote projects HOST_ALIAS [--config-dir DIR] [--data-dir DIR] [--json]` | 列出远程项目以及每个项目的 Bot、Task 数量。 |
 | `agentd remote schedule HOST_ALIAS --project-id UUID --coordinator-bot-id UUID [--config-dir DIR] [--data-dir DIR] [--json]` | 在远程 Host 原子调度 Coordinator，显示已 dispatch 和 blocked 的任务。 |
+| `agentd remote project-policy HOST_ALIAS --project-id UUID --policy manual\|auto_after_tests\|auto_after_review\|coordinator_decides --expected-version N [--config-dir DIR] [--data-dir DIR] [--json]` | 使用版本检查更新远程项目合并策略。 |
+| `agentd remote task-policy HOST_ALIAS --task-id UUID --expected-version N (--policy POLICY\|--clear) [--config-dir DIR] [--data-dir DIR] [--json]` | 使用版本检查更新或清除远程任务的合并策略覆盖。 |
+| `agentd remote schedule-provision HOST_ALIAS --project-id UUID --coordinator-bot-id UUID [--base-branch BRANCH] [--no-worktree] [--config-dir DIR] [--data-dir DIR] [--json]` | 在远程 Host 调度任务，并按需自动创建和绑定托管 Worktree。 |
 | `agentd remote bot-soul HOST_ALIAS --bot-id UUID [--set-file PATH --expected-version N] [--config-dir DIR] [--data-dir DIR] [--json]` | 读取远程 Bot Soul 和版本，或从常规文件安全更新 Soul。符号链接会被拒绝。 |
 | `agentd remote bot-memory HOST_ALIAS --bot-id UUID [--append-fact TEXT --expected-version N]` / `[--search QUERY --limit N]` | 读取主 Memory，追加带版本检查的事实，或显示有界搜索命中。 |
 | `agentd remote worktree-diff HOST_ALIAS --worktree-id UUID [--config-dir DIR] [--data-dir DIR] [--json]` | 显示 worktree 变更文件统计、截断状态和有界 patch。 |
 | `agentd remote mcp-config HOST_ALIAS --run-id UUID [--config-dir DIR] [--data-dir DIR] [--json]` | 输出可直接传给外部 Agent CLI 的 MCP stdio command 和 args，不包含凭据。 |
 | `agentd remote task-retry HOST_ALIAS --task-id UUID --expected-version N [--config-dir DIR] [--data-dir DIR] [--json]` | 对失败任务执行带版本检查的原子重试，并将状态重置为 `ready`。 |
 | `agentd mcp --project-id UUID --role worker\|coordinator\|user [--bot-id UUID] [--scope SCOPE ...] [--data-dir DIR]` | 通过 stdio 提供 newline-delimited JSON-RPC MCP 项目工具。每次工具调用都会重新检查项目、角色、Bot 归属和 scope。 |
+| `agentd mcp-config --project-id UUID --role worker\|coordinator\|user [--bot-id UUID] [--scope SCOPE ...] [--format json\|codex-toml\|claude-json]` | 离线生成不含 secret 或宿主机路径的 MCP stdio 配置片段。 |
 
 示例：
 
@@ -144,6 +148,15 @@ agentd remote projects build-host
 agentd remote schedule build-host \
   --project-id 00000000-0000-0000-0000-000000000001 \
   --coordinator-bot-id 00000000-0000-0000-0000-000000000002
+agentd remote project-policy build-host \
+  --project-id PROJECT_UUID --policy auto_after_tests --expected-version PROJECT_VERSION
+agentd remote task-policy build-host \
+  --task-id TASK_UUID --policy auto_after_review --expected-version TASK_VERSION
+agentd remote task-policy build-host \
+  --task-id TASK_UUID --clear --expected-version TASK_VERSION
+agentd remote schedule-provision build-host \
+  --project-id PROJECT_UUID --coordinator-bot-id COORDINATOR_BOT_UUID \
+  --base-branch main
 agentd remote bot-soul build-host --bot-id BOT_UUID
 agentd remote bot-soul build-host --bot-id BOT_UUID \
   --set-file ./SOUL.md --expected-version 3 --json
@@ -157,6 +170,33 @@ agentd remote task-retry build-host --task-id TASK_UUID --expected-version 7
 agentd mcp --project-id 00000000-0000-0000-0000-000000000000 \
   --role coordinator --scope project:read --scope task:write
 ```
+
+### 外部 Agent CLI 的 MCP 接入片段
+
+`mcp-config` 只在本机生成 `agentd` 命令和参数，不连接 Host，也不会读取或输出 refresh token。
+生成的片段可直接粘贴到对应 Agent CLI 的配置文件中。Codex 使用 TOML，Claude Code 使用带
+`mcpServers.agentd` 的 JSON。OpenCode 和 Agy 可以使用通用 JSON 中的 `command` 与 `args` 字段。
+
+```bash
+# Codex
+agentd mcp-config --project-id PROJECT_UUID --role worker \
+  --bot-id WORKER_BOT_UUID --scope project:read task:write --format codex-toml
+
+# Claude Code
+agentd mcp-config --project-id PROJECT_UUID --role worker \
+  --bot-id WORKER_BOT_UUID --scope project:read task:write --format claude-json
+
+# OpenCode
+agentd mcp-config --project-id PROJECT_UUID --role worker \
+  --bot-id WORKER_BOT_UUID --scope project:read task:write --format json
+
+# Agy
+agentd mcp-config --project-id PROJECT_UUID --role coordinator \
+  --scope project:read task:write --format json
+```
+
+Windows `x86_64` 使用同样的参数和配置片段。命令字段固定为跨平台的 `agentd`，由当前系统的
+`PATH` 解析二进制名称。
 
 `hosts.toml` 只允许保存别名、`http`/`https` URL、可选 Host ID、Client ID、标签和 secret 引用，不能保存
 Bearer token、refresh token 或其他敏感值。secret 值只保存在状态目录的 `secrets/` 文件中，
@@ -178,6 +218,14 @@ agentd remote connect build-host --config-dir "$config_dir" --data-dir "$state_d
 agentd remote projects build-host --config-dir "$config_dir" --data-dir "$state_dir"
 agentd remote schedule build-host --project-id PROJECT_UUID \
   --coordinator-bot-id COORDINATOR_BOT_UUID --config-dir "$config_dir" --data-dir "$state_dir"
+agentd remote project-policy build-host --project-id PROJECT_UUID \
+  --policy auto_after_tests --expected-version PROJECT_VERSION \
+  --config-dir "$config_dir" --data-dir "$state_dir"
+agentd remote task-policy build-host --task-id TASK_UUID --clear \
+  --expected-version TASK_VERSION --config-dir "$config_dir" --data-dir "$state_dir"
+agentd remote schedule-provision build-host --project-id PROJECT_UUID \
+  --coordinator-bot-id COORDINATOR_BOT_UUID --base-branch main \
+  --config-dir "$config_dir" --data-dir "$state_dir"
 agentd remote bot-soul build-host --bot-id BOT_UUID --config-dir "$config_dir" --data-dir "$state_dir"
 agentd remote bot-memory build-host --bot-id BOT_UUID --search release --limit 10 \
   --config-dir "$config_dir" --data-dir "$state_dir"
@@ -201,6 +249,14 @@ agentd.exe remote connect build-host --config-dir $configDir --data-dir $stateDi
 agentd.exe remote projects build-host --config-dir $configDir --data-dir $stateDir
 agentd.exe remote schedule build-host --project-id PROJECT_UUID `
   --coordinator-bot-id COORDINATOR_BOT_UUID --config-dir $configDir --data-dir $stateDir
+agentd.exe remote project-policy build-host --project-id PROJECT_UUID `
+  --policy auto_after_tests --expected-version PROJECT_VERSION `
+  --config-dir $configDir --data-dir $stateDir
+agentd.exe remote task-policy build-host --task-id TASK_UUID --clear `
+  --expected-version TASK_VERSION --config-dir $configDir --data-dir $stateDir
+agentd.exe remote schedule-provision build-host --project-id PROJECT_UUID `
+  --coordinator-bot-id COORDINATOR_BOT_UUID --base-branch main `
+  --config-dir $configDir --data-dir $stateDir
 agentd.exe remote bot-soul build-host --bot-id BOT_UUID --config-dir $configDir --data-dir $stateDir
 agentd.exe remote bot-memory build-host --bot-id BOT_UUID --search release --limit 10 `
   --config-dir $configDir --data-dir $stateDir
@@ -208,6 +264,8 @@ agentd.exe remote worktree-diff build-host --worktree-id WORKTREE_UUID `
   --config-dir $configDir --data-dir $stateDir
 agentd.exe remote task-retry build-host --task-id TASK_UUID --expected-version TASK_VERSION `
   --config-dir $configDir --data-dir $stateDir
+agentd.exe mcp-config --project-id PROJECT_UUID --role worker `
+  --bot-id WORKER_BOT_UUID --scope project:read task:write --format claude-json
 ```
 
 `doctor --json` 适合 CI 或开机检查。`fail` 会返回非零退出码，只有 `ok` 和 `warn` 时返回 0。
