@@ -689,6 +689,64 @@ test('redacts sensitive decision text and never projects operation intent fields
   assert.equal(JSON.stringify(state.operations['operation-1']).includes('/home/private'), false);
 });
 
+test('sanitizes decision options and removes duplicate or sensitive values', () => {
+  const options = chatState.safeDecisionOptions([
+    'approve',
+    'approve',
+    'Bearer hidden-token',
+    'Use /home/private/project',
+    '<script>alert(1)</script>',
+  ]);
+  assert.deepEqual(options, [
+    'approve',
+    'Bearer [已隐藏]',
+    'Use [路径已隐藏]',
+    '<script>alert(1)<[路径已隐藏]',
+  ]);
+  assert.equal(options.some((option) => option.includes('hidden-token') || option.includes('/home/private')), false);
+});
+
+test('deduplicates human decisions and preserves authoritative context', () => {
+  const decisions = chatState.mergeHumanDecisions([
+    {
+      id: 'decision-1', project_id: 'project-1', question: 'Choose a safe option',
+      options: ['approve', 'reject'], status: 'pending', version: 1, request_id: 'request-1',
+    },
+    {
+      id: 'decision-1', project_id: 'project-1', question: 'stale duplicate',
+      options: ['stale'], status: 'pending', version: 1, request_id: 'request-1',
+    },
+  ], [{
+    id: 'decision-1', project_id: 'project-1', task_id: 'task-1', run_id: 'run-1', bot_id: 'bot-1',
+    question: 'Choose a safe option', options: ['approve', 'reject'], status: 'answered',
+    answer: 'approve', version: 2, request_id: 'request-1',
+  }]);
+  assert.equal(decisions.length, 1);
+  assert.deepEqual(decisions[0], {
+    id: 'decision-1', decisionId: 'decision-1', projectId: 'project-1', taskId: 'task-1',
+    runId: 'run-1', botId: 'bot-1', question: 'Choose a safe option', options: ['approve', 'reject'],
+    defaultOption: '', answer: 'approve', status: 'answered', version: 2,
+    requestId: 'request-1', createdAt: '', updatedAt: '',
+  });
+});
+
+test('reuses a decision request ID while retrying after a version conflict', () => {
+  const pending = chatState.normalizeHumanDecision({
+    id: 'decision-1', options: ['approve', 'reject'], status: 'pending', version: 1,
+  });
+  const first = chatState.buildDecisionMutationRequest(pending, 'answer', 'approve', 'request-1');
+  assert.deepEqual(first.body, {
+    expected_version: 1, request_id: 'request-1', actor_role: 'authorized_user', answer: 'approve',
+  });
+  const refreshed = chatState.resolveDecisionConflict([pending], {
+    id: 'decision-1', options: ['approve', 'reject'], status: 'pending', version: 2,
+  })[0];
+  const retry = chatState.buildDecisionMutationRequest(refreshed, 'answer', 'approve', first.requestId);
+  assert.equal(retry.requestId, 'request-1');
+  assert.equal(retry.body.expected_version, 2);
+  assert.equal(retry.body.answer, 'approve');
+});
+
 test('builds a retry request with the original request_id', () => {
   const retry = chatState.buildRetryRequest({
     method: 'post', path: '/projects/project-1/worktrees', body: { task_id: 'task-1' },

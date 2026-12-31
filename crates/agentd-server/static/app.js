@@ -73,6 +73,15 @@
       seenEventKeys: [],
       lastSequence: 0,
     },
+    decisionRecords: [],
+    decisionHostId: null,
+    decisionProjectId: null,
+    decisionLoading: false,
+    decisionError: '',
+    decisionRequest: 0,
+    decisionActionErrors: {},
+    decisionMutationPending: {},
+    decisionMutationRequests: {},
     operationRetryIntents: {},
     operationRetryLoading: {},
     taskFilterStatus: 'all',
@@ -568,6 +577,15 @@
       state.projectMessagesLoading = false;
       state.projectMessagesError = '';
       state.projectMessagesRequest = Number(state.projectMessagesRequest || 0) + 1;
+      state.decisionRecords = [];
+      state.decisionHostId = null;
+      state.decisionProjectId = null;
+      state.decisionLoading = false;
+      state.decisionError = '';
+      state.decisionRequest = Number(state.decisionRequest || 0) + 1;
+      state.decisionActionErrors = {};
+      state.decisionMutationPending = {};
+      state.decisionMutationRequests = {};
       state.taskDependencies = {};
       state.taskDependenciesLoading = {};
       state.taskDependenciesErrors = {};
@@ -611,6 +629,7 @@
     clearMcpConfigState();
     clearBotMemoryState();
     renderProjectTools();
+    renderNeedsYou(null);
     renderProjectMessages();
   }
 
@@ -1664,9 +1683,13 @@
       ? formatter.buildCollaborationCards(state.collaborationState, { projectId: project?.id || '', tasks })
       : [];
     clearElement(container);
-    container.hidden = !cards.length;
-    if (!cards.length) return;
-    cards.slice(-12).forEach((card) => {
+    // Needs You has an authoritative project-scoped endpoint and actionable
+    // controls. Keep the generic activity strip focused on delivery/operation
+    // progress so the same decision is never rendered twice.
+    const visibleCards = cards.filter((card) => card.type !== 'decision');
+    container.hidden = !visibleCards.length;
+    if (!visibleCards.length) return;
+    visibleCards.slice(-12).forEach((card) => {
       const article = document.createElement('article');
       article.className = `collaboration-card collaboration-card-${card.type}`;
       article.dataset.collaborationCard = card.type;
@@ -1923,6 +1946,295 @@
         state.projectMessagesLoading = false;
         renderProjectMessages();
       }
+    }
+  }
+
+  function decisionRecordsForProject(project = selectedProject()) {
+    const records = Array.isArray(state.decisionRecords) ? state.decisionRecords : [];
+    if (!project) return [];
+    return records.filter((decision) => !decision.projectId || decision.projectId === project.id);
+  }
+
+  function decisionsAreCurrent(host, project, requestId = state.decisionRequest) {
+    return state.decisionRequest === requestId
+      && state.decisionHostId === host?.id
+      && state.decisionProjectId === project?.id
+      && activeHost()?.id === host?.id
+      && selectedProject()?.id === project?.id;
+  }
+
+  function decisionPermissionAllowed(host = activeHost()) {
+    const scopes = host?.grantedScopes;
+    if (!Array.isArray(scopes)) return true;
+    return ['decision:answer', 'decision:write', 'task:write', 'project:write'].some((scope) => scopes.includes(scope));
+  }
+
+  function safeDecisionStatusMessage(error) {
+    if (error?.status === 401) return '当前 Host 凭据无效或已过期。';
+    if (error?.status === 403) return '当前凭据没有 Needs You 权限。';
+    if (error?.status === 404) return '决策已不存在，正在刷新当前项目。';
+    if (error?.status === 409) return '决策版本已变化，正在刷新权威状态。';
+    return 'Needs You 状态暂时无法加载，请稍后重试。';
+  }
+
+  function decisionActionLabel(action) {
+    return ({ answer: '回答', cancel: '取消决策', expire: '标记过期' })[action] || '更新决策';
+  }
+
+  function decisionContextText(decision, project = selectedProject()) {
+    const tasks = projectTasks(project);
+    const runs = (state.data?.runs || []).filter((run) => !project || run.project_id === project.id);
+    const bots = projectBots(project);
+    const task = tasks.find((item) => item.id === decision?.taskId);
+    const run = runs.find((item) => item.id === decision?.runId);
+    const bot = bots.find((item) => item.id === decision?.botId);
+    const formatter = chatStateApi();
+    const safe = (value, max = 180) => formatter.sanitizeDecisionText
+      ? formatter.sanitizeDecisionText(value, max)
+      : String(value || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, max);
+    return {
+      bot: bot ? `${safe(bot.name || bot.id)}${bot.role ? ` · ${safe(bot.role, 80)}` : ''}` : (decision?.botId ? safe(decision.botId) : '未关联 Bot'),
+      task: task ? safe(task.title || task.id) : (decision?.taskId ? safe(decision.taskId) : '未关联 Task'),
+      run: run ? `${safe(run.id, 120)}${run.status ? ` · ${safe(run.status, 40)}` : ''}` : (decision?.runId ? safe(decision.runId, 120) : '未关联 Run'),
+    };
+  }
+
+  function renderNeedsYou(project = selectedProject()) {
+    const panel = $('needs-you-panel');
+    const list = $('needs-you-list');
+    const status = $('needs-you-state');
+    const count = $('needs-you-count');
+    const refresh = $('needs-you-refresh-button');
+    if (!panel || !list || !status || !count) return;
+    const host = activeHost();
+    const records = decisionRecordsForProject(project);
+    const pendingCount = records.filter((decision) => decision.status === 'pending').length;
+    panel.hidden = !project;
+    count.textContent = pendingCount ? `待处理 ${pendingCount}` : '无待处理';
+    count.className = `status-pill${pendingCount ? ' error' : ' ok'}`;
+    status.className = `status-pill${state.decisionError ? ' error' : state.decisionLoading ? '' : ' ok'}`;
+    status.textContent = state.decisionLoading
+      ? '加载中…'
+      : state.decisionError
+        ? '加载失败'
+        : state.decisionProjectId === project?.id && state.decisionHostId === host?.id
+          ? `${records.length} 条记录`
+          : '未加载';
+    if (refresh) refresh.disabled = !project || state.decisionLoading;
+    clearElement(list);
+    if (state.decisionError && !records.length) {
+      const message = document.createElement('p');
+      message.className = 'no-data';
+      message.textContent = state.decisionError;
+      list.appendChild(message);
+      return;
+    }
+    if (!records.length) {
+      const empty = document.createElement('p');
+      empty.className = 'no-data';
+      empty.textContent = state.decisionLoading ? '正在读取 Needs You 决策。' : '当前项目没有 Needs You 决策。';
+      list.appendChild(empty);
+      return;
+    }
+    const formatter = chatStateApi();
+    records.forEach((decision) => {
+      const article = document.createElement('article');
+      article.className = `needs-you-card needs-you-card-${String(decision.status || 'unknown').replace(/[^a-z0-9_-]/gi, '')}`;
+      article.dataset.decisionId = decision.id;
+      article.dataset.decisionStatus = decision.status;
+      article.dataset.decisionVersion = String(Number(decision.version || 0));
+      const heading = document.createElement('div');
+      heading.className = 'needs-you-card-heading';
+      const title = document.createElement('strong');
+      title.textContent = '需要你决定';
+      const stateBadge = document.createElement('span');
+      stateBadge.className = `collaboration-card-status ${collaborationCardStatusClass(decision.status)}`;
+      stateBadge.textContent = formatter.formatHumanDecisionStatus
+        ? formatter.formatHumanDecisionStatus(decision.status)
+        : decision.status;
+      heading.append(title, stateBadge);
+      const version = document.createElement('span');
+      version.className = 'needs-you-version muted';
+      version.textContent = `版本 ${Number(decision.version || 0)}`;
+      heading.appendChild(version);
+      article.appendChild(heading);
+      const question = document.createElement('p');
+      question.className = 'needs-you-question';
+      question.textContent = decision.question || '需要确认，但问题内容不可用。';
+      article.appendChild(question);
+      const context = decisionContextText(decision, project);
+      const contextElement = document.createElement('div');
+      contextElement.className = 'needs-you-context';
+      [['Bot', context.bot], ['Task', context.task], ['Run', context.run]].forEach(([label, value]) => {
+        const item = document.createElement('span');
+        item.textContent = `${label} · ${value}`;
+        contextElement.appendChild(item);
+      });
+      article.appendChild(contextElement);
+      const options = document.createElement('div');
+      options.className = 'needs-you-options';
+      const pending = decision.status === 'pending';
+      const mutationAction = (action, answer = '') => `${decision.id}:${action}:${answer}`;
+      (Array.isArray(decision.options) ? decision.options : []).forEach((option) => {
+        if (!pending) {
+          const item = document.createElement('span');
+          item.className = `needs-you-option${decision.answer === option ? ' selected' : ''}`;
+          item.textContent = option;
+          options.appendChild(item);
+          return;
+        }
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'button ghost small needs-you-option';
+        button.dataset.action = 'decision-answer';
+        button.dataset.decisionId = decision.id;
+        button.dataset.decisionOption = option;
+        button.textContent = option;
+        button.disabled = !decisionPermissionAllowed(host)
+          || Boolean(state.decisionMutationPending[mutationAction('answer', option)]);
+        options.appendChild(button);
+      });
+      article.appendChild(options);
+      if (!pending && decision.answer) {
+        const answer = document.createElement('small');
+        answer.className = 'needs-you-answer';
+        answer.textContent = `已选择 · ${decision.answer}`;
+        article.appendChild(answer);
+      }
+      if (pending) {
+        const actions = document.createElement('div');
+        actions.className = 'needs-you-actions';
+        ['cancel', 'expire'].forEach((action) => {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'button ghost small';
+          button.dataset.action = `decision-${action}`;
+          button.dataset.decisionId = decision.id;
+          button.textContent = action === 'cancel' ? '取消' : '标记过期';
+          button.disabled = !decisionPermissionAllowed(host)
+            || Boolean(state.decisionMutationPending[mutationAction(action)]);
+          actions.appendChild(button);
+        });
+        article.appendChild(actions);
+      }
+      const actionKey = decision.id;
+      if (state.decisionActionErrors?.[actionKey]) {
+        const error = document.createElement('small');
+        error.className = 'needs-you-error';
+        error.textContent = state.decisionActionErrors[actionKey];
+        article.appendChild(error);
+      }
+      list.appendChild(article);
+    });
+  }
+
+  async function loadProjectDecisions(project = selectedProject(), force = false) {
+    const host = activeHost();
+    if (!project || !host) {
+      renderNeedsYou(project);
+      return;
+    }
+    if (!force && state.decisionHostId === host.id && state.decisionProjectId === project.id && !state.decisionLoading) {
+      renderNeedsYou(project);
+      return;
+    }
+    const requestId = Number(state.decisionRequest || 0) + 1;
+    state.decisionRequest = requestId;
+    state.decisionHostId = host.id;
+    state.decisionProjectId = project.id;
+    state.decisionLoading = true;
+    state.decisionError = '';
+    renderNeedsYou(project);
+    try {
+      const response = await request(host, `/projects/${encodeURIComponent(project.id)}/decisions`);
+      if (!decisionsAreCurrent(host, project, requestId)) return;
+      const formatter = chatStateApi();
+      const incoming = Array.isArray(response?.decisions) ? response.decisions : [];
+      state.decisionRecords = formatter.mergeHumanDecisions
+        ? formatter.mergeHumanDecisions(state.decisionRecords, incoming, { projectId: project.id })
+        : incoming;
+      state.decisionError = '';
+    } catch (error) {
+      if (!decisionsAreCurrent(host, project, requestId)) return;
+      state.decisionError = safeDecisionStatusMessage(error);
+    } finally {
+      if (decisionsAreCurrent(host, project, requestId)) {
+        state.decisionLoading = false;
+        renderNeedsYou(project);
+        renderRuns(project, projectTasks(project), projectBots(project));
+      }
+    }
+  }
+
+  async function refreshHumanDecision(decisionId) {
+    const project = selectedProject();
+    const host = activeHost();
+    if (!project || !host || !decisionId) return;
+    try {
+      const response = await request(host, `/decisions/${encodeURIComponent(decisionId)}`);
+      if (activeHost()?.id !== host.id || selectedProject()?.id !== project.id) return;
+      const formatter = chatStateApi();
+      state.decisionRecords = formatter.mergeHumanDecisions
+        ? formatter.mergeHumanDecisions(state.decisionRecords, [response?.decision || response], { projectId: project.id })
+        : state.decisionRecords;
+      state.decisionError = '';
+      renderNeedsYou(project);
+      renderRuns(project, projectTasks(project), projectBots(project));
+    } catch (error) {
+      if (activeHost()?.id !== host.id || selectedProject()?.id !== project.id) return;
+      state.decisionError = safeDecisionStatusMessage(error);
+      renderNeedsYou(project);
+    }
+  }
+
+  async function mutateHumanDecision(decisionId, action, answer = '') {
+    const host = activeHost();
+    const project = selectedProject();
+    const formatter = chatStateApi();
+    const decision = state.decisionRecords.find((item) => item.id === decisionId);
+    if (!host || !project || !decision || decision.status !== 'pending') return;
+    if (!decisionPermissionAllowed(host)) {
+      state.decisionActionErrors[decisionId] = '当前凭据没有 Needs You 权限。';
+      renderNeedsYou(project);
+      return;
+    }
+    const safeAnswer = formatter.sanitizeDecisionText ? formatter.sanitizeDecisionText(answer, 256) : String(answer || '').trim();
+    const mutationKey = `${decisionId}:${action}:${safeAnswer}`;
+    const requestId = state.decisionMutationRequests[mutationKey] || createRequestId();
+    state.decisionMutationRequests[mutationKey] = requestId;
+    if (state.decisionMutationPending[mutationKey]) return;
+    state.decisionMutationPending[mutationKey] = true;
+    delete state.decisionActionErrors[decisionId];
+    renderNeedsYou(project);
+    const intent = formatter.buildDecisionMutationRequest
+      ? formatter.buildDecisionMutationRequest(decision, action, safeAnswer, requestId, host.clientId)
+      : null;
+    if (!intent) {
+      state.decisionMutationPending[mutationKey] = false;
+      state.decisionActionErrors[decisionId] = '决策选项无效，未发送请求。';
+      renderNeedsYou(project);
+      return;
+    }
+    try {
+      const response = await request(host, intent.path, { method: intent.method, body: JSON.stringify(intent.body) });
+      if (activeHost()?.id !== host.id || selectedProject()?.id !== project.id) return;
+      state.decisionRecords = formatter.mergeHumanDecisions
+        ? formatter.mergeHumanDecisions(state.decisionRecords, [response?.decision || response], { projectId: project.id })
+        : state.decisionRecords;
+      delete state.decisionActionErrors[decisionId];
+      renderRuns(project, projectTasks(project), projectBots(project));
+      showNotice(`Needs You · ${decisionActionLabel(action)}已提交`);
+    } catch (error) {
+      if (activeHost()?.id !== host.id || selectedProject()?.id !== project.id) return;
+      if (error?.status === 409) {
+        state.decisionActionErrors[decisionId] = '版本已变化，已刷新权威状态。请确认后重试。';
+        await refreshHumanDecision(decisionId);
+      } else {
+        state.decisionActionErrors[decisionId] = safeDecisionStatusMessage(error);
+      }
+    } finally {
+      delete state.decisionMutationPending[mutationKey];
+      if (activeHost()?.id === host.id && selectedProject()?.id === project.id) renderNeedsYou(project);
     }
   }
 
@@ -2330,6 +2642,8 @@
     $('task-assignee').innerHTML = `<option value="">未分配</option>${bots.map((bot) => `<option value="${escapeHtml(bot.id)}">${escapeHtml(bot.name)} · ${escapeHtml(bot.role)}</option>`).join('')}`;
     renderTaskList(project, tasks);
     renderCoordinatorSchedule(project, bots, tasks);
+    renderNeedsYou(project);
+    loadProjectDecisions(project, false);
     if (state.projectMessagesProjectId !== project.id || state.projectMessagesHostId !== activeHost()?.id) {
       loadProjectMessages(state.projectMessagesFilterTaskId, false);
     } else {
@@ -3094,7 +3408,8 @@
       const recoveryReason = runRecoveryReason(run.id);
       const canViewMcp = hasGrantedScope('run:control');
       const canLaunchWizard = canStart || canRestart;
-      return `<article class="task-row" data-run-id="${escapeHtml(run.id)}"><div class="task-row-main"><strong>${escapeHtml(task?.title || run.task_id)}</strong><small>${escapeHtml(bot?.name || run.bot_id)} · ${escapeHtml(run.agent_kind)}${run.worktree_path ? ` · ${escapeHtml(run.worktree_path)}` : ''}</small></div><div class="task-row-actions"><span class="task-status ${escapeHtml(run.status)}">${escapeHtml(run.status)}</span>${recoveryReason ? `<span class="run-recovery" title="${escapeHtml(recoveryReason)}">${escapeHtml(recoveryReason)}</span>` : ''}${unread ? `<span class="run-unread" title="未读 Agent 消息">未读 ${unread}</span>` : ''}<button class="button ghost small" data-action="mcp-config" data-id="${escapeHtml(run.id)}" ${canViewMcp ? '' : 'disabled'}>MCP 配置</button>${run.process_id ? `<button class="button ghost small" data-action="terminal-run" data-id="${escapeHtml(run.id)}">终端</button><button class="button ghost small" data-action="run-log" data-id="${escapeHtml(run.id)}">日志</button>` : ''}${canLaunchWizard ? `<button class="button primary small" data-action="launch-wizard" data-id="${escapeHtml(run.id)}">启动向导</button>` : ''}${canStart ? `<button class="button ghost small" data-action="start-run" data-id="${escapeHtml(run.id)}">启动</button>` : ''}${canStop ? `<button class="button ghost small" data-action="stop-run" data-id="${escapeHtml(run.id)}">停止</button>` : ''}${canRestart ? `<button class="button ghost small" data-action="restart-run" data-id="${escapeHtml(run.id)}">重启</button>` : ''}</div></article>`;
+      const pendingDecision = decisionRecordsForProject(project).find((decision) => decision.runId === run.id && decision.status === 'pending');
+      return `<article class="task-row" data-run-id="${escapeHtml(run.id)}"><div class="task-row-main"><strong>${escapeHtml(task?.title || run.task_id)}</strong><small>${escapeHtml(bot?.name || run.bot_id)} · ${escapeHtml(run.agent_kind)}${run.worktree_path ? ` · ${escapeHtml(run.worktree_path)}` : ''}</small></div><div class="task-row-actions"><span class="task-status ${escapeHtml(run.status)}">${escapeHtml(run.status)}</span>${pendingDecision ? `<button class="run-needs-you" data-action="run-needs-you" data-id="${escapeHtml(pendingDecision.id)}" type="button">需要你</button>` : ''}${recoveryReason ? `<span class="run-recovery" title="${escapeHtml(recoveryReason)}">${escapeHtml(recoveryReason)}</span>` : ''}${unread ? `<span class="run-unread" title="未读 Agent 消息">未读 ${unread}</span>` : ''}<button class="button ghost small" data-action="mcp-config" data-id="${escapeHtml(run.id)}" ${canViewMcp ? '' : 'disabled'}>MCP 配置</button>${run.process_id ? `<button class="button ghost small" data-action="terminal-run" data-id="${escapeHtml(run.id)}">终端</button><button class="button ghost small" data-action="run-log" data-id="${escapeHtml(run.id)}">日志</button>` : ''}${canLaunchWizard ? `<button class="button primary small" data-action="launch-wizard" data-id="${escapeHtml(run.id)}">启动向导</button>` : ''}${canStart ? `<button class="button ghost small" data-action="start-run" data-id="${escapeHtml(run.id)}">启动</button>` : ''}${canStop ? `<button class="button ghost small" data-action="stop-run" data-id="${escapeHtml(run.id)}">停止</button>` : ''}${canRestart ? `<button class="button ghost small" data-action="restart-run" data-id="${escapeHtml(run.id)}">重启</button>` : ''}</div></article>`;
     }).join('') : '<p class="no-data">还没有 Run。</p>';
     renderRunLaunchWarnings();
     renderLaunchWizard();
@@ -3620,6 +3935,16 @@
           if (formatter.reduceCollaborationState) {
             state.collaborationState = formatter.reduceCollaborationState(state.collaborationState, packet.event);
             renderCollaborationCards(selectedProject(), projectTasks(selectedProject()));
+          }
+          if (formatter.mergeHumanDecisionEvent && String(packet.event.name || '').startsWith('human_decision.')) {
+            state.decisionRecords = formatter.mergeHumanDecisionEvent(
+              state.decisionRecords,
+              packet.event,
+              { projectId: selectedProject()?.id || '' },
+            );
+            renderNeedsYou(selectedProject());
+            const currentProject = selectedProject();
+            if (currentProject) renderRuns(currentProject, projectTasks(currentProject), projectBots(currentProject));
           }
           renderEvents();
           scheduleSnapshotRefresh();
@@ -4170,6 +4495,14 @@
       if (project) renderCoordinatorSchedule(project, projectBots(project), projectTasks(project));
     });
     $('project-message-form').addEventListener('submit', sendProjectMessage);
+    $('needs-you-refresh-button').addEventListener('click', () => loadProjectDecisions(selectedProject(), true));
+    $('needs-you-list').addEventListener('click', (event) => {
+      const button = event.target.closest('[data-action^="decision-"]');
+      if (!button) return;
+      const action = String(button.dataset.action || '').replace(/^decision-/, '');
+      if (action === 'answer') mutateHumanDecision(button.dataset.decisionId, action, button.dataset.decisionOption || '');
+      else if (action === 'cancel' || action === 'expire') mutateHumanDecision(button.dataset.decisionId, action);
+    });
     $('project-message-body').addEventListener('input', renderProjectMessages);
     $('project-message-mentions').addEventListener('click', (event) => {
       const button = event.target.closest('[data-mention-bot-id]');
@@ -4281,7 +4614,7 @@
     $('worktrees-list').addEventListener('click', (event) => { const button = event.target.closest('[data-action]'); if (!button) return; if (button.dataset.action === 'worktree-status') inspectWorktree(button.dataset.id); if (button.dataset.action === 'worktree-diff') loadWorktreeDiff(button.dataset.id); if (button.dataset.action === 'cleanup-worktree') cleanupWorktree(button.dataset.id, button.dataset.force === 'true'); });
     $('worktree-diff-refresh-button').addEventListener('click', refreshWorktreeDiff);
     $('worktree-diff-close-button').addEventListener('click', clearWorktreeDiff);
-    $('runs-list').addEventListener('click', (event) => { const button = event.target.closest('[data-action]'); if (!button) return; if (button.dataset.action === 'mcp-config') loadRunMcpConfig(button.dataset.id); if (button.dataset.action === 'launch-wizard') openLaunchWizard(button.dataset.id); if (button.dataset.action === 'start-run') startRun(button.dataset.id); if (button.dataset.action === 'stop-run') stopRun(button.dataset.id); if (button.dataset.action === 'restart-run') restartRun(button.dataset.id); if (button.dataset.action === 'run-log') loadRunLog(button.dataset.id); });
+    $('runs-list').addEventListener('click', (event) => { const button = event.target.closest('[data-action]'); if (!button) return; if (button.dataset.action === 'mcp-config') loadRunMcpConfig(button.dataset.id); if (button.dataset.action === 'launch-wizard') openLaunchWizard(button.dataset.id); if (button.dataset.action === 'start-run') startRun(button.dataset.id); if (button.dataset.action === 'stop-run') stopRun(button.dataset.id); if (button.dataset.action === 'restart-run') restartRun(button.dataset.id); if (button.dataset.action === 'run-log') loadRunLog(button.dataset.id); if (button.dataset.action === 'run-needs-you') { const card = [...document.querySelectorAll('#needs-you-list [data-decision-id]')].find((item) => item.dataset.decisionId === button.dataset.id); scrollToElement(card || $('needs-you-panel')); } });
     $('artifacts-list').addEventListener('click', (event) => { const button = event.target.closest('[data-action]'); if (!button) return; if (button.dataset.action === 'download-artifact') downloadArtifact(button.dataset.id); if (button.dataset.action === 'import-artifact') importArtifact(button.dataset.id); if (button.dataset.action === 'delete-artifact') deleteArtifact(button.dataset.id); });
     $('terminal-connect-button').addEventListener('click', () => connectTerminal());
     $('terminal-log-button').addEventListener('click', () => loadRunLog());

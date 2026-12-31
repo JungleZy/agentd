@@ -671,10 +671,160 @@
   function safeDecisionOptions(value) {
     const options = Array.isArray(value) ? value : [];
     return options
-      .map((option) => redactSensitiveText(option).trim())
+      .map((option) => sanitizeDecisionText(option, 256))
       .filter(Boolean)
+      .filter((option, index, all) => all.indexOf(option) === index)
       .slice(0, 32);
   }
+
+  // Decision content is user-visible and can originate from a provider. Keep
+  // it bounded and redacted before it reaches a card or a status message.
+  function sanitizeDecisionText(value, maxLength = 4096) {
+    return redactSensitiveText(value)
+      .replace(/[\u0000-\u001f\u007f]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, Math.max(1, Number(maxLength) || 4096));
+  }
+
+  function normalizeHumanDecision(raw = {}, context = {}) {
+    const source = raw?.decision && typeof raw.decision === 'object' ? raw.decision : raw;
+    const nestedContext = source?.context && typeof source.context === 'object' ? source.context : {};
+    const id = safeCollaborationId(source?.id || source?.decision_id || source?.decisionId);
+    const options = safeDecisionOptions(source?.options || source?.options_json);
+    const answer = sanitizeDecisionText(source?.answer, 256);
+    const defaultOption = sanitizeDecisionText(source?.default_option || source?.defaultOption, 256);
+    const status = normalizeCollaborationStatus(
+      source?.status || source?.state,
+      HUMAN_DECISION_STATUS_LABELS,
+      'pending',
+    );
+    const versionNumber = Number(source?.version);
+    const projectId = safeCollaborationId(source?.project_id || source?.projectId || context?.projectId);
+    const taskId = safeCollaborationId(
+      source?.task_id || source?.taskId || nestedContext?.task_id || nestedContext?.taskId,
+    );
+    const runId = safeCollaborationId(
+      source?.run_id || source?.runId || nestedContext?.run_id || nestedContext?.runId,
+    );
+    const botId = safeCollaborationId(
+      source?.bot_id || source?.botId || nestedContext?.bot_id || nestedContext?.botId,
+    );
+    return {
+      id,
+      decisionId: id,
+      projectId,
+      taskId,
+      runId,
+      botId,
+      question: sanitizeDecisionText(source?.question),
+      options,
+      defaultOption: options.includes(defaultOption) ? defaultOption : '',
+      answer: options.includes(answer) ? answer : '',
+      status,
+      version: Number.isFinite(versionNumber) ? Math.max(0, Math.floor(versionNumber)) : 0,
+      requestId: safeCollaborationId(source?.request_id || source?.requestId),
+      createdAt: sanitizeDecisionText(source?.created_at || source?.createdAt, 80),
+      updatedAt: sanitizeDecisionText(source?.updated_at || source?.updatedAt, 80),
+    };
+  }
+
+  function decisionRecordIsNewer(next, current) {
+    if (!current) return true;
+    const nextVersion = safeCollaborationNumber(next?.version, 0);
+    const currentVersion = safeCollaborationNumber(current?.version, 0);
+    if (nextVersion !== currentVersion) return nextVersion > currentVersion;
+    const nextUpdated = String(next?.updatedAt || '');
+    const currentUpdated = String(current?.updatedAt || '');
+    return nextUpdated > currentUpdated;
+  }
+
+  function mergeHumanDecisions(previous = [], incoming = [], context = {}) {
+    const source = Array.isArray(previous) ? previous : Object.values(previous || {});
+    const merged = new Map();
+    const add = (raw) => {
+      const normalized = normalizeHumanDecision(raw, context);
+      if (!normalized.id) return;
+      const current = merged.get(normalized.id);
+      if (!current || decisionRecordIsNewer(normalized, current)) {
+        merged.set(normalized.id, current
+          ? { ...current, ...normalized,
+            question: normalized.question || current.question,
+            options: normalized.options.length ? normalized.options : current.options,
+            answer: normalized.answer || current.answer,
+            taskId: normalized.taskId || current.taskId,
+            runId: normalized.runId || current.runId,
+            botId: normalized.botId || current.botId,
+            projectId: normalized.projectId || current.projectId,
+          }
+          : normalized);
+      }
+    };
+    source.forEach(add);
+    (Array.isArray(incoming) ? incoming : [incoming]).forEach(add);
+    // A retrying client can briefly see the same decision through both the
+    // list response and an event replay. Keep one record per request identity.
+    const seenRequests = new Set();
+    const records = [...merged.values()].filter((decision) => {
+      if (!decision.requestId) return true;
+      if (seenRequests.has(decision.requestId)) return false;
+      seenRequests.add(decision.requestId);
+      return true;
+    });
+    return records.sort((left, right) => (
+      (left.status === 'pending' ? -1 : 0) - (right.status === 'pending' ? -1 : 0)
+      || String(right.updatedAt || right.createdAt || '').localeCompare(String(left.updatedAt || left.createdAt || ''))
+      || String(left.id || '').localeCompare(String(right.id || ''))
+    ));
+  }
+
+  function mergeHumanDecisionEvent(previous = [], event = {}, context = {}) {
+    const name = String(event?.name || '').trim().toLowerCase();
+    if (!name.startsWith('human_decision.')) return Array.isArray(previous) ? previous.slice() : [];
+    const payload = event?.payload && typeof event.payload === 'object' ? event.payload : {};
+    return mergeHumanDecisions(previous, [{
+      ...payload,
+      id: event?.entity_id || event?.entityId,
+      project_id: payload.project_id || context?.projectId,
+      sequence: event?.sequence,
+    }], context);
+  }
+
+  function buildHumanDecisionMutation(decision = {}, action = '', answer = '', requestId = '', actorId = '') {
+    const normalized = normalizeHumanDecision(decision);
+    const operation = String(action || '').trim().toLowerCase();
+    if (!normalized.id || !['answer', 'cancel', 'expire'].includes(operation)) return null;
+    const stableRequestId = safeCollaborationId(requestId || decision?.requestId || decision?.request_id);
+    if (!stableRequestId) return null;
+    const body = {
+      expected_version: normalized.version,
+      request_id: stableRequestId,
+      actor_role: 'authorized_user',
+    };
+    const safeActorId = safeCollaborationId(actorId);
+    if (safeActorId) body.actor_id = safeActorId;
+    if (operation === 'answer') {
+      const safeAnswer = sanitizeDecisionText(answer, 256);
+      if (!safeAnswer || !normalized.options.includes(safeAnswer)) return null;
+      body.answer = safeAnswer;
+    }
+    return {
+      method: 'POST',
+      path: `/decisions/${encodeURIComponent(normalized.id)}/${operation}`,
+      body,
+      requestId: stableRequestId,
+      action: operation,
+      decisionId: normalized.id,
+    };
+  }
+
+  const buildDecisionMutationRequest = buildHumanDecisionMutation;
+
+  function refreshHumanDecisionAfterConflict(previous = [], authoritative = {}, context = {}) {
+    return mergeHumanDecisions(previous, [authoritative], context);
+  }
+
+  const resolveDecisionConflict = refreshHumanDecisionAfterConflict;
 
   function collaborationEventKey(event = {}) {
     const id = safeCollaborationId(event?.id);
@@ -1156,6 +1306,15 @@
       projectMessagesError: '',
       projectMessagesRequest: nonNegativeInteger(previous.projectMessagesRequest) + 1,
       collaborationState: emptyCollaborationState(),
+      decisionRecords: [],
+      decisionHostId: null,
+      decisionProjectId: null,
+      decisionLoading: false,
+      decisionError: '',
+      decisionRequest: nonNegativeInteger(previous.decisionRequest) + 1,
+      decisionActionErrors: {},
+      decisionMutationPending: {},
+      decisionMutationRequests: {},
       operationRetryIntents: {},
       operationRetryLoading: {},
       taskDependencies: {},
@@ -1494,6 +1653,15 @@
     formatMessageDeliveryStatus,
     formatOperationStatus,
     redactSensitiveText,
+    sanitizeDecisionText,
+    safeDecisionOptions,
+    normalizeHumanDecision,
+    mergeHumanDecisions,
+    mergeHumanDecisionEvent,
+    buildHumanDecisionMutation,
+    buildDecisionMutationRequest,
+    refreshHumanDecisionAfterConflict,
+    resolveDecisionConflict,
     normalizeEventCursor,
     eventCursorBounds,
     classifyEventCursor,
