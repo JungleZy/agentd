@@ -1,7 +1,7 @@
 use crate::{
     cli::{
-        ConfigCommand, HostsCommand, McpConfigFormat, McpRole, MergePolicyArg, PairCommand,
-        RemoteCommand, SecretsCommand,
+        ConfigCommand, HostsCommand, McpConfigFormat, McpRole, MergePolicyArg, OutboxStatusArg,
+        PairCommand, RemoteCommand, SecretsCommand,
     },
     config_sync::{self, SyncSummary},
     doctor,
@@ -1717,6 +1717,159 @@ pub async fn run_remote_task_retry(
     Ok(())
 }
 
+pub(crate) async fn remote_worktree_root_output(
+    alias: &str,
+    project_id: uuid::Uuid,
+    expected_version: i64,
+    worktree_root: Option<String>,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    let client = remote_client_for_alias(alias, config_dir, data_dir, false)?;
+    let response = client
+        .update_project_worktree_root(project_id, expected_version, worktree_root)
+        .await
+        .map_err(|_| anyhow!("remote worktree root request failed"))?;
+    let project = response
+        .get("project")
+        .ok_or_else(|| anyhow!("remote worktree root response was invalid"))?;
+    let returned_id = project
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow!("remote worktree root response was invalid"))?;
+    if returned_id != project_id.to_string() {
+        return Err(anyhow!("remote worktree root response was invalid"));
+    }
+    let worktree_root = project
+        .get("worktree_root")
+        .cloned()
+        .ok_or_else(|| anyhow!("remote worktree root response was invalid"))?;
+    if !worktree_root.is_null() && !worktree_root.is_string() {
+        return Err(anyhow!("remote worktree root response was invalid"));
+    }
+    let version = project
+        .get("version")
+        .and_then(serde_json::Value::as_i64)
+        .ok_or_else(|| anyhow!("remote worktree root response was invalid"))?;
+    Ok(serde_json::json!({
+        "project": {
+            "id": returned_id,
+            "worktree_root": worktree_root,
+            "version": version,
+        }
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_remote_worktree_root(
+    alias: String,
+    project_id: uuid::Uuid,
+    expected_version: i64,
+    path: Option<String>,
+    clear: bool,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    if clear == path.is_some() {
+        return Err(anyhow!(
+            "worktree root requires exactly one of --path or --clear"
+        ));
+    }
+    let output = remote_worktree_root_output(
+        &alias,
+        project_id,
+        expected_version,
+        path,
+        config_dir,
+        data_dir,
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        let project = output
+            .get("project")
+            .ok_or_else(|| anyhow!("remote worktree root response was invalid"))?;
+        println!("project_id: {}", project["id"]);
+        println!("worktree_root: {}", project["worktree_root"]);
+        println!("version: {}", project["version"]);
+    }
+    Ok(())
+}
+
+pub(crate) async fn remote_outbox_output(
+    alias: &str,
+    status: Option<OutboxStatusArg>,
+    limit: usize,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    let client = remote_client_for_alias(alias, config_dir, data_dir, false)?;
+    let response = client
+        .list_outbox_effects(status.map(OutboxStatusArg::as_str), limit)
+        .await
+        .map_err(|_| anyhow!("remote outbox request failed"))?;
+    if response
+        .get("effects")
+        .and_then(serde_json::Value::as_array)
+        .is_none()
+    {
+        return Err(anyhow!("remote outbox response was invalid"));
+    }
+    Ok(response)
+}
+
+pub async fn run_remote_outbox(
+    alias: String,
+    status: Option<OutboxStatusArg>,
+    limit: usize,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output = remote_outbox_output(&alias, status, limit, config_dir, data_dir).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        let effects = output
+            .get("effects")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| anyhow!("remote outbox response was invalid"))?;
+        println!("effects: {}", effects.len());
+        for effect in effects {
+            let id = effect
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("?");
+            let kind = effect
+                .get("kind")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("?");
+            let entity_kind = effect
+                .get("entity_kind")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("?");
+            let entity_id = effect
+                .get("entity_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("?");
+            let effect_status = effect
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("?");
+            let attempts = effect
+                .get("attempts")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            println!(
+                "  {id} {kind} {entity_kind}:{entity_id} status={effect_status} attempts={attempts}"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn format_json_list(value: &serde_json::Value) -> String {
     value
         .as_array()
@@ -2062,6 +2215,36 @@ pub async fn dispatch(command: crate::cli::Command) -> Result<()> {
                 )
                 .await
             }
+            RemoteCommand::WorktreeRoot {
+                host_alias,
+                project_id,
+                expected_version,
+                path,
+                clear,
+                config_dir,
+                data_dir,
+                json,
+            } => {
+                run_remote_worktree_root(
+                    host_alias,
+                    project_id,
+                    expected_version,
+                    path,
+                    clear,
+                    config_dir,
+                    data_dir,
+                    json,
+                )
+                .await
+            }
+            RemoteCommand::Outbox {
+                host_alias,
+                status,
+                limit,
+                config_dir,
+                data_dir,
+                json,
+            } => run_remote_outbox(host_alias, status, limit, config_dir, data_dir, json).await,
         },
     }
 }

@@ -53,6 +53,116 @@ fn persists_project_bot_task_and_events() {
 }
 
 #[test]
+fn sqlite_busy_timeout_allows_a_second_connection_to_wait_for_a_writer() {
+    let path = std::env::temp_dir().join(format!("agentd-busy-{}.sqlite3", Uuid::new_v4()));
+    let first = Database::open(&path).expect("first database opens");
+    let project = first
+        .create_project("busy-timeout".to_string(), "/tmp/busy-timeout".to_string())
+        .expect("project creates");
+    let second = std::sync::Arc::new(Database::open(&path).expect("second database opens"));
+
+    let mut connection = first.lock();
+    let transaction = connection.transaction().expect("transaction opens");
+    transaction
+        .execute(
+            "UPDATE projects SET name = ?1 WHERE id = ?2",
+            rusqlite::params!["held by first connection", project.id.to_string()],
+        )
+        .expect("first connection updates");
+
+    let second_for_thread = std::sync::Arc::clone(&second);
+    let update = std::thread::spawn(move || {
+        second_for_thread.create_project(
+            "second writer".to_string(),
+            "/tmp/second-writer".to_string(),
+        )
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    transaction.commit().expect("first connection commits");
+    drop(connection);
+
+    let updated = update
+        .join()
+        .expect("second connection thread joins")
+        .expect("second connection waits and updates");
+    assert_eq!(updated.name, "second writer");
+
+    let busy_timeout: i64 = second
+        .lock()
+        .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+        .expect("busy timeout reads");
+    assert_eq!(busy_timeout, 5_000);
+    drop(second);
+    drop(first);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn records_a_run_journal_entry_once_and_sanitizes_summary() {
+    let database = Database::open_in_memory().expect("database opens");
+    let project = database
+        .create_project("journal".to_string(), "/tmp/journal".to_string())
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot creates");
+    let task = database
+        .create_task(
+            project.id,
+            "journal task".to_string(),
+            String::new(),
+            Some(bot.id),
+        )
+        .expect("task creates");
+    let run = database
+        .create_run(
+            project.id,
+            task.id,
+            bot.id,
+            Some("/tmp/private-worktree".to_string()),
+        )
+        .expect("run creates");
+    let summary = " shipped\nwith\tcontrol\u{0007} chars ";
+    let note = database
+        .record_bot_run_journal(run.id, summary)
+        .expect("journal records");
+    assert!(note.topic.starts_with("journal/"));
+    assert!(note.content.contains("[task:journal task]"));
+    assert!(note.content.contains("[status:queued]"));
+    assert!(note.content.contains("shipped withcontrol chars"));
+    assert!(note.content.contains(&format!("[run:{}]", run.id)));
+    assert!(!note
+        .content
+        .lines()
+        .any(|line| line.chars().any(char::is_control)));
+
+    let event_count = database.list_events_after(0).expect("events list").len();
+    let repeated = database
+        .record_bot_run_journal(run.id, "different summary")
+        .expect("repeated journal records idempotently");
+    assert_eq!(repeated, note);
+    assert_eq!(
+        database.list_events_after(0).expect("events list").len(),
+        event_count
+    );
+    let event = database
+        .list_events_after(0)
+        .expect("events list")
+        .into_iter()
+        .find(|event| event.name == "bot.memory_note_saved")
+        .expect("journal event exists");
+    assert_eq!(event.payload["run_id"], serde_json::json!(run.id));
+    assert!(!event.payload.to_string().contains("shipped"));
+    assert!(!event.payload.to_string().contains("private-worktree"));
+}
+
+#[test]
 fn project_worktree_root_is_versioned_without_leaking_the_path() {
     let database = Database::open_in_memory().expect("database opens");
     let project = database
