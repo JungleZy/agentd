@@ -1,7 +1,9 @@
 use agentd_domain::WorktreeId;
 use std::{
+    ops::Deref,
     path::{Component, Path, PathBuf},
-    process::Output,
+    process::{Output, Stdio},
+    time::Duration,
 };
 use thiserror::Error;
 use tokio::process::Command;
@@ -32,6 +34,63 @@ pub struct GitMergeResult {
 /// Maximum number of bytes returned in a worktree patch. The file summary is
 /// still returned in full when a patch exceeds this limit.
 pub const MAX_DIFF_PATCH_BYTES: usize = 256 * 1024;
+
+/// The default upper bounds for individual Git subprocesses.
+///
+/// A worktree operation can invoke more than one Git command. Each command is
+/// bounded by the timeout for its operation so a blocked credential helper or
+/// transport cannot hold the worker forever.
+pub const DEFAULT_GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_GIT_DIFF_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_GIT_WORKTREE_CREATE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_GIT_WORKTREE_REMOVE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_GIT_MERGE_TIMEOUT: Duration = Duration::from_secs(120);
+pub const DEFAULT_GIT_PUSH_TIMEOUT: Duration = Duration::from_secs(120);
+
+// Short aliases make the defaults easy to discover while keeping the
+// operation-specific names available to callers that want to tune one value.
+pub const DEFAULT_STATUS_TIMEOUT: Duration = DEFAULT_GIT_STATUS_TIMEOUT;
+pub const DEFAULT_DIFF_TIMEOUT: Duration = DEFAULT_GIT_DIFF_TIMEOUT;
+pub const DEFAULT_WORKTREE_CREATE_TIMEOUT: Duration = DEFAULT_GIT_WORKTREE_CREATE_TIMEOUT;
+pub const DEFAULT_WORKTREE_REMOVE_TIMEOUT: Duration = DEFAULT_GIT_WORKTREE_REMOVE_TIMEOUT;
+pub const DEFAULT_MERGE_TIMEOUT: Duration = DEFAULT_GIT_MERGE_TIMEOUT;
+pub const DEFAULT_PUSH_TIMEOUT: Duration = DEFAULT_GIT_PUSH_TIMEOUT;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GitWorktreeTimeouts {
+    pub status: Duration,
+    pub diff: Duration,
+    pub create: Duration,
+    pub remove: Duration,
+    pub merge: Duration,
+    pub push: Duration,
+}
+
+impl GitWorktreeTimeouts {
+    pub const fn all(timeout: Duration) -> Self {
+        Self {
+            status: timeout,
+            diff: timeout,
+            create: timeout,
+            remove: timeout,
+            merge: timeout,
+            push: timeout,
+        }
+    }
+}
+
+impl Default for GitWorktreeTimeouts {
+    fn default() -> Self {
+        Self {
+            status: DEFAULT_GIT_STATUS_TIMEOUT,
+            diff: DEFAULT_GIT_DIFF_TIMEOUT,
+            create: DEFAULT_GIT_WORKTREE_CREATE_TIMEOUT,
+            remove: DEFAULT_GIT_WORKTREE_REMOVE_TIMEOUT,
+            merge: DEFAULT_GIT_MERGE_TIMEOUT,
+            push: DEFAULT_GIT_PUSH_TIMEOUT,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitDiffFile {
@@ -70,6 +129,10 @@ pub enum WorktreeError {
     GitCommand(String),
     #[error("git command could not start: {0}")]
     Io(#[from] std::io::Error),
+    #[error("git command timed out during {operation}")]
+    GitCommandTimedOut { operation: String },
+    #[error("git command was cancelled during {operation}")]
+    GitCommandCancelled { operation: String },
     #[error("worktree has uncommitted changes: {0}")]
     DirtyWorktree(PathBuf),
     #[error("worktree is not on a named branch")]
@@ -85,7 +148,35 @@ pub enum WorktreeError {
 #[derive(Debug, Clone, Default)]
 pub struct GitWorktreeManager;
 
-impl GitWorktreeManager {
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GitWorktreeRunner {
+    timeouts: GitWorktreeTimeouts,
+}
+
+pub type ConfiguredGitWorktreeManager = GitWorktreeRunner;
+pub type GitWorktreeManagerWithTimeouts = GitWorktreeRunner;
+
+impl GitWorktreeRunner {
+    const fn new(timeouts: GitWorktreeTimeouts) -> Self {
+        Self { timeouts }
+    }
+
+    pub fn timeouts(&self) -> GitWorktreeTimeouts {
+        self.timeouts
+    }
+
+    pub fn with_timeouts(mut self, timeouts: GitWorktreeTimeouts) -> Self {
+        self.timeouts = timeouts;
+        self
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeouts = GitWorktreeTimeouts::all(timeout);
+        self
+    }
+}
+
+impl GitWorktreeRunner {
     pub fn candidate_path(
         &self,
         project_root: impl AsRef<Path>,
@@ -114,7 +205,13 @@ impl GitWorktreeManager {
         project_root: impl AsRef<Path>,
         path: impl AsRef<Path>,
     ) -> Result<PathBuf, WorktreeError> {
-        let project_root = self.validate_repository(project_root).await?;
+        let project_root = self
+            .validate_repository_with_timeout(
+                project_root,
+                self.timeouts.status,
+                "resolve worktree path",
+            )
+            .await?;
         normalize_worktree_path(&project_root, path.as_ref(), true).await
     }
 
@@ -122,11 +219,31 @@ impl GitWorktreeManager {
         &self,
         project_root: impl AsRef<Path>,
     ) -> Result<PathBuf, WorktreeError> {
+        self.validate_repository_with_timeout(
+            project_root,
+            self.timeouts.status,
+            "validate repository",
+        )
+        .await
+    }
+
+    async fn validate_repository_with_timeout(
+        &self,
+        project_root: impl AsRef<Path>,
+        timeout: Duration,
+        operation: &'static str,
+    ) -> Result<PathBuf, WorktreeError> {
         let project_root = strip_windows_verbatim_prefix(project_root.as_ref().to_path_buf());
         if !project_root.is_dir() {
             return Err(WorktreeError::ProjectRootMissing(project_root));
         }
-        let output = run_git(&project_root, &["rev-parse", "--show-toplevel"]).await?;
+        let output = run_git(
+            &project_root,
+            &["rev-parse", "--show-toplevel"],
+            timeout,
+            operation,
+        )
+        .await?;
         let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if root.is_empty() {
             return Err(WorktreeError::GitCommand(
@@ -143,7 +260,9 @@ impl GitWorktreeManager {
         branch: &str,
         base_ref: Option<&str>,
     ) -> Result<GitWorktreeInfo, WorktreeError> {
-        let project_root = self.validate_repository(project_root).await?;
+        let project_root = self
+            .validate_repository_with_timeout(project_root, self.timeouts.create, "worktree create")
+            .await?;
         let path = normalize_worktree_path(&project_root, path.as_ref(), true).await?;
         if branch.trim().is_empty() {
             return Err(WorktreeError::GitCommand("branch is empty".to_string()));
@@ -154,7 +273,13 @@ impl GitWorktreeManager {
         if let Some(base_ref) = base_ref {
             args.push(base_ref);
         }
-        run_git(&project_root, &args).await?;
+        run_git(
+            &project_root,
+            &args,
+            self.timeouts.create,
+            "worktree create",
+        )
+        .await?;
         Ok(GitWorktreeInfo {
             id: Uuid::new_v4(),
             path,
@@ -163,12 +288,42 @@ impl GitWorktreeManager {
         })
     }
 
+    pub async fn create_with_timeout(
+        &self,
+        project_root: impl AsRef<Path>,
+        path: impl AsRef<Path>,
+        branch: &str,
+        base_ref: Option<&str>,
+        timeout: Duration,
+    ) -> Result<GitWorktreeInfo, WorktreeError> {
+        let mut timeouts = self.timeouts;
+        timeouts.create = timeout;
+        Self::new(timeouts)
+            .create(project_root, path, branch, base_ref)
+            .await
+    }
+
     pub async fn status(
         &self,
         worktree_path: impl AsRef<Path>,
     ) -> Result<GitWorktreeInfo, WorktreeError> {
+        self.status_with_timeout(worktree_path, self.timeouts.status)
+            .await
+    }
+
+    pub async fn status_with_timeout(
+        &self,
+        worktree_path: impl AsRef<Path>,
+        timeout: Duration,
+    ) -> Result<GitWorktreeInfo, WorktreeError> {
         let path = worktree_path.as_ref();
-        let output = run_git(path, &["status", "--porcelain=v1", "--branch"]).await?;
+        let output = run_git(
+            path,
+            &["status", "--porcelain=v1", "--branch"],
+            timeout,
+            "worktree status",
+        )
+        .await?;
         let text = String::from_utf8_lossy(&output.stdout);
         let branch = text
             .lines()
@@ -196,9 +351,17 @@ impl GitWorktreeManager {
         &self,
         worktree_path: impl AsRef<Path>,
     ) -> Result<GitDiffResult, WorktreeError> {
-        let repository = self.validate_repository(worktree_path).await?;
-        let branch = git_stdout(&repository, &["branch", "--show-current"]).await?;
-        let statuses = git_status_entries(&repository).await?;
+        let repository = self
+            .validate_repository_with_timeout(worktree_path, self.timeouts.diff, "worktree diff")
+            .await?;
+        let branch = git_stdout(
+            &repository,
+            &["branch", "--show-current"],
+            self.timeouts.diff,
+            "worktree diff",
+        )
+        .await?;
+        let statuses = git_status_entries(&repository, self.timeouts.diff, "worktree diff").await?;
         if statuses.is_empty() {
             return Ok(GitDiffResult {
                 branch,
@@ -209,7 +372,7 @@ impl GitWorktreeManager {
             });
         }
 
-        let stats = git_numstat(&repository).await?;
+        let stats = git_numstat(&repository, self.timeouts.diff, "worktree diff").await?;
         let mut files = Vec::with_capacity(statuses.len());
         let mut untracked = Vec::new();
         for (path, status) in statuses {
@@ -261,6 +424,8 @@ impl GitWorktreeManager {
                 "HEAD",
                 "--",
             ],
+            self.timeouts.diff,
+            "worktree diff",
         )
         .await?;
         let mut patch = String::from_utf8_lossy(&tracked_patch.stdout).into_owned();
@@ -275,6 +440,16 @@ impl GitWorktreeManager {
             patch,
             truncated,
         })
+    }
+
+    pub async fn diff_with_timeout(
+        &self,
+        worktree_path: impl AsRef<Path>,
+        timeout: Duration,
+    ) -> Result<GitDiffResult, WorktreeError> {
+        let mut timeouts = self.timeouts;
+        timeouts.diff = timeout;
+        Self::new(timeouts).diff(worktree_path).await
     }
 
     /// Merge a clean source worktree branch into the currently checked out
@@ -297,32 +472,66 @@ impl GitWorktreeManager {
         source_branch: &str,
         confirm_protected: bool,
     ) -> Result<GitMergeResult, WorktreeError> {
-        let project_root = self.validate_repository(project_root).await?;
-        validate_branch_name(&project_root, source_branch).await?;
+        let project_root = self
+            .validate_repository_with_timeout(project_root, self.timeouts.merge, "worktree merge")
+            .await?;
+        validate_branch_name(
+            &project_root,
+            source_branch,
+            self.timeouts.merge,
+            "worktree merge",
+        )
+        .await?;
         let worktree_path =
             normalize_worktree_path(&project_root, worktree_path.as_ref(), false).await?;
-        let project_git_dir = canonical_git_dir(&project_root).await?;
-        let source_git_dir = canonical_git_dir(&worktree_path).await?;
+        let project_git_dir =
+            canonical_git_dir(&project_root, self.timeouts.merge, "worktree merge").await?;
+        let source_git_dir =
+            canonical_git_dir(&worktree_path, self.timeouts.merge, "worktree merge").await?;
         if source_git_dir != project_git_dir {
             return Err(WorktreeError::GitCommand(
                 "source worktree belongs to another repository".to_string(),
             ));
         }
-        let source_status = run_git(&worktree_path, &["status", "--porcelain"]).await?;
+        let source_status = run_git(
+            &worktree_path,
+            &["status", "--porcelain"],
+            self.timeouts.merge,
+            "worktree merge",
+        )
+        .await?;
         if !source_status.stdout.is_empty() {
             return Err(WorktreeError::DirtyWorktree(worktree_path));
         }
-        let target_status = run_git(&project_root, &["status", "--porcelain"]).await?;
+        let target_status = run_git(
+            &project_root,
+            &["status", "--porcelain"],
+            self.timeouts.merge,
+            "worktree merge",
+        )
+        .await?;
         if !target_status.stdout.is_empty() {
             return Err(WorktreeError::DirtyWorktree(project_root));
         }
-        let checked_out_branch = git_stdout(&worktree_path, &["branch", "--show-current"]).await?;
+        let checked_out_branch = git_stdout(
+            &worktree_path,
+            &["branch", "--show-current"],
+            self.timeouts.merge,
+            "worktree merge",
+        )
+        .await?;
         if checked_out_branch != source_branch {
             return Err(WorktreeError::GitCommand(format!(
                 "source worktree is on {checked_out_branch}, expected {source_branch}"
             )));
         }
-        let target_branch = git_stdout(&project_root, &["branch", "--show-current"]).await?;
+        let target_branch = git_stdout(
+            &project_root,
+            &["branch", "--show-current"],
+            self.timeouts.merge,
+            "worktree merge",
+        )
+        .await?;
         if target_branch.is_empty() {
             return Err(WorktreeError::DetachedHead);
         }
@@ -337,22 +546,64 @@ impl GitWorktreeManager {
         if let Err(error) = run_git(
             &project_root,
             &["merge", "--no-ff", "--no-edit", source_branch],
+            self.timeouts.merge,
+            "worktree merge",
         )
         .await
         {
-            let abort_result = run_git(&project_root, &["merge", "--abort"]).await;
+            let was_cancelled = matches!(
+                &error,
+                WorktreeError::GitCommandTimedOut { .. }
+                    | WorktreeError::GitCommandCancelled { .. }
+            );
+            let abort_result = run_git(
+                &project_root,
+                &["merge", "--abort"],
+                self.timeouts.merge,
+                "worktree merge abort",
+            )
+            .await;
             let details = match abort_result {
                 Ok(_) => error.to_string(),
                 Err(abort_error) => format!("{error}; merge abort failed: {abort_error}"),
             };
+            if was_cancelled {
+                return Err(error);
+            }
             return Err(WorktreeError::MergeConflict(details));
         }
-        let commit = git_stdout(&project_root, &["rev-parse", "HEAD"]).await?;
+        let commit = git_stdout(
+            &project_root,
+            &["rev-parse", "HEAD"],
+            self.timeouts.merge,
+            "worktree merge",
+        )
+        .await?;
         Ok(GitMergeResult {
             source_branch: source_branch.to_string(),
             target_branch,
             commit,
         })
+    }
+
+    pub async fn merge_with_timeout(
+        &self,
+        project_root: impl AsRef<Path>,
+        worktree_path: impl AsRef<Path>,
+        source_branch: &str,
+        confirm_protected: bool,
+        timeout: Duration,
+    ) -> Result<GitMergeResult, WorktreeError> {
+        let mut timeouts = self.timeouts;
+        timeouts.merge = timeout;
+        Self::new(timeouts)
+            .merge_with_options(
+                project_root,
+                worktree_path,
+                source_branch,
+                confirm_protected,
+            )
+            .await
     }
 
     pub async fn remove(
@@ -361,10 +612,17 @@ impl GitWorktreeManager {
         worktree_path: impl AsRef<Path>,
         force: bool,
     ) -> Result<(), WorktreeError> {
-        let project_root = self.validate_repository(project_root).await?;
+        let project_root = self
+            .validate_repository_with_timeout(project_root, self.timeouts.remove, "worktree remove")
+            .await?;
         let worktree_path =
             normalize_worktree_path(&project_root, worktree_path.as_ref(), false).await?;
-        if !force && self.status(&worktree_path).await?.dirty {
+        if !force
+            && self
+                .status_with_timeout(&worktree_path, self.timeouts.remove)
+                .await?
+                .dirty
+        {
             return Err(WorktreeError::DirtyWorktree(worktree_path));
         }
         let path_string = worktree_path.to_string_lossy().to_string();
@@ -373,8 +631,28 @@ impl GitWorktreeManager {
             args.push("--force");
         }
         args.push(&path_string);
-        run_git(&project_root, &args).await?;
+        run_git(
+            &project_root,
+            &args,
+            self.timeouts.remove,
+            "worktree remove",
+        )
+        .await?;
         Ok(())
+    }
+
+    pub async fn remove_with_timeout(
+        &self,
+        project_root: impl AsRef<Path>,
+        worktree_path: impl AsRef<Path>,
+        force: bool,
+        timeout: Duration,
+    ) -> Result<(), WorktreeError> {
+        let mut timeouts = self.timeouts;
+        timeouts.remove = timeout;
+        Self::new(timeouts)
+            .remove(project_root, worktree_path, force)
+            .await
     }
 
     pub async fn push(
@@ -395,6 +673,21 @@ impl GitWorktreeManager {
         confirm_protected: bool,
     ) -> Result<GitPushResult, WorktreeError> {
         self.push_with_retry_options(project_root, remote, branch, 0, confirm_protected)
+            .await
+    }
+
+    pub async fn push_with_timeout(
+        &self,
+        project_root: impl AsRef<Path>,
+        remote: &str,
+        branch: Option<&str>,
+        confirm_protected: bool,
+        timeout: Duration,
+    ) -> Result<GitPushResult, WorktreeError> {
+        let mut timeouts = self.timeouts;
+        timeouts.push = timeout;
+        Self::new(timeouts)
+            .push_with_options(project_root, remote, branch, confirm_protected)
             .await
     }
 
@@ -451,18 +744,35 @@ impl GitWorktreeManager {
         branch: Option<&str>,
         confirm_protected: bool,
     ) -> Result<GitPushResult, WorktreeError> {
-        let project_root = self.validate_repository(project_root).await?;
+        let project_root = self
+            .validate_repository_with_timeout(project_root, self.timeouts.push, "worktree push")
+            .await?;
         validate_remote_name(remote)?;
-        let status = run_git(&project_root, &["status", "--porcelain"]).await?;
+        let status = run_git(
+            &project_root,
+            &["status", "--porcelain"],
+            self.timeouts.push,
+            "worktree push",
+        )
+        .await?;
         if !status.stdout.is_empty() {
             return Err(WorktreeError::DirtyWorktree(project_root));
         }
         let branch = match branch {
             Some(branch) => {
-                validate_branch_name(&project_root, branch).await?;
+                validate_branch_name(&project_root, branch, self.timeouts.push, "worktree push")
+                    .await?;
                 branch.to_string()
             }
-            None => git_stdout(&project_root, &["branch", "--show-current"]).await?,
+            None => {
+                git_stdout(
+                    &project_root,
+                    &["branch", "--show-current"],
+                    self.timeouts.push,
+                    "worktree push",
+                )
+                .await?
+            }
         };
         if branch.is_empty() {
             return Err(WorktreeError::DetachedHead);
@@ -470,16 +780,26 @@ impl GitWorktreeManager {
         if is_protected_branch(&branch) && !confirm_protected {
             return Err(WorktreeError::ProtectedBranch(branch));
         }
-        if run_git(
+        match run_git(
             &project_root,
             &["push", "--porcelain", remote, branch.as_str()],
+            self.timeouts.push,
+            "worktree push",
         )
         .await
-        .is_err()
         {
-            return Err(WorktreeError::PushFailed("git push failed".to_string()));
+            Ok(_) => {}
+            Err(error @ WorktreeError::GitCommandTimedOut { .. })
+            | Err(error @ WorktreeError::GitCommandCancelled { .. }) => return Err(error),
+            Err(_) => return Err(WorktreeError::PushFailed("git push failed".to_string())),
         }
-        let commit = git_stdout(&project_root, &["rev-parse", "HEAD"]).await?;
+        let commit = git_stdout(
+            &project_root,
+            &["rev-parse", "HEAD"],
+            self.timeouts.push,
+            "worktree push",
+        )
+        .await?;
         Ok(GitPushResult {
             remote: remote.to_string(),
             branch,
@@ -497,6 +817,46 @@ impl GitWorktreeManager {
     }
 }
 
+impl GitWorktreeManager {
+    pub fn with_timeouts(timeouts: GitWorktreeTimeouts) -> GitWorktreeRunner {
+        GitWorktreeRunner::new(timeouts)
+    }
+
+    pub fn with_timeout(timeout: Duration) -> GitWorktreeRunner {
+        Self::with_timeouts(GitWorktreeTimeouts::all(timeout))
+    }
+
+    pub const fn default_timeouts() -> GitWorktreeTimeouts {
+        GitWorktreeTimeouts {
+            status: DEFAULT_GIT_STATUS_TIMEOUT,
+            diff: DEFAULT_GIT_DIFF_TIMEOUT,
+            create: DEFAULT_GIT_WORKTREE_CREATE_TIMEOUT,
+            remove: DEFAULT_GIT_WORKTREE_REMOVE_TIMEOUT,
+            merge: DEFAULT_GIT_MERGE_TIMEOUT,
+            push: DEFAULT_GIT_PUSH_TIMEOUT,
+        }
+    }
+}
+
+static DEFAULT_GIT_WORKTREE_RUNNER: GitWorktreeRunner = GitWorktreeRunner {
+    timeouts: GitWorktreeTimeouts {
+        status: DEFAULT_GIT_STATUS_TIMEOUT,
+        diff: DEFAULT_GIT_DIFF_TIMEOUT,
+        create: DEFAULT_GIT_WORKTREE_CREATE_TIMEOUT,
+        remove: DEFAULT_GIT_WORKTREE_REMOVE_TIMEOUT,
+        merge: DEFAULT_GIT_MERGE_TIMEOUT,
+        push: DEFAULT_GIT_PUSH_TIMEOUT,
+    },
+};
+
+impl Deref for GitWorktreeManager {
+    type Target = GitWorktreeRunner;
+
+    fn deref(&self) -> &Self::Target {
+        &DEFAULT_GIT_WORKTREE_RUNNER
+    }
+}
+
 pub fn is_protected_branch(branch: &str) -> bool {
     matches!(
         branch.trim().to_ascii_lowercase().as_str(),
@@ -504,10 +864,16 @@ pub fn is_protected_branch(branch: &str) -> bool {
     )
 }
 
-async fn git_status_entries(directory: &Path) -> Result<Vec<(String, String)>, WorktreeError> {
+async fn git_status_entries(
+    directory: &Path,
+    timeout: Duration,
+    operation: &'static str,
+) -> Result<Vec<(String, String)>, WorktreeError> {
     let output = run_git(
         directory,
         &["status", "--porcelain=v1", "--untracked-files=all", "-z"],
+        timeout,
+        operation,
     )
     .await?;
     let entries = output.stdout.split(|byte| *byte == 0).collect::<Vec<_>>();
@@ -540,6 +906,8 @@ async fn git_status_entries(directory: &Path) -> Result<Vec<(String, String)>, W
 
 async fn git_numstat(
     directory: &Path,
+    timeout: Duration,
+    operation: &'static str,
 ) -> Result<std::collections::HashMap<String, (u64, u64)>, WorktreeError> {
     let output = run_git(
         directory,
@@ -551,6 +919,8 @@ async fn git_numstat(
             "HEAD",
             "--",
         ],
+        timeout,
+        operation,
     )
     .await?;
     let mut stats = std::collections::HashMap::new();
@@ -655,20 +1025,35 @@ fn bound_patch(patch: String) -> (String, bool) {
     (patch[..end].to_string(), true)
 }
 
-async fn git_stdout(directory: &Path, args: &[&str]) -> Result<String, WorktreeError> {
-    let output = run_git(directory, args).await?;
+async fn git_stdout(
+    directory: &Path,
+    args: &[&str],
+    timeout: Duration,
+    operation: &'static str,
+) -> Result<String, WorktreeError> {
+    let output = run_git(directory, args, timeout, operation).await?;
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-async fn validate_branch_name(directory: &Path, branch: &str) -> Result<(), WorktreeError> {
+async fn validate_branch_name(
+    directory: &Path,
+    branch: &str,
+    timeout: Duration,
+    operation: &'static str,
+) -> Result<(), WorktreeError> {
     if branch.trim().is_empty() || branch.starts_with('-') {
         return Err(WorktreeError::GitCommand(
             "branch name is invalid".to_string(),
         ));
     }
-    run_git(directory, &["check-ref-format", "--branch", branch])
-        .await
-        .map(|_| ())
+    run_git(
+        directory,
+        &["check-ref-format", "--branch", branch],
+        timeout,
+        operation,
+    )
+    .await
+    .map(|_| ())
 }
 
 fn validate_remote_name(remote: &str) -> Result<(), WorktreeError> {
@@ -685,8 +1070,18 @@ fn validate_remote_name(remote: &str) -> Result<(), WorktreeError> {
     Ok(())
 }
 
-async fn canonical_git_dir(directory: &Path) -> Result<PathBuf, WorktreeError> {
-    let raw = git_stdout(directory, &["rev-parse", "--git-common-dir"]).await?;
+async fn canonical_git_dir(
+    directory: &Path,
+    timeout: Duration,
+    operation: &'static str,
+) -> Result<PathBuf, WorktreeError> {
+    let raw = git_stdout(
+        directory,
+        &["rev-parse", "--git-common-dir"],
+        timeout,
+        operation,
+    )
+    .await?;
     let path = PathBuf::from(raw);
     let path = if path.is_absolute() {
         path
@@ -769,25 +1164,162 @@ fn lexical_normalize(path: &Path) -> Option<PathBuf> {
     Some(normalized)
 }
 
-async fn run_git(directory: &Path, args: &[&str]) -> Result<Output, WorktreeError> {
-    let directory = strip_windows_verbatim_prefix(directory.to_path_buf())
-        .to_string_lossy()
-        .to_string();
-    let output = Command::new("git")
-        .args(["-C", directory.as_str()])
+struct GitProcessTreeGuard {
+    pid: Option<u32>,
+}
+
+impl GitProcessTreeGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self { pid }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for GitProcessTreeGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            terminate_git_process_tree(pid);
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+unsafe extern "C" {
+    fn kill(pid: i32, signal: i32) -> i32;
+}
+
+#[cfg(all(unix, not(all(target_os = "linux", target_arch = "x86_64"))))]
+unsafe extern "C" {
+    fn kill(pid: i32, signal: i32) -> i32;
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn terminate_git_process_tree(pid: u32) {
+    let Ok(pid) = i32::try_from(pid) else {
+        return;
+    };
+    // Git children are placed in a private process group at spawn time. A
+    // negative PID targets that group and therefore also terminates helpers
+    // such as credential transports and shell descendants.
+    let result = unsafe { kill(-pid, 9) };
+    if result != 0 {
+        let _ = std::io::Error::last_os_error();
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn terminate_git_process_tree(pid: u32) {
+    // Windows has no process-group equivalent exposed by std. taskkill's /T
+    // switch recursively terminates the process tree. This path is compiled
+    // independently for Windows x86_64 CI and does not use Unix FFI.
+    let _ = std::process::Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+#[cfg(all(unix, not(all(target_os = "linux", target_arch = "x86_64"))))]
+fn terminate_git_process_tree(pid: u32) {
+    let Ok(pid) = i32::try_from(pid) else {
+        return;
+    };
+    let result = unsafe { kill(-pid, 9) };
+    if result != 0 {
+        let _ = std::io::Error::last_os_error();
+    }
+}
+
+#[cfg(all(windows, not(target_arch = "x86_64")))]
+fn terminate_git_process_tree(pid: u32) {
+    let _ = std::process::Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+#[cfg(not(any(unix, windows)))]
+fn terminate_git_process_tree(_pid: u32) {}
+
+async fn run_git(
+    directory: &Path,
+    args: &[&str],
+    timeout: Duration,
+    operation: &'static str,
+) -> Result<Output, WorktreeError> {
+    run_command("git", Some(directory), args, timeout, operation).await
+}
+
+async fn run_command(
+    program: &str,
+    git_directory: Option<&Path>,
+    args: &[&str],
+    timeout: Duration,
+    operation: &'static str,
+) -> Result<Output, WorktreeError> {
+    let directory = git_directory.map(|directory| {
+        strip_windows_verbatim_prefix(directory.to_path_buf())
+            .to_string_lossy()
+            .to_string()
+    });
+    let mut command = Command::new(program);
+    if let Some(directory) = directory.as_deref() {
+        command.args(["-C", directory]);
+    }
+    command
         .args(args)
-        .output()
-        .await?;
+        // Never let Git invoke an interactive terminal credential prompt.
+        // Credentials remain in the caller's configured helper or transport,
+        // and are never copied into an error string here.
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    // A private process group lets timeout and cancellation terminate helpers
+    // together with Git on Unix, including Linux x86_64 CI.
+    #[cfg(unix)]
+    command.process_group(0);
+    let child = command.spawn()?;
+    let mut process_tree = GitProcessTreeGuard::new(child.id());
+    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(output) => {
+            process_tree.disarm();
+            output?
+        }
+        Err(_) => {
+            return Err(WorktreeError::GitCommandTimedOut {
+                operation: operation.to_string(),
+            });
+        }
+    };
     if output.status.success() {
         Ok(output)
+    } else if output.status.code().is_none() {
+        Err(WorktreeError::GitCommandCancelled {
+            operation: operation.to_string(),
+        })
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        Err(WorktreeError::GitCommand(if stderr.is_empty() {
-            format!("git exited with {}", output.status)
-        } else {
-            stderr
-        }))
+        // Git stderr may contain a credential URL, a host path, or helper
+        // diagnostics with environment values. Keep failures actionable while
+        // ensuring those values cannot cross the API boundary.
+        Err(WorktreeError::GitCommand(format!(
+            "git exited with {}",
+            output.status
+        )))
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn run_command_for_test(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Output, WorktreeError> {
+    run_command(program, None, args, timeout, "test Git command").await
 }
 
 #[cfg(test)]
