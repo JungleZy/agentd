@@ -8,6 +8,80 @@ use tokio::time::{timeout, Duration};
 #[cfg(unix)]
 use tokio::time::sleep;
 
+#[test]
+fn parses_host_guard_values_without_global_environment_state() {
+    let guards = ExecutionGuards::from_env_values([
+        (OUTPUT_LIMIT_BYTES_ENV, "131072"),
+        (MAX_OUTPUT_BYTES_ENV, "1048576"),
+        (IDLE_TIMEOUT_MS_ENV, "250"),
+        (TOTAL_WAIT_TIMEOUT_MS_ENV, "5000"),
+        (STOP_TIMEOUT_MS_ENV, "3000"),
+        (OUTPUT_DRAIN_TIMEOUT_MS_ENV, "4000"),
+    ])
+    .expect("guard values parse");
+
+    assert_eq!(guards.output_limit_bytes, 131_072);
+    assert_eq!(guards.max_output_bytes, Some(1_048_576));
+    assert_eq!(guards.idle_timeout, Some(Duration::from_millis(250)));
+    assert_eq!(guards.total_wait_timeout, Some(Duration::from_secs(5)));
+    assert_eq!(guards.stop_timeout, Duration::from_secs(3));
+    assert_eq!(guards.output_drain_timeout, Duration::from_secs(4));
+}
+
+#[test]
+fn host_guard_parser_keeps_defaults_for_unknown_keys_and_hides_values_in_errors() {
+    let defaults = ExecutionGuards::from_env_values([("UNRELATED_SETTING", "/private/path")])
+        .expect("unknown settings are ignored");
+    assert_eq!(defaults, ExecutionGuards::default());
+
+    let error = ExecutionGuards::from_env_values([(
+        MAX_OUTPUT_BYTES_ENV,
+        "not-a-number-secret-/private/path",
+    )])
+    .expect_err("malformed guard values are rejected");
+    let message = error.to_string();
+    assert!(message.contains(MAX_OUTPUT_BYTES_ENV));
+    assert!(!message.contains("not-a-number-secret-/private/path"));
+    assert!(!message.contains("/private/path"));
+}
+
+#[test]
+fn host_guard_parser_rejects_values_above_each_bound() {
+    let cases = [
+        (
+            OUTPUT_LIMIT_BYTES_ENV,
+            (MAX_CONFIG_OUTPUT_LIMIT_BYTES as u64 + 1).to_string(),
+        ),
+        (
+            MAX_OUTPUT_BYTES_ENV,
+            (MAX_CONFIG_MAX_OUTPUT_BYTES as u64 + 1).to_string(),
+        ),
+        (IDLE_TIMEOUT_MS_ENV, (MAX_CONFIG_TIMEOUT_MS + 1).to_string()),
+        (
+            TOTAL_WAIT_TIMEOUT_MS_ENV,
+            (MAX_CONFIG_TIMEOUT_MS + 1).to_string(),
+        ),
+        (
+            STOP_TIMEOUT_MS_ENV,
+            (MAX_CONFIG_STOP_TIMEOUT_MS + 1).to_string(),
+        ),
+        (
+            OUTPUT_DRAIN_TIMEOUT_MS_ENV,
+            (MAX_CONFIG_OUTPUT_DRAIN_TIMEOUT_MS + 1).to_string(),
+        ),
+    ];
+
+    for (key, value) in cases {
+        assert!(
+            matches!(
+                ExecutionGuards::from_env_values([(key, value.as_str())]),
+                Err(ExecutionGuardsConfigError::OutOfRange { .. })
+            ),
+            "{key} should reject out-of-range values"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn captures_output_and_exit_status_before_wait_returns() {

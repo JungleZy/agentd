@@ -752,10 +752,28 @@ completed、failed 或 cancelled，并写入状态事件。
 输出排空阶段最多等待 1 秒。设置硬输出上限后，管道和 PTY 在累计读取的原始输出达到上限时停止
 整个 process tree，值为零时在第一个非空输出 chunk 到达时停止。空闲超时在任一输出流读取到字节时重置，
 即使这些字节随后被 redaction 过滤，
-总等待超时从启动开始计时并停止进程。`ProcessManager::with_guards`、
-`spawn_with_env_redacted_and_guards` 和 `spawn_pty_with_env_redacted_and_guards` 是显式配置入口，
-现有 legacy spawn 方法继续使用上述兼容默认值。这样当前 server 仍可保持旧行为，Host 配置接入时
-应通过这些构造入口提供默认 guard，而不能从客户端或项目 checkout 继承隐式环境。
+总等待超时从启动开始计时并停止进程。`agentd` 启动时通过 `ProcessManager::from_environment` 读取 Host 进程的以下显式环境变量，并把
+结果传给 `ProcessManager::with_guards`。值都是十进制整数，字节值使用 `*_BYTES`，时间值使用
+毫秒的 `*_MS`：
+
+```text
+AGENTD_EXECUTION_OUTPUT_LIMIT_BYTES
+AGENTD_EXECUTION_MAX_OUTPUT_BYTES
+AGENTD_EXECUTION_IDLE_TIMEOUT_MS
+AGENTD_EXECUTION_TOTAL_WAIT_TIMEOUT_MS
+AGENTD_EXECUTION_STOP_TIMEOUT_MS
+AGENTD_EXECUTION_OUTPUT_DRAIN_TIMEOUT_MS
+```
+
+输出窗口最多为 256 KiB，累计输出上限最多为 1 GiB，空闲和总等待超时最多为 24 小时，停止和
+输出排空等待最多为 30 秒。缺少变量时使用兼容默认值，硬输出上限、空闲超时和总等待超时仍然
+关闭。值为零保留执行层语义，例如零硬输出上限会在第一个非空输出 chunk 到达时停止。格式错误
+或超出上限的配置会整体回退到兼容默认值。服务不会记录这些环境变量的值，命令、路径、凭据和
+其他进程输入也不从项目 checkout、客户端请求或隐式配置继承。
+
+`ProcessManager::default` 以及 `spawn_with_env_redacted_and_guards` 和
+`spawn_pty_with_env_redacted_and_guards` 仍是兼容和显式配置入口，现有 legacy spawn 方法继续
+使用兼容默认值。执行层的纯解析函数可以接受显式键值集合，测试不需要修改全局环境。
 
 等待方可以使用 `wait_timeout` 或 `wait_with_cancel` 取消自己的等待而不停止进程。显式 `stop` 和
 `shutdown` 可以重复调用，且不会重复发送终态。`ProcessSnapshot` 只增加字节计数、序列边界、

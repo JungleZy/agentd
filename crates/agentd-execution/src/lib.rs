@@ -37,9 +37,12 @@ pub(crate) use types::{
     OUTPUT_DRAIN_TIMEOUT, OUTPUT_LIMIT_BYTES, STOP_TIMEOUT,
 };
 pub use types::{
-    ExecutionGuards, GuardTrigger, OutputChunk, OutputStream, ProcessError, ProcessEvent,
-    ProcessId, ProcessSnapshot, ProcessStatus, ProcessTreeIdentity, TerminalAttachment,
-    TerminalSize,
+    ExecutionGuards, ExecutionGuardsConfigError, GuardTrigger, OutputChunk, OutputStream,
+    ProcessError, ProcessEvent, ProcessId, ProcessSnapshot, ProcessStatus, ProcessTreeIdentity,
+    TerminalAttachment, TerminalSize, IDLE_TIMEOUT_MS_ENV, MAX_CONFIG_MAX_OUTPUT_BYTES,
+    MAX_CONFIG_OUTPUT_DRAIN_TIMEOUT_MS, MAX_CONFIG_OUTPUT_LIMIT_BYTES, MAX_CONFIG_STOP_TIMEOUT_MS,
+    MAX_CONFIG_TIMEOUT_MS, MAX_OUTPUT_BYTES_ENV, OUTPUT_DRAIN_TIMEOUT_MS_ENV,
+    OUTPUT_LIMIT_BYTES_ENV, STOP_TIMEOUT_MS_ENV, TOTAL_WAIT_TIMEOUT_MS_ENV,
 };
 
 #[cfg(test)]
