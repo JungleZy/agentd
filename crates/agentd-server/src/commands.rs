@@ -102,7 +102,7 @@ pub(crate) async fn commands(
                 accepted: true,
                 result: operation_status_response(&operation, true),
             };
-            state.database.save_command_receipt(
+            state.database.replace_command_receipt(
                 request.request_id,
                 &serde_json::to_value(&response).map_err(StorageError::from)?,
             )?;
@@ -123,7 +123,7 @@ pub(crate) async fn commands(
                 .get_command_receipt(request.request_id)?
                 .is_none()
             {
-                state.database.save_command_receipt(
+                state.database.replace_command_receipt(
                     request.request_id,
                     &serde_json::to_value(&response).map_err(StorageError::from)?,
                 )?;
@@ -171,7 +171,7 @@ pub(crate) async fn commands(
                 accepted: true,
                 result: operation_status_response(&operation, true),
             };
-            state.database.save_command_receipt(
+            state.database.replace_command_receipt(
                 request.request_id,
                 &serde_json::to_value(&in_flight).map_err(StorageError::from)?,
             )?;
@@ -197,7 +197,7 @@ pub(crate) async fn commands(
                         accepted: true,
                         result: command_result_with_operation(result, &settled),
                     };
-                    state.database.save_command_receipt(
+                    state.database.replace_command_receipt(
                         request.request_id,
                         &serde_json::to_value(&response).map_err(StorageError::from)?,
                     )?;
@@ -214,7 +214,7 @@ pub(crate) async fn commands(
                         accepted: true,
                         result: operation_status_response(&failed, true),
                     };
-                    state.database.save_command_receipt(
+                    state.database.replace_command_receipt(
                         request.request_id,
                         &serde_json::to_value(&response).map_err(StorageError::from)?,
                     )?;
