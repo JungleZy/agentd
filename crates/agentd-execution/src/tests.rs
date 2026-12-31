@@ -31,7 +31,12 @@ async fn captures_output_and_exit_status_before_wait_returns() {
     assert!(!snapshot.is_pty);
     assert!(snapshot.os_pid.is_some());
     assert_eq!(snapshot.buffered_bytes, 5);
+    assert!(!snapshot.output_truncated);
+    assert_eq!(snapshot.first_sequence, Some(1));
     assert_eq!(snapshot.last_sequence, 1);
+    assert!(!snapshot.stop_requested);
+    assert!(snapshot.child_reaped);
+    assert!(snapshot.readers_done);
     assert_eq!(manager.active_count(), 0);
 }
 
@@ -99,6 +104,226 @@ async fn stopping_a_process_during_wait_reaps_it_and_is_idempotent() {
     assert_eq!(manager.active_count(), 0);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn bounded_output_reports_sequence_boundaries_without_sensitive_diagnostics() {
+    let manager = ProcessManager::default();
+    let process_id = manager
+        .spawn(
+            None,
+            "sh",
+            &["-c".to_string(), "yes x | head -c 300000".to_string()],
+            ".",
+        )
+        .await
+        .expect("process starts");
+    manager.wait(process_id).await.expect("process exits");
+
+    let output = manager.output(process_id).await.expect("output reads");
+    let buffered_bytes = output.iter().map(|chunk| chunk.data.len()).sum::<usize>();
+    assert!(buffered_bytes <= OUTPUT_LIMIT_BYTES);
+    assert!(output
+        .iter()
+        .all(|chunk| chunk.data.len() <= OUTPUT_LIMIT_BYTES));
+    assert!(output
+        .windows(2)
+        .all(|chunks| { chunks[1].sequence == chunks[0].sequence.saturating_add(1) }));
+
+    let snapshot = manager.inspect(process_id).await.expect("snapshot reads");
+    assert!(snapshot.output_truncated);
+    assert_eq!(snapshot.buffered_bytes, buffered_bytes);
+    assert_eq!(
+        snapshot.first_sequence,
+        output.first().map(|chunk| chunk.sequence)
+    );
+    assert_eq!(
+        snapshot.last_sequence,
+        output.last().expect("retained output").sequence
+    );
+    assert!(snapshot.first_sequence.expect("first sequence") > 1);
+    assert!(manager
+        .output_since(process_id, snapshot.last_sequence)
+        .await
+        .expect("tail reads")
+        .is_empty());
+    assert!(manager
+        .output_since(process_id, u64::MAX)
+        .await
+        .expect("maximum sequence reads")
+        .is_empty());
+
+    let debug_snapshot = format!("{snapshot:?}");
+    assert!(!debug_snapshot.contains("stdin"));
+    assert!(!debug_snapshot.contains("environment"));
+    assert!(!debug_snapshot.contains("token"));
+    assert!(!debug_snapshot.contains("/"));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn bounded_output_reports_sequence_boundaries_on_windows() {
+    let manager = ProcessManager::default();
+    let process_id = manager
+        .spawn(
+            None,
+            "cmd.exe",
+            &[
+                "/C".to_string(),
+                "(for /L %i in (1,1,131072) do @echo x)".to_string(),
+            ],
+            ".",
+        )
+        .await
+        .expect("process starts");
+    manager.wait(process_id).await.expect("process exits");
+
+    let output = manager.output(process_id).await.expect("output reads");
+    let buffered_bytes = output.iter().map(|chunk| chunk.data.len()).sum::<usize>();
+    assert!(buffered_bytes <= OUTPUT_LIMIT_BYTES);
+    assert!(output
+        .iter()
+        .all(|chunk| chunk.data.len() <= OUTPUT_LIMIT_BYTES));
+    let snapshot = manager.inspect(process_id).await.expect("snapshot reads");
+    assert!(snapshot.output_truncated);
+    assert_eq!(snapshot.buffered_bytes, buffered_bytes);
+    assert_eq!(
+        snapshot.first_sequence,
+        output.first().map(|chunk| chunk.sequence)
+    );
+    assert_eq!(
+        snapshot.last_sequence,
+        output.last().expect("retained output").sequence
+    );
+    assert!(snapshot.first_sequence.expect("first sequence") > 1);
+    assert!(manager
+        .output_since(process_id, u64::MAX)
+        .await
+        .expect("maximum sequence reads")
+        .is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn process_tree_stop_reaches_terminal_state_without_late_output() {
+    let manager = ProcessManager::default();
+    let process_id = manager
+        .spawn(
+            None,
+            "sh",
+            &[
+                "-c".to_string(),
+                "(sleep 30) & child=$!; printf %s $child; wait".to_string(),
+            ],
+            ".",
+        )
+        .await
+        .expect("process starts");
+    let attachment = manager.attach(process_id).await.expect("process attaches");
+    let mut events = attachment.events;
+    let mut child_pid = None;
+    for _ in 0..20 {
+        let output = manager.output(process_id).await.expect("output reads");
+        let text = output
+            .iter()
+            .flat_map(|chunk| chunk.data.iter().copied())
+            .filter(u8::is_ascii_digit)
+            .collect::<Vec<_>>();
+        if !text.is_empty() {
+            child_pid = String::from_utf8(text)
+                .ok()
+                .and_then(|value| value.parse::<i32>().ok());
+            if child_pid.is_some() {
+                break;
+            }
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    let child_pid = child_pid.expect("background child pid is reported");
+
+    timeout(Duration::from_secs(3), manager.stop(process_id))
+        .await
+        .expect("stop returns")
+        .expect("process stops");
+    assert_eq!(manager.active_count(), 0);
+    assert_eq!(
+        manager
+            .wait(process_id)
+            .await
+            .expect("terminal status reads"),
+        ProcessStatus::Stopped
+    );
+
+    let mut saw_exit = false;
+    while let Ok(event) = events.try_recv() {
+        if let ProcessEvent::Exited { status, .. } = event {
+            saw_exit = true;
+            assert_eq!(status, ProcessStatus::Stopped);
+        }
+    }
+    assert!(saw_exit);
+
+    let mut child_gone = false;
+    for _ in 0..40 {
+        // The child is in the same private process group as the shell. A
+        // successful stop must terminate it as well.
+        let result = unsafe { libc::kill(child_pid, 0) };
+        if result != 0 {
+            child_gone = std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            if child_gone {
+                break;
+            }
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert!(child_gone, "background child survived process-tree stop");
+    sleep(Duration::from_millis(25)).await;
+    assert!(events.try_recv().is_err());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn process_tree_stop_reaches_terminal_state_without_late_output() {
+    let manager = ProcessManager::default();
+    let process_id = manager
+        .spawn(
+            None,
+            "cmd.exe",
+            &[
+                "/C".to_string(),
+                "start \"\" /B cmd.exe /C \"ping 127.0.0.1 -n 60 > NUL\" & ping 127.0.0.1 -n 60 > NUL"
+                    .to_string(),
+            ],
+            ".",
+        )
+        .await
+        .expect("process starts");
+    let attachment = manager.attach(process_id).await.expect("process attaches");
+    let mut events = attachment.events;
+    timeout(Duration::from_secs(3), manager.stop(process_id))
+        .await
+        .expect("stop returns")
+        .expect("process stops");
+    assert_eq!(manager.active_count(), 0);
+    assert_eq!(
+        manager
+            .wait(process_id)
+            .await
+            .expect("terminal status reads"),
+        ProcessStatus::Stopped
+    );
+
+    let mut saw_exit = false;
+    while let Ok(event) = events.try_recv() {
+        if let ProcessEvent::Exited { status, .. } = event {
+            saw_exit = true;
+            assert_eq!(status, ProcessStatus::Stopped);
+        }
+    }
+    assert!(saw_exit);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(events.try_recv().is_err());
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn stopping_a_process_during_wait_reaps_it_and_is_idempotent() {
@@ -160,7 +385,11 @@ async fn inspect_reports_pipe_lifecycle_and_output_accounting() {
     assert!(!running.is_pty);
     assert!(running.os_pid.is_some());
     assert_eq!(running.buffered_bytes, 0);
+    assert!(!running.output_truncated);
+    assert_eq!(running.first_sequence, None);
     assert_eq!(running.last_sequence, 0);
+    assert!(!running.stop_requested);
+    assert!(!running.child_reaped);
 
     manager.stop(process_id).await.expect("process stops");
     let stopped = manager
@@ -169,7 +398,12 @@ async fn inspect_reports_pipe_lifecycle_and_output_accounting() {
         .expect("stopped snapshot reads");
     assert_eq!(stopped.status, ProcessStatus::Stopped);
     assert_eq!(stopped.buffered_bytes, 0);
+    assert!(!stopped.output_truncated);
+    assert_eq!(stopped.first_sequence, None);
     assert_eq!(stopped.last_sequence, 0);
+    assert!(stopped.stop_requested);
+    assert!(stopped.child_reaped);
+    assert!(stopped.readers_done);
     assert_eq!(manager.active_count(), 0);
 }
 
@@ -198,7 +432,11 @@ async fn inspect_reports_pipe_lifecycle_and_output_accounting() {
     assert!(!running.is_pty);
     assert!(running.os_pid.is_some());
     assert_eq!(running.buffered_bytes, 0);
+    assert!(!running.output_truncated);
+    assert_eq!(running.first_sequence, None);
     assert_eq!(running.last_sequence, 0);
+    assert!(!running.stop_requested);
+    assert!(!running.child_reaped);
 
     timeout(Duration::from_secs(3), manager.stop(process_id))
         .await
@@ -210,7 +448,12 @@ async fn inspect_reports_pipe_lifecycle_and_output_accounting() {
         .expect("stopped snapshot reads");
     assert_eq!(stopped.status, ProcessStatus::Stopped);
     assert_eq!(stopped.buffered_bytes, 0);
+    assert!(!stopped.output_truncated);
+    assert_eq!(stopped.first_sequence, None);
     assert_eq!(stopped.last_sequence, 0);
+    assert!(stopped.stop_requested);
+    assert!(stopped.child_reaped);
+    assert!(stopped.readers_done);
     assert_eq!(manager.active_count(), 0);
 }
 
@@ -308,9 +551,16 @@ async fn shutdown_stops_long_processes_without_hanging() {
         )
         .await
         .expect("process starts");
+    let first_shutdown = manager.clone();
+    let second_shutdown = manager.clone();
+    timeout(Duration::from_secs(2), async move {
+        tokio::join!(first_shutdown.shutdown(), second_shutdown.shutdown());
+    })
+    .await
+    .expect("shutdown completes");
     timeout(Duration::from_secs(2), manager.shutdown())
         .await
-        .expect("shutdown completes");
+        .expect("repeated shutdown completes");
     assert_eq!(manager.active_count(), 0);
     assert!(matches!(
         manager.status(process_id).await,
@@ -331,9 +581,16 @@ async fn shutdown_stops_long_processes_without_hanging() {
         )
         .await
         .expect("process starts");
+    let first_shutdown = manager.clone();
+    let second_shutdown = manager.clone();
+    timeout(Duration::from_secs(3), async move {
+        tokio::join!(first_shutdown.shutdown(), second_shutdown.shutdown());
+    })
+    .await
+    .expect("shutdown completes");
     timeout(Duration::from_secs(3), manager.shutdown())
         .await
-        .expect("shutdown completes");
+        .expect("repeated shutdown completes");
     assert_eq!(manager.active_count(), 0);
     assert!(matches!(
         manager.status(process_id).await,

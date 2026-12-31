@@ -4,6 +4,7 @@ use super::*;
 pub struct ProcessManager {
     processes: Arc<Mutex<HashMap<ProcessId, Arc<ManagedProcess>>>>,
     active_processes: Arc<AtomicUsize>,
+    shutdown_lock: Arc<Mutex<()>>,
 }
 
 impl ProcessManager {
@@ -45,6 +46,7 @@ impl ProcessManager {
         env: &[(String, String)],
         redacted_values: &[String],
     ) -> Result<ProcessId, ProcessError> {
+        let _shutdown_guard = self.shutdown_lock.lock().await;
         if command.trim().is_empty() {
             return Err(ProcessError::EmptyCommand);
         }
@@ -93,6 +95,8 @@ impl ProcessManager {
             waiter_task: Mutex::new(None),
             active_counter: self.active_processes.clone(),
             completion_reported: AtomicBool::new(false),
+            output_truncated: AtomicBool::new(false),
+            last_sequence: AtomicU64::new(0),
         });
 
         self.register_process(managed.clone()).await;
@@ -157,6 +161,7 @@ impl ProcessManager {
         env: &[(String, String)],
         redacted_values: &[String],
     ) -> Result<ProcessId, ProcessError> {
+        let _shutdown_guard = self.shutdown_lock.lock().await;
         if command.trim().is_empty() {
             return Err(ProcessError::EmptyCommand);
         }
@@ -227,6 +232,8 @@ impl ProcessManager {
             waiter_task: Mutex::new(None),
             active_counter: self.active_processes.clone(),
             completion_reported: AtomicBool::new(false),
+            output_truncated: AtomicBool::new(false),
+            last_sequence: AtomicU64::new(0),
         });
 
         self.register_process(managed.clone()).await;
@@ -325,9 +332,11 @@ impl ProcessManager {
     /// environment data.
     pub async fn inspect(&self, process_id: ProcessId) -> Result<ProcessSnapshot, ProcessError> {
         let process = self.get(process_id).await?;
-        let status = *process.status.lock().await;
         let output = process.output.lock().await;
         let buffered_bytes = output.iter().map(|chunk| chunk.data.len()).sum();
+        let first_sequence = output.front().map(|chunk| chunk.sequence);
+        drop(output);
+        let status = *process.status.lock().await;
         let is_pty = matches!(&process.input, ProcessInput::Pty(_));
         let os_pid = match &process.stopper {
             ProcessStopper::Pipe { pid, .. } | ProcessStopper::Pty { pid, .. } => *pid,
@@ -339,10 +348,12 @@ impl ProcessManager {
             is_pty,
             os_pid,
             buffered_bytes,
-            last_sequence: process
-                .next_sequence
-                .load(Ordering::Acquire)
-                .saturating_sub(1),
+            output_truncated: process.output_truncated.load(Ordering::Acquire),
+            first_sequence,
+            last_sequence: process.last_sequence.load(Ordering::Acquire),
+            stop_requested: process.stop_requested.load(Ordering::Acquire),
+            child_reaped: process.child_reaped.is_done(),
+            readers_done: process.readers_done.is_done(),
         })
     }
 
@@ -417,6 +428,7 @@ impl ProcessManager {
     }
 
     pub async fn shutdown(&self) {
+        let _shutdown_guard = self.shutdown_lock.lock().await;
         let processes: Vec<_> = self.processes.lock().await.values().cloned().collect();
         let mut tasks = Vec::with_capacity(processes.len());
         for process in processes {
