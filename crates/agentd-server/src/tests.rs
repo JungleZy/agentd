@@ -1,5 +1,6 @@
 use super::*;
 use agentd_domain::{BotId, Task};
+use agentd_execution::OutputStream;
 use agentd_storage::{Database, EVENT_REPLAY_WINDOW};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -5479,4 +5480,202 @@ async fn run_start_and_stop_duplicate_requests_reuse_receipts_without_respawn() 
         agentd_domain::RunStatus::Cancelled
     );
     processes.shutdown().await;
+}
+
+fn output_persistence_test_run(database: &Database) -> agentd_domain::BotRun {
+    let project = database
+        .create_project(
+            "output-persistence".to_string(),
+            "/tmp/output-persistence".to_string(),
+        )
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot creates");
+    let task = database
+        .create_task(
+            project.id,
+            "output persistence task".to_string(),
+            String::new(),
+            Some(bot.id),
+        )
+        .expect("task creates");
+    let task = database
+        .transition_task(task.id, task.version, TaskStatus::Ready)
+        .expect("task becomes ready");
+    let (_, run) = database
+        .dispatch_task(project.id, task.id, bot.id, None)
+        .expect("run dispatches");
+    run
+}
+
+fn output_persistence_test_chunk(sequence: u64, data: &[u8]) -> OutputChunk {
+    OutputChunk {
+        process_id: Uuid::new_v4(),
+        run_id: None,
+        stream: OutputStream::Pty,
+        sequence,
+        data: data.to_vec(),
+        occurred_at: Utc::now(),
+    }
+}
+
+#[test]
+fn output_persistence_failure_records_safe_idempotent_marker_and_keeps_run_status() {
+    let database = Database::open_in_memory().expect("database opens");
+    let run = output_persistence_test_run(&database);
+    let starting = database
+        .update_run(
+            run.id,
+            run.version,
+            agentd_domain::RunStatus::Starting,
+            Some(Uuid::new_v4()),
+        )
+        .expect("run starts");
+    let running = database
+        .update_run(
+            starting.id,
+            starting.version,
+            agentd_domain::RunStatus::Running,
+            starting.process_id,
+        )
+        .expect("run becomes active");
+    let terminal = database
+        .update_run(
+            running.id,
+            running.version,
+            agentd_domain::RunStatus::Completed,
+            running.process_id,
+        )
+        .expect("run completes");
+
+    // Force the Agent-message write down the controlled failure path while
+    // keeping a valid run available for the marker itself.
+    let secret_output = b"TOKEN=super-secret /home/private/project/output.txt";
+    super::runs::persist_agent_output_forced_failure(
+        &database,
+        terminal.id,
+        output_persistence_test_chunk(7, secret_output),
+    );
+    let events_after_first_failure = database
+        .list_events_after(0)
+        .expect("events after first failure")
+        .len();
+    super::runs::persist_agent_output_forced_failure(
+        &database,
+        terminal.id,
+        output_persistence_test_chunk(7, secret_output),
+    );
+
+    let messages = database
+        .list_run_messages(terminal.id)
+        .expect("run messages list");
+    let markers = messages
+        .iter()
+        .filter(|message| {
+            message.role == MessageRole::System && message.body == RUN_OUTPUT_ERROR_BODY
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0].source_sequence, Some(7));
+    assert_eq!(
+        database
+            .list_events_after(0)
+            .expect("events after duplicate failure")
+            .len(),
+        events_after_first_failure
+    );
+    assert_eq!(
+        database.get_run(terminal.id).expect("run reloads").status,
+        agentd_domain::RunStatus::Completed
+    );
+
+    let event_text = database
+        .list_events_after(0)
+        .expect("events list")
+        .into_iter()
+        .map(|event| event.payload.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(!event_text.contains("super-secret"));
+    assert!(!event_text.contains("/home/private/project/output.txt"));
+    assert!(!messages
+        .iter()
+        .any(|message| message.body.contains("super-secret")));
+    assert!(!messages
+        .iter()
+        .any(|message| message.body.contains("/home/private/project/output.txt")));
+
+    // A later chunk remains persistable, and the failed chunk stays available
+    // to terminal replay instead of terminating the persister loop.
+    super::runs::persist_agent_output(
+        &database,
+        terminal.id,
+        output_persistence_test_chunk(2, b"subsequent output"),
+    );
+    let messages = database
+        .list_run_messages(terminal.id)
+        .expect("run messages after subsequent chunk");
+    assert!(messages.iter().any(|message| {
+        message.role == MessageRole::Agent
+            && message.source_sequence == Some(2)
+            && message.body == "subsequent output"
+    }));
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| message.body == RUN_OUTPUT_ERROR_BODY)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn output_persistence_reconcile_marker_is_idempotent_and_redacted() {
+    let database = Database::open_in_memory().expect("database opens");
+    let run = output_persistence_test_run(&database);
+    super::runs::record_output_persistence_needs_reconcile(&database, run.id, 17);
+    let first = database
+        .get_operation_by_request_id(super::derived_request_id(run.id, "run.output-persist"))
+        .expect("output persistence operation reads")
+        .expect("output persistence operation exists");
+    assert_eq!(
+        first.status,
+        agentd_storage::OperationStatus::NeedsReconcile
+    );
+    assert_eq!(
+        first.error_code.as_deref(),
+        Some("run_output_persist_failed")
+    );
+    assert!(!first.intent_json.contains("/tmp/output-persistence"));
+    assert!(!first.intent_json.contains("secret"));
+    let event_count = database
+        .list_events_after(0)
+        .expect("events after reconcile marker")
+        .len();
+
+    super::runs::record_output_persistence_needs_reconcile(&database, run.id, 18);
+    let second = database
+        .get_operation_by_request_id(super::derived_request_id(run.id, "run.output-persist"))
+        .expect("output persistence operation rereads")
+        .expect("output persistence operation remains");
+    assert_eq!(second.id, first.id);
+    assert_eq!(second.status, first.status);
+    assert_eq!(
+        database
+            .list_events_after(0)
+            .expect("events after duplicate reconcile marker")
+            .len(),
+        event_count
+    );
+    assert_eq!(
+        database.get_run(run.id).expect("run remains queued").status,
+        agentd_domain::RunStatus::Queued
+    );
 }

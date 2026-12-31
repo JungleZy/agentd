@@ -1,5 +1,7 @@
 use super::*;
 
+use std::collections::VecDeque;
+
 #[derive(Default)]
 struct LaunchDiagnostics {
     warnings: Vec<String>,
@@ -1181,22 +1183,28 @@ pub(crate) fn spawn_run_message_persister(
     mut events: tokio::sync::broadcast::Receiver<ProcessEvent>,
 ) {
     tokio::spawn(async move {
+        let mut persistence = OutputPersistenceState::default();
         if let Ok(chunks) = processes.output(process_id).await {
             for chunk in chunks {
-                persist_agent_output(&database, run_id, chunk);
+                persist_agent_output_with_state(&database, run_id, chunk, &mut persistence);
             }
         }
         loop {
             match events.recv().await {
                 Ok(ProcessEvent::Output(chunk)) => {
-                    persist_agent_output(&database, run_id, chunk);
+                    persist_agent_output_with_state(&database, run_id, chunk, &mut persistence);
                 }
                 Ok(ProcessEvent::Exited { .. })
                 | Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     if let Ok(chunks) = processes.output(process_id).await {
                         for chunk in chunks {
-                            persist_agent_output(&database, run_id, chunk);
+                            persist_agent_output_with_state(
+                                &database,
+                                run_id,
+                                chunk,
+                                &mut persistence,
+                            );
                         }
                     }
                 }
@@ -1206,43 +1214,247 @@ pub(crate) fn spawn_run_message_persister(
     });
 }
 
-fn persist_agent_output(database: &Database, run_id: RunId, chunk: OutputChunk) {
-    let body = String::from_utf8_lossy(&chunk.data).into_owned();
-    if body.is_empty() {
+const MAX_TRACKED_OUTPUT_LOSSES: usize = 32;
+
+#[derive(Debug, Default)]
+struct OutputPersistenceState {
+    /// The highest output sequence whose Agent message was acknowledged by
+    /// storage.  This is intentionally process-local because the message
+    /// source_sequence remains the durable cursor exposed to clients.
+    last_acknowledged_sequence: Option<u64>,
+    /// A bounded cache prevents replaying a known-lost chunk from repeatedly
+    /// attempting the same write while the process output remains buffered.
+    lost_sequences: VecDeque<u64>,
+    /// At most one fixed error marker or reconciliation operation is attempted
+    /// for a persister lifetime.  Marker writes must never call the persister
+    /// recursively.
+    failure_reported: bool,
+}
+
+impl OutputPersistenceState {
+    fn has_acknowledged(&self, sequence: u64) -> bool {
+        self.last_acknowledged_sequence
+            .is_some_and(|last| sequence <= last)
+    }
+
+    fn acknowledge(&mut self, sequence: u64) {
+        self.last_acknowledged_sequence = Some(
+            self.last_acknowledged_sequence
+                .map_or(sequence, |last| last.max(sequence)),
+        );
+        self.lost_sequences.retain(|lost| *lost > sequence);
+    }
+
+    fn remember_loss(&mut self, sequence: u64) {
+        if self.lost_sequences.contains(&sequence) {
+            return;
+        }
+        if self.lost_sequences.len() >= MAX_TRACKED_OUTPUT_LOSSES {
+            self.lost_sequences.pop_front();
+        }
+        self.lost_sequences.push_back(sequence);
+    }
+
+    fn is_known_loss(&self, sequence: u64) -> bool {
+        self.lost_sequences.contains(&sequence)
+    }
+}
+
+/// Persist one output chunk while keeping replay and failure handling bounded.
+/// This wrapper is useful for callers and tests that process a single chunk.
+#[cfg(test)]
+pub(crate) fn persist_agent_output(database: &Database, run_id: RunId, chunk: OutputChunk) {
+    persist_agent_output_with_state(
+        database,
+        run_id,
+        chunk,
+        &mut OutputPersistenceState::default(),
+    );
+}
+
+fn persist_agent_output_with_state(
+    database: &Database,
+    run_id: RunId,
+    chunk: OutputChunk,
+    state: &mut OutputPersistenceState,
+) {
+    persist_agent_output_with_state_inner(database, run_id, chunk, state, false);
+}
+
+#[cfg(test)]
+pub(crate) fn persist_agent_output_forced_failure(
+    database: &Database,
+    run_id: RunId,
+    chunk: OutputChunk,
+) {
+    persist_agent_output_with_state_inner(
+        database,
+        run_id,
+        chunk,
+        &mut OutputPersistenceState::default(),
+        true,
+    );
+}
+
+fn persist_agent_output_with_state_inner(
+    database: &Database,
+    run_id: RunId,
+    chunk: OutputChunk,
+    state: &mut OutputPersistenceState,
+    force_failure: bool,
+) {
+    if state.is_known_loss(chunk.sequence) || state.has_acknowledged(chunk.sequence) {
         return;
     }
-    if database
-        .create_run_message(run_id, MessageRole::Agent, body, Some(chunk.sequence))
-        .is_err()
-    {
-        // Output is still retained by ProcessManager for terminal replay.  Do
-        // not expose the database error or output bytes in logs or events.
-        tracing::error!(
-            run_id = %run_id,
-            output_sequence = chunk.sequence,
-            error_code = "run_output_persist_failed",
-            "run output persistence failed"
-        );
-        let already_reported = database
-            .list_run_messages(run_id)
-            .map(|messages| {
-                messages.iter().any(|message| {
-                    message.role == MessageRole::System && message.body == RUN_OUTPUT_ERROR_BODY
-                })
-            })
-            .unwrap_or(false);
-        if !already_reported {
-            let _ = database.create_run_message(
-                run_id,
-                MessageRole::System,
-                RUN_OUTPUT_ERROR_BODY.to_string(),
-                None,
-            );
+    let body = String::from_utf8_lossy(&chunk.data).into_owned();
+    if body.is_empty() {
+        state.acknowledge(chunk.sequence);
+        return;
+    }
+
+    if force_failure {
+        record_output_persistence_failure(database, run_id, chunk.sequence, state);
+        return;
+    }
+
+    match database.create_run_message(run_id, MessageRole::Agent, body, Some(chunk.sequence)) {
+        Ok(message) if message.role == MessageRole::Agent => {
+            state.acknowledge(chunk.sequence);
+        }
+        Ok(message)
+            if message.role == MessageRole::System && message.body == RUN_OUTPUT_ERROR_BODY =>
+        {
+            // A replay found the durable loss marker for this sequence.  Do
+            // not treat the marker as output, and do not try to write it again.
+            state.remember_loss(chunk.sequence);
+            state.failure_reported = true;
+        }
+        Ok(_) | Err(_) => {
+            record_output_persistence_failure(database, run_id, chunk.sequence, state);
         }
     }
 }
 
-const RUN_OUTPUT_ERROR_BODY: &str = "run error: bot_run_output_write_failed";
+pub(crate) const RUN_OUTPUT_ERROR_BODY: &str = "run error: bot_run_output_write_failed";
+
+fn record_output_persistence_failure(
+    database: &Database,
+    run_id: RunId,
+    sequence: u64,
+    state: &mut OutputPersistenceState,
+) {
+    state.remember_loss(sequence);
+    if state.failure_reported {
+        return;
+    }
+    state.failure_reported = true;
+
+    // Keep the diagnostic stable and free of storage details, paths, secrets,
+    // and output bytes.  The process manager still retains the chunk for
+    // terminal replay even when this marker cannot be written.
+    tracing::error!(
+        run_id = %run_id,
+        output_sequence = sequence,
+        error_code = "run_output_persist_failed",
+        "run output persistence failed"
+    );
+
+    let already_reported = database
+        .list_run_messages(run_id)
+        .map(|messages| {
+            messages.iter().any(|message| {
+                message.role == MessageRole::System && message.body == RUN_OUTPUT_ERROR_BODY
+            })
+        })
+        .unwrap_or(false);
+    if already_reported {
+        return;
+    }
+
+    // source_sequence is the durable loss marker used by snapshots and run
+    // message replay.  SQLite stores it as a signed integer, so an injected
+    // out-of-range sequence falls back to a marker without a sequence rather
+    // than exposing an unbounded or invalid storage error.
+    let marker_sequence = i64::try_from(sequence).ok().map(|_| sequence);
+    if let Ok(marker) = database.create_run_message(
+        run_id,
+        MessageRole::System,
+        RUN_OUTPUT_ERROR_BODY.to_string(),
+        marker_sequence,
+    ) {
+        // A concurrent persister may have won the source-sequence race with an
+        // Agent message.  In that case the output is acknowledged after all.
+        if marker.role == MessageRole::Agent {
+            state.acknowledge(sequence);
+            return;
+        }
+        if marker.role == MessageRole::System && marker.body == RUN_OUTPUT_ERROR_BODY {
+            return;
+        }
+    }
+
+    // A failure caused by the source-sequence constraint should still leave a
+    // safe marker.  The marker body remains fixed and carries no output.
+    if marker_sequence.is_some()
+        && database
+            .create_run_message(
+                run_id,
+                MessageRole::System,
+                RUN_OUTPUT_ERROR_BODY.to_string(),
+                None,
+            )
+            .is_ok()
+    {
+        return;
+    }
+
+    // If the fixed message cannot be written, preserve the loss as an
+    // idempotent operation requiring reconciliation.  This operation contains
+    // only IDs and a sequence number, so it is safe to expose in snapshots and
+    // event replay.  All storage errors are intentionally ignored here.
+    record_output_persistence_needs_reconcile(database, run_id, sequence);
+}
+
+pub(crate) fn record_output_persistence_needs_reconcile(
+    database: &Database,
+    run_id: RunId,
+    sequence: u64,
+) {
+    let Ok(run) = database.get_run(run_id) else {
+        return;
+    };
+    let operation = match create_run_operation(
+        database,
+        derived_request_id(run_id, "run.output-persist"),
+        "run.output-persist",
+        &run,
+        json!({
+            "run_id": run_id,
+            "operation": "output_persist",
+            "lost_sequence": sequence,
+        }),
+    ) {
+        Ok(operation) => operation,
+        Err(_) => return,
+    };
+    let operation = match operation.status {
+        agentd_storage::OperationStatus::Pending | agentd_storage::OperationStatus::Failed => {
+            database
+                .claim_operation(operation.id, operation.version)
+                .ok()
+        }
+        agentd_storage::OperationStatus::Running => Some(operation),
+        agentd_storage::OperationStatus::NeedsReconcile
+        | agentd_storage::OperationStatus::Succeeded => None,
+    };
+    if let Some(operation) = operation {
+        let _ = database.needs_reconcile_operation(
+            operation.id,
+            operation.version,
+            "run_output_persist_failed",
+        );
+    }
+}
 
 pub(crate) fn spawn_run_reconciler(
     database: Arc<Database>,

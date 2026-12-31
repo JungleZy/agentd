@@ -584,6 +584,19 @@ reconcile 或重启不会为同一个 Run 产生第二行或第二个 Journal �
 message，并通过 `message.created` 事件通知客户端。这个错误标记同样幂等，事件和错误正文不得
 包含底层存储错误、secret 或进程输出。
 
+Agent 输出由 PTY chunk 的 `source_sequence` 逐条持久化。输出写入失败不会被静默忽略，也不会
+改变 Run 的终态或停止进程输出回放。服务最多为一个 Run 写入一次固定正文
+`run error: bot_run_output_write_failed` 的 system Run message，并通过 `message.created` 事件
+通知客户端。可以表示时，该错误 message 的 `source_sequence` 是丢失 chunk 的序号，客户端可
+据此解释消息历史中的缺口；序号超出存储范围时使用没有 `source_sequence` 的固定错误标记。
+错误标记按固定正文和 Run 幂等，重放同一 chunk 不会产生第二条错误消息。输出 persister 会
+继续处理后续 chunk，ProcessManager 保留的 PTY 输出仍可通过终端输出接口重放。
+
+如果固定 system message 也无法写入，服务创建一个只包含 Run ID 和丢失序号的
+`run.output-persist` operation，并将其置为 `needs_reconcile`。底层数据库错误、绝对路径、secret
+和原始输出不得进入错误正文、事件、operation intent 或日志。客户端可以从错误 message、
+operation 状态和 PTY 输出序号判断最后确认的输出以及需要人工处理的缺口。
+
 ### 7.3 幂等命令
 
 命令请求包含 UUID `request_id`、命令名和 JSON `payload`。
