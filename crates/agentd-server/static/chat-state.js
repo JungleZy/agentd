@@ -1492,7 +1492,7 @@
     const qualified = String(project?.host_qualified_id || source.host_qualified_project_id ||
       (hostId && selectedId ? `${hostId}:${selectedId}` : selectedId)).trim();
     const runs = Array.isArray(source.runs) ? source.runs : Array.isArray(project?.runs) ? project.runs : [];
-    const activeRuns = runs.filter((run) => ['queued', 'starting', 'running', 'waiting_user', 'stopping'].includes(
+    const activeRuns = runs.filter((run) => ['queued', 'starting', 'running', 'waiting_user', 'cancel_requested'].includes(
       String(run?.status || run?.state || '').toLowerCase(),
     )).length;
     const collaboration = source.collaborationState || source.collaboration || {};

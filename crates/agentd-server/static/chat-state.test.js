@@ -2,6 +2,27 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const chatState = require('./chat-state.js');
 
+test('summarizes project home from host snapshot run and recovery state', () => {
+  const summary = chatState.buildProjectHomeSummary({
+    project: { id: 'proj-1' },
+    runs: [
+      { status: 'queued' }, { status: 'starting' }, { status: 'running' },
+      { status: 'waiting_user' }, { status: 'cancel_requested' }, { status: 'completed' },
+      { status: 'stopping' },
+    ],
+    collaborationState: {
+      deliveries: { a: { status: 'pending' }, b: { status: 'done' } },
+      decisions: { d: { status: 'pending' } },
+      operations: { o: { status: 'needs_reconcile' } },
+    },
+  }, { hostId: 'host-a', projectId: 'proj-1' });
+  assert.equal(summary.hostQualifiedProjectId, 'host-a:proj-1');
+  assert.equal(summary.activeRuns, 5);
+  assert.equal(summary.pendingDeliveries, 1);
+  assert.equal(summary.needsYou, 1);
+  assert.equal(summary.needsReconcile, 1);
+});
+
 test('builds a bounded search and pagination query', () => {
   const query = new URLSearchParams(chatState.buildMessageQuery({
     before: 'older-message', search: '  failing test  ', limit: 500,
