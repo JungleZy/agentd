@@ -20,7 +20,8 @@ pub struct ExecutionGuards {
     /// Maximum number of bytes retained in the replay window.
     pub output_limit_bytes: usize,
     /// Optional hard cap on bytes read from all output streams. Reaching this
-    /// cap requests an idempotent process stop.
+    /// cap requests an idempotent process stop. A zero cap stops on the first
+    /// non-empty output chunk.
     #[serde(alias = "output_guard_bytes")]
     pub max_output_bytes: Option<usize>,
     /// Stop a process after this much time without output activity.

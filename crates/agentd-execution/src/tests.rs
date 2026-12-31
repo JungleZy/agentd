@@ -799,6 +799,47 @@ async fn output_guard_stops_a_pipe_without_unbounded_retention() {
     assert!(!format!("{snapshot:?}").contains("yes guard"));
 }
 
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn zero_output_guard_stops_on_the_first_non_empty_chunk() {
+    let manager = ProcessManager::default();
+    #[cfg(unix)]
+    let process_id = manager
+        .spawn_with_guards(
+            None,
+            "sh",
+            &["-c".to_string(), "yes zero-guard".to_string()],
+            ".",
+            ExecutionGuards::default().with_max_output_bytes(0),
+        )
+        .await
+        .expect("process starts");
+    #[cfg(windows)]
+    let process_id = manager
+        .spawn_with_guards(
+            None,
+            "cmd.exe",
+            &[
+                "/C".to_string(),
+                "for /L %i in (1,1,2147483647) do @echo zero-guard".to_string(),
+            ],
+            ".",
+            ExecutionGuards::default().with_max_output_bytes(0),
+        )
+        .await
+        .expect("process starts");
+    assert_eq!(
+        timeout(Duration::from_secs(3), manager.wait(process_id))
+            .await
+            .expect("guarded process exits")
+            .expect("status reads"),
+        ProcessStatus::Stopped
+    );
+    let snapshot = manager.inspect(process_id).await.expect("snapshot reads");
+    assert_eq!(snapshot.guard_triggered, Some(GuardTrigger::OutputLimit));
+    assert!(snapshot.total_output_bytes > 0);
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn output_guard_stops_a_pipe_without_unbounded_retention() {

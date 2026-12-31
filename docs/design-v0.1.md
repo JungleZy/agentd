@@ -749,7 +749,8 @@ completed、failed 或 cancelled，并写入状态事件。
 执行层的 `ExecutionGuards` 是可序列化的 Host 侧配置。缺少新增字段时使用向后兼容的默认值，
 保留输出窗口最多 256 KiB，硬输出上限、空闲超时和总等待超时默认关闭，stop 阶段最多等待 2 秒，
 输出排空阶段最多等待 1 秒。设置硬输出上限后，管道和 PTY 在累计读取的原始输出达到上限时停止
-整个 process tree。空闲超时在任一输出流读取到字节时重置，即使这些字节随后被 redaction 过滤，
+整个 process tree，值为零时在第一个非空输出 chunk 到达时停止。空闲超时在任一输出流读取到字节时重置，
+即使这些字节随后被 redaction 过滤，
 总等待超时从启动开始计时并停止进程。`ProcessManager::with_guards`、
 `spawn_with_env_redacted_and_guards` 和 `spawn_pty_with_env_redacted_and_guards` 是显式配置入口，
 现有 legacy spawn 方法继续使用上述兼容默认值。这样当前 server 仍可保持旧行为，Host 配置接入时
