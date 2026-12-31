@@ -38,6 +38,28 @@ pub use bot_memory_proposals::{MemoryProposal, MemoryProposalInput, MemoryPropos
 pub use decisions::{HumanDecision, HumanDecisionStatus};
 pub use deliveries::{MessageDelivery, MessageDeliveryStatus};
 
+#[derive(Debug, Clone, Default)]
+pub struct RunJournalQuery {
+    pub project_id: Option<ProjectId>,
+    pub task_id: Option<TaskId>,
+    pub run_id: Option<RunId>,
+    pub bot_id: Option<BotId>,
+    pub host_id: Option<HostId>,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunJournalEntry {
+    pub run_id: RunId,
+    pub topic: String,
+    pub timestamp: DateTime<Utc>,
+    pub status: String,
+    pub result: Option<String>,
+    pub source_sequence: Option<u64>,
+    pub failure: Option<String>,
+    pub needs_reconcile: bool,
+}
+
 pub use auth::{AuthClient, PairingGrant};
 pub use events::{EventPage, Snapshot, SnapshotBot, EVENT_PAGE_SIZE, EVENT_REPLAY_WINDOW};
 pub(crate) use helpers::*;
