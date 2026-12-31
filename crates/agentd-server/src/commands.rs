@@ -1,3 +1,5 @@
+use super::*;
+
 pub(crate) fn safe_command_name(command: &str) -> &'static str {
     match command {
         "ping" => "ping",
