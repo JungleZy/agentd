@@ -717,35 +717,45 @@ impl RemoteClient {
 
     /// Fetch the event page after the caller's last observed sequence.
     ///
-    /// The Host remains authoritative about whether a snapshot is required.
-    /// An empty page with `snapshot_required == false` is a normal state when
-    /// the supplied cursor already equals the Host's latest sequence.
-    pub async fn events_page(
-        &self,
-        last_event_sequence: i64,
-    ) -> Result<EventReplayPage, RemoteError> {
-        validate_after(last_event_sequence)?;
+    /// This method keeps the original JSON return type for source
+    /// compatibility.  Use [`Self::event_replay_page`] when typed replay
+    /// metadata and reason handling are desired.
+    pub async fn events_page(&self, after: i64) -> Result<Value, RemoteError> {
+        validate_after(after)?;
         validate_base_url(&self.base_url)?;
         let mut url = api_url(&self.base_url, "/events")?;
         url.query_pairs_mut()
-            .append_pair("after", &last_event_sequence.to_string());
+            .append_pair("after", &after.to_string());
         let response = self
             .authorized(self.client.get(url))
             .send()
             .await
             .map_err(|_| RemoteError::Transport)?;
         checked_response(response)?
-            .json::<EventReplayPage>()
+            .json::<Value>()
             .await
             .map_err(|_| RemoteError::InvalidResponse)
     }
 
-    /// Alias for [`Self::events_page`] that makes the replay intent explicit.
+    /// Fetch and decode an event page with forward-compatible typed metadata.
+    ///
+    /// Older Hosts may omit `reason` or use `snapshot_reason`.  The response
+    /// type derives a reason from the event count and snapshot flag when both
+    /// fields are absent.
+    pub async fn event_replay_page(
+        &self,
+        last_event_sequence: i64,
+    ) -> Result<EventReplayPage, RemoteError> {
+        let value = self.events_page(last_event_sequence).await?;
+        serde_json::from_value(value).map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    /// Alias for [`Self::event_replay_page`] that makes the replay intent explicit.
     pub async fn replay_events(
         &self,
         last_event_sequence: i64,
     ) -> Result<EventReplayPage, RemoteError> {
-        self.events_page(last_event_sequence).await
+        self.event_replay_page(last_event_sequence).await
     }
 
     /// Continue an event stream from the caller's last observed sequence.
@@ -758,7 +768,7 @@ impl RemoteClient {
         &self,
         last_event_sequence: i64,
     ) -> Result<EventReplayPage, RemoteError> {
-        let mut page = self.events_page(last_event_sequence).await?;
+        let mut page = self.event_replay_page(last_event_sequence).await?;
         if page.snapshot_required || page.events.is_empty() {
             return Ok(page);
         }
@@ -773,7 +783,7 @@ impl RemoteClient {
             return Err(RemoteError::InvalidResponse);
         }
         while cursor < page.last_event_seq {
-            let next_page = self.events_page(cursor).await?;
+            let next_page = self.event_replay_page(cursor).await?;
             if next_page.snapshot_required {
                 return Ok(next_page);
             }

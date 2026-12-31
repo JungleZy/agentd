@@ -424,12 +424,17 @@ async fn event_replay_helpers_cover_empty_stale_and_reconnect_cursors() {
     assert!(first.has_events());
     let last_sequence = first.last_event_seq;
     let empty = client
-        .events_page(last_sequence)
+        .event_replay_page(last_sequence)
         .await
         .expect("replay at latest sequence succeeds");
     assert!(empty.events.is_empty());
     assert!(!empty.snapshot_required);
     assert_eq!(empty.reason, EventReplayReason::Empty);
+    let raw_empty = client
+        .events_page(last_sequence)
+        .await
+        .expect("raw replay page remains available");
+    assert!(raw_empty["events"].is_array());
 
     database
         .create_task(
