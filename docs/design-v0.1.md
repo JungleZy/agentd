@@ -1055,6 +1055,26 @@ adapter 使用对应的 CLI 参数，其他 adapter 使用 `AGENTD_MODEL`。项�
 存在配置文件而自动挂载，调用方必须显式设置 `auto_attach_mcp=true`，并且 Host 只向启动
 计划传递满足 `granted_scopes` 的服务器。
 
+### 10.3 Provider-neutral adapter readiness boundary
+
+Adapter 的 launch profile 同时声明 PTY 能力和 bounded readiness policy。原生 prompt 参数的
+Codex、Claude、OpenCode 和 Agy 仍按各自 profile 使用 positional 或 flag 参数，Custom CLI
+可以通过 PTY stdin 发送初始输入。调用方通过 `ReadyHandshakeProfile` 和 `LaunchHandshake`
+使用同一套状态机，不需要在编排层匹配 provider 名称。
+
+Handshake 的合法顺序是 `spawned -> waiting_ready -> ready -> prompt_sent`。ready 可以由
+经过 digest 的稳定 marker 或第一个有界输出建立。deadline 到期默认产生 `timeout` 和稳定
+`ready_timeout_*` code，只有调用方显式选择 fallback 才会回到 `ready` 并记录 `fallback`。
+在错误状态重复发送信号返回 `invalid_transition`，prompt 已发送或 timeout 后的取消也不会
+伪造成功。仍在等待的 handshake 可以返回 `cancelled`，取消操作重复执行保持 cancelled 结果。
+
+`AgentLaunchPlan::safe_json`、`LaunchReadiness::safe_json` 和 `LaunchHandshake::safe_json`
+只能包含 adapter kind、safe command/profile digest、timeout 或 warning code。它们不得包含
+prompt、model 值、MCP command、secret、credential 或 Host path。便携
+`McpMountDescriptor` 只允许 project/run/bot ID 和 granted scope ID 进入输出。旧的 launch
+plan、native MCP、model 注入和 `LaunchHandshake::transition` API 保持兼容，新调用方可以使用
+profile-backed handshake 入口。
+
 ## 11. 项目控制工具
 
 协调 Bot 和 Worker Bot 通过 MCP 获得项目范围内的工具。
