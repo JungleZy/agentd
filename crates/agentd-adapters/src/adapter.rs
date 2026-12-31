@@ -4,16 +4,30 @@ use thiserror::Error;
 
 use crate::capabilities::{
     capabilities_for, launch_profile_for, AgentCapabilities, AgentLaunchProfile,
-    ModelInjectionMode, PromptDeliveryMode,
+    ModelInjectionMode, PromptDeliveryMode, ReadyHandshakeProfile,
 };
 use crate::probe::{probe_agent_with_options, AgentProbeOptions, AgentProbeReport, ProbeStatus};
-use crate::readiness::{diagnose_launch_readiness, LaunchReadiness};
+use crate::readiness::{
+    diagnose_launch_readiness, ready_handshake_for, ready_handshake_for_profile, LaunchHandshake,
+    LaunchReadiness,
+};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct McpStdioServerConfig {
     pub name: String,
     pub command: String,
     pub args: Vec<String>,
+}
+
+impl std::fmt::Debug for McpStdioServerConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("McpStdioServerConfig")
+            .field("name", &self.name)
+            .field("args_count", &self.args.len())
+            .field("command_digest", &stable_text_digest(&self.command))
+            .finish()
+    }
 }
 
 impl McpStdioServerConfig {
@@ -162,7 +176,7 @@ impl std::fmt::Display for McpMountDescriptor {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AgentLaunchRequest {
     pub kind: AgentKind,
     pub command_override: Option<String>,
@@ -171,12 +185,38 @@ pub struct AgentLaunchRequest {
     pub task_prompt: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl std::fmt::Debug for AgentLaunchRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AgentLaunchRequest")
+            .field("kind", &self.kind)
+            .field("argument_count", &self.args.len())
+            .field("has_system_prompt", &self.system_prompt.is_some())
+            .field("has_task_prompt", &self.task_prompt.is_some())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct AgentCommand {
     pub program: String,
     pub args: Vec<String>,
     pub initial_input: Option<String>,
     pub requires_pty: bool,
+}
+
+impl std::fmt::Debug for AgentCommand {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AgentCommand")
+            .field(
+                "command_digest",
+                &crate::readiness::stable_command_digest(self),
+            )
+            .field("requires_pty", &self.requires_pty)
+            .field("has_initial_input", &self.initial_input.is_some())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -203,7 +243,7 @@ pub enum PromptDelivery {
     Disabled,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct AgentLaunchOptions {
     pub launch_mode: LaunchMode,
     pub prompt_delivery: PromptDelivery,
@@ -217,6 +257,22 @@ pub struct AgentLaunchOptions {
     /// A missing timeout is surfaced as a safe launch diagnostic when prompt
     /// delivery falls back to PTY stdin.
     pub ready_timeout_ms: Option<u64>,
+}
+
+impl std::fmt::Debug for AgentLaunchOptions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AgentLaunchOptions")
+            .field("launch_mode", &self.launch_mode)
+            .field("prompt_delivery", &self.prompt_delivery)
+            .field("extra_env_count", &self.extra_env.len())
+            .field("has_model", &self.model.is_some())
+            .field("mcp_server_count", &self.mcp_servers.len())
+            .field("preflight_probe", &self.preflight_probe)
+            .field("resolve_program_path", &self.resolve_program_path)
+            .field("ready_timeout_ms", &self.ready_timeout_ms)
+            .finish()
+    }
 }
 
 impl AgentLaunchOptions {
@@ -326,9 +382,22 @@ impl AgentLaunchOptions {
     ) -> Result<(), AdapterError> {
         self.validate_for(kind, prompt_present)
     }
+
+    /// Return the configured timeout, or the profile's bounded default when
+    /// one exists.  Native prompt profiles return `None` because they do not
+    /// need a PTY stdin handshake.
+    pub fn ready_timeout_for(&self, profile: AgentLaunchProfile) -> Option<u64> {
+        profile
+            .ready_handshake()
+            .timeout_or_default(self.ready_timeout_ms)
+    }
+
+    pub fn ready_timeout_for_kind(&self, kind: AgentKind) -> Option<u64> {
+        self.ready_timeout_for(launch_profile_for(kind))
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AgentLaunchPlan {
     pub kind: AgentKind,
     pub command: AgentCommand,
@@ -354,6 +423,70 @@ impl AgentLaunchPlan {
 
     pub fn profile_digest(&self) -> String {
         self.profile().profile_digest()
+    }
+
+    pub fn command_digest(&self) -> String {
+        crate::readiness::stable_command_digest(&self.command)
+    }
+
+    /// Build the provider-neutral handshake for this plan.  The returned
+    /// state machine retains only adapter kind, profile digest, marker digest,
+    /// and a bounded timeout.
+    pub fn ready_handshake(&self, marker_digest: Option<String>) -> LaunchHandshake {
+        ready_handshake_for_profile(
+            self.profile(),
+            marker_digest,
+            self.readiness.ready_timeout_ms,
+        )
+    }
+
+    pub fn handshake(&self, marker_digest: Option<String>) -> LaunchHandshake {
+        self.ready_handshake(marker_digest)
+    }
+
+    /// Safe launch diagnostics for logs and protocol events.  Dynamic command
+    /// arguments, prompt text, environment values, MCP commands, credentials,
+    /// and paths are excluded.
+    pub fn safe_json(&self) -> String {
+        let probe_status = self.probe.as_ref().map_or_else(
+            || "null".to_string(),
+            |probe| format!("\"{:?}\"", probe.status),
+        );
+        let warnings = self
+            .safe_warning_codes()
+            .into_iter()
+            .map(|code| format!("\"{code}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{\"adapter_kind\":\"{}\",\"profile_digest\":\"{}\",\"command_digest\":\"{}\",\"readiness\":{},\"probe_status\":{},\"warning_codes\":[{}]}}",
+            adapter_kind_as_str(self.kind),
+            escape_json(self.profile_digest().as_str()),
+            escape_json(self.command_digest().as_str()),
+            self.readiness.safe_json(),
+            probe_status,
+            warnings,
+        )
+    }
+
+    pub fn diagnostics_json(&self) -> String {
+        self.safe_json()
+    }
+
+    pub fn safe_warning_codes(&self) -> Vec<&'static str> {
+        self.readiness
+            .warnings()
+            .map(|diagnostic| diagnostic.code.as_str())
+            .collect()
+    }
+}
+
+impl std::fmt::Debug for AgentLaunchPlan {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AgentLaunchPlan")
+            .field("safe", &self.safe_json())
+            .finish()
     }
 }
 
@@ -411,7 +544,7 @@ pub enum AdapterError {
     LaunchProfileKindMismatch,
     #[error("invalid launch combination: {reason}")]
     InvalidLaunchCombination { reason: &'static str },
-    #[error("agent command '{program}' is not available: {detail}")]
+    #[error("agent launch unavailable: adapter={kind:?} code=program_not_available")]
     ProgramNotAvailable {
         kind: AgentKind,
         program: String,
@@ -426,8 +559,41 @@ pub trait AgentAdapter: Send + Sync {
         capabilities_for(kind)
     }
 
+    fn handshake_profile(&self, kind: AgentKind) -> ReadyHandshakeProfile {
+        self.capabilities(kind).ready_handshake()
+    }
+
+    fn ready_profile(&self, kind: AgentKind) -> ReadyHandshakeProfile {
+        self.handshake_profile(kind)
+    }
+
     fn probe(&self, kind: AgentKind, options: &AgentProbeOptions) -> AgentProbeReport {
         probe_agent_with_options(kind, options)
+    }
+
+    /// Construct the provider-neutral bounded readiness handshake. Adapter
+    /// implementations may override this policy, but callers never need to
+    /// branch on provider names.
+    fn ready_handshake(
+        &self,
+        kind: AgentKind,
+        marker_digest: Option<String>,
+        timeout_ms: Option<u64>,
+    ) -> LaunchHandshake {
+        ready_handshake_for(kind, marker_digest, timeout_ms)
+    }
+
+    fn handshake(
+        &self,
+        kind: AgentKind,
+        marker_digest: Option<String>,
+        timeout_ms: Option<u64>,
+    ) -> LaunchHandshake {
+        self.ready_handshake(kind, marker_digest, timeout_ms)
+    }
+
+    fn safe_launch_diagnostics(&self, plan: &AgentLaunchPlan) -> String {
+        plan.safe_json()
     }
 
     fn build_launch_plan(
@@ -595,6 +761,22 @@ impl AgentAdapter for DefaultAgentAdapter {
 
 pub fn build_command(request: &AgentLaunchRequest) -> Result<AgentCommand, AdapterError> {
     DefaultAgentAdapter.build_command(request)
+}
+
+pub fn ready_handshake_for_kind(
+    kind: AgentKind,
+    marker_digest: Option<String>,
+    timeout_ms: Option<u64>,
+) -> LaunchHandshake {
+    ready_handshake_for(kind, marker_digest, timeout_ms)
+}
+
+pub fn handshake_for_kind(
+    kind: AgentKind,
+    marker_digest: Option<String>,
+    timeout_ms: Option<u64>,
+) -> LaunchHandshake {
+    ready_handshake_for_kind(kind, marker_digest, timeout_ms)
 }
 
 pub fn build_launch_plan(
@@ -1169,6 +1351,29 @@ fn escape_json_string(value: &str) -> String {
         }
     }
     escaped
+}
+
+fn adapter_kind_as_str(kind: AgentKind) -> &'static str {
+    match kind {
+        AgentKind::Codex => "codex",
+        AgentKind::Claude => "claude",
+        AgentKind::OpenCode => "open_code",
+        AgentKind::Agy => "agy",
+        AgentKind::Custom => "custom",
+    }
+}
+
+fn escape_json(value: &str) -> String {
+    escape_json_string(value)
+}
+
+fn stable_text_digest(value: &str) -> String {
+    let mut hash = 0xcbf29ce484222325_u64;
+    for byte in value.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("fnv1a:{hash:016x}")
 }
 
 fn escape_toml_basic(value: &str) -> String {

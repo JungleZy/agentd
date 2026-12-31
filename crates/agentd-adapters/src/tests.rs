@@ -1507,3 +1507,164 @@ fn handshake_timeout_fallback_is_explicit_and_warned() {
         LaunchHandshakeState::PromptSent
     );
 }
+
+#[test]
+fn provider_neutral_handshake_profile_golden_matrix_covers_all_adapters() {
+    let expected = [
+        (AgentKind::Codex, false, None),
+        (AgentKind::Claude, false, None),
+        (AgentKind::OpenCode, false, None),
+        (AgentKind::Agy, false, None),
+        (AgentKind::Custom, true, Some(DEFAULT_READY_TIMEOUT_MS)),
+    ];
+
+    for (kind, requires_handshake, default_timeout) in expected {
+        let profile = launch_profile_for(kind);
+        let handshake_profile = profile.ready_handshake();
+        assert_eq!(handshake_profile.requires_handshake, requires_handshake);
+        assert_eq!(handshake_profile.default_timeout_ms, default_timeout);
+        assert!(handshake_profile.supports_marker);
+        assert!(handshake_profile.supports_first_output);
+        assert!(handshake_profile.allows_timeout_fallback);
+        assert!(handshake_profile.to_json().contains("requires_handshake"));
+
+        let mut handshake = ready_handshake_for(kind, Some("provider-ready".to_string()), None);
+        assert_eq!(handshake.adapter_kind(), Some(kind));
+        assert_eq!(
+            handshake.profile_digest(),
+            Some(profile.profile_digest().as_str())
+        );
+        assert_eq!(
+            handshake.begin_waiting(),
+            Ok(LaunchHandshakeState::WaitingReady)
+        );
+        assert_eq!(
+            handshake.mark_ready(ReadySignal::provider_marker("provider-ready")),
+            LaunchHandshakeResult::Ready
+        );
+        assert_eq!(handshake.result(), LaunchHandshakeResult::Ready);
+    }
+}
+
+#[test]
+fn handshake_negative_matrix_reports_invalid_timeout_fallback_and_cancel() {
+    let mut handshake = LaunchHandshake::new(Some("provider-ready".to_string()), Some(1_000));
+    assert_eq!(
+        handshake.mark_ready(ReadySignal::prompt_output("private prompt")),
+        LaunchHandshakeResult::InvalidTransition
+    );
+    assert_eq!(
+        handshake.last_result(),
+        Some(LaunchHandshakeResult::InvalidTransition)
+    );
+    assert!(handshake
+        .safe_json()
+        .contains("ready_handshake_invalid_transition"));
+    assert_eq!(
+        handshake.begin_waiting(),
+        Ok(LaunchHandshakeState::WaitingReady)
+    );
+    assert_eq!(
+        handshake.mark_ready(ReadySignal::provider_marker("wrong-marker")),
+        LaunchHandshakeResult::InvalidTransition
+    );
+    assert_eq!(handshake.on_timeout(false), LaunchHandshakeResult::Timeout);
+    assert_eq!(
+        handshake.timeout_code(),
+        Some(ReadyTimeoutCode::DeadlineElapsed)
+    );
+    assert_eq!(handshake.fallback(), LaunchHandshakeResult::Fallback);
+    assert_eq!(handshake.state(), LaunchHandshakeState::Ready);
+    assert_eq!(
+        handshake.send_prompt("private prompt"),
+        LaunchHandshakeResult::PromptSent
+    );
+    assert_eq!(
+        handshake.cancel_result(),
+        LaunchHandshakeResult::InvalidTransition
+    );
+
+    let mut cancelled = LaunchHandshake::new(None, None);
+    assert_eq!(cancelled.cancel_result(), LaunchHandshakeResult::Cancelled);
+    assert_eq!(cancelled.cancel_result(), LaunchHandshakeResult::Cancelled);
+    assert_eq!(cancelled.state(), LaunchHandshakeState::Cancelled);
+    assert_eq!(cancelled.on_timeout(true), LaunchHandshakeResult::Cancelled);
+
+    let mut unbounded = LaunchHandshake::new(None, None);
+    assert_eq!(unbounded.on_timeout(false), LaunchHandshakeResult::Timeout);
+    assert_eq!(
+        unbounded.timeout_code(),
+        Some(ReadyTimeoutCode::NotConfigured)
+    );
+}
+
+#[test]
+fn safe_launch_diagnostics_emit_only_digests_kind_timeout_and_scope_ids() {
+    let request = AgentLaunchRequest {
+        kind: AgentKind::Custom,
+        command_override: Some("/private/agent".to_string()),
+        args: vec!["--token".to_string(), "super-secret".to_string()],
+        system_prompt: Some("private prompt".to_string()),
+        task_prompt: Some("second secret".to_string()),
+    };
+    let descriptor = McpMountDescriptor::new(
+        "tools",
+        "project-1",
+        "run-2",
+        "bot-3",
+        vec!["project:read".to_string(), "task:write".to_string()],
+    )
+    .expect("descriptor");
+    let options = AgentLaunchOptions::default()
+        .with_ready_timeout_ms(1_000)
+        .with_mcp_descriptor(descriptor.clone())
+        .expect("descriptor options");
+    let plan = build_launch_plan(&request, &options).expect("plan");
+    let safe = plan.safe_json();
+    assert!(safe.contains("command_digest"));
+    assert!(safe.contains("profile_digest"));
+    assert!(safe.contains("custom"));
+    assert!(!safe.contains("/private/agent"));
+    assert!(!safe.contains("super-secret"));
+    assert!(!safe.contains("private prompt"));
+    assert!(!safe.contains("project-1"));
+    assert!(!safe.contains("task:write"));
+
+    let descriptor_safe = descriptor.safe_json();
+    assert!(descriptor_safe.contains("project-1"));
+    assert!(descriptor_safe.contains("run-2"));
+    assert!(descriptor_safe.contains("bot-3"));
+    assert!(descriptor_safe.contains("task:write"));
+    assert!(!descriptor_safe.contains("secret"));
+    assert!(!descriptor_safe.contains("/private"));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_cfg_golden_resolution_for_all_adapters() {
+    for kind in supported_agent_kinds() {
+        let profile = launch_profile_for(kind);
+        let command = profile.default_program.unwrap_or("custom-agent");
+        let candidates =
+            expand_program_candidates(command, true, Some(OsString::from(".EXE;.CMD").as_os_str()));
+        assert_eq!(candidates[0], command);
+        assert!(candidates
+            .iter()
+            .any(|candidate| candidate.ends_with(".EXE")));
+    }
+}
+
+#[cfg(not(windows))]
+#[test]
+fn non_windows_cfg_exercises_windows_resolution_for_all_adapters() {
+    for kind in supported_agent_kinds() {
+        let profile = launch_profile_for(kind);
+        let command = profile.default_program.unwrap_or("custom-agent");
+        let candidates =
+            expand_program_candidates(command, true, Some(OsString::from(".EXE;.CMD").as_os_str()));
+        assert_eq!(candidates[0], command);
+        assert!(candidates
+            .iter()
+            .any(|candidate| candidate.ends_with(".EXE")));
+    }
+}
