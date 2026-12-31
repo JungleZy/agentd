@@ -122,9 +122,20 @@ impl RemoteClient {
 
     pub async fn connect_typed(&self, after: i64) -> Result<ConnectResponseDto, RemoteError> {
         let value = self.connect(after).await?;
-        let typed: ConnectResponseDto = serde_json::from_value(value).map_err(|_| RemoteError::InvalidResponse)?;
-        if typed.protocol != PROTOCOL_VERSION || typed.last_event_seq < 0 || typed.oldest_event_seq.map_or(false, |v| v < 0) || typed.event_floor.map_or(false, |v| v < 0) { return Err(RemoteError::InvalidResponse); }
-        if let (Some(floor), Some(oldest)) = (typed.event_floor, typed.oldest_event_seq) { if floor > oldest { return Err(RemoteError::InvalidResponse); } }
+        let typed: ConnectResponseDto =
+            serde_json::from_value(value).map_err(|_| RemoteError::InvalidResponse)?;
+        if typed.protocol != PROTOCOL_VERSION
+            || typed.last_event_seq < 0
+            || typed.oldest_event_seq.is_some_and(|v| v < 0)
+            || typed.event_floor.is_some_and(|v| v < 0)
+        {
+            return Err(RemoteError::InvalidResponse);
+        }
+        if let (Some(floor), Some(oldest)) = (typed.event_floor, typed.oldest_event_seq) {
+            if floor > oldest {
+                return Err(RemoteError::InvalidResponse);
+            }
+        }
         Ok(typed)
     }
 
@@ -832,10 +843,24 @@ impl RemoteClient {
 
     pub async fn snapshot_typed(&self) -> Result<SnapshotResponseDto, RemoteError> {
         let value = self.snapshot().await?;
-        let typed: SnapshotResponseDto = serde_json::from_value(value).map_err(|_| RemoteError::InvalidResponse)?;
-        if typed.protocol != PROTOCOL_VERSION || typed.last_event_seq < 0 || typed.snapshot_seq.map_or(false, |v| v < 0) || typed.oldest_event_seq.map_or(false, |v| v < 0) || typed.event_floor.map_or(false, |v| v < 0) { return Err(RemoteError::InvalidResponse); }
-        if let (Some(floor), Some(seq)) = (typed.event_floor, Some(typed.last_event_seq)) { let _ = (floor, seq); }
-        if let (Some(floor), Some(oldest)) = (typed.event_floor, typed.oldest_event_seq) { if floor > oldest { return Err(RemoteError::InvalidResponse); } }
+        let typed: SnapshotResponseDto =
+            serde_json::from_value(value).map_err(|_| RemoteError::InvalidResponse)?;
+        if typed.protocol != PROTOCOL_VERSION
+            || typed.last_event_seq < 0
+            || typed.snapshot_seq.is_some_and(|v| v < 0)
+            || typed.oldest_event_seq.is_some_and(|v| v < 0)
+            || typed.event_floor.is_some_and(|v| v < 0)
+        {
+            return Err(RemoteError::InvalidResponse);
+        }
+        if let (Some(floor), Some(seq)) = (typed.event_floor, Some(typed.last_event_seq)) {
+            let _ = (floor, seq);
+        }
+        if let (Some(floor), Some(oldest)) = (typed.event_floor, typed.oldest_event_seq) {
+            if floor > oldest {
+                return Err(RemoteError::InvalidResponse);
+            }
+        }
         Ok(typed)
     }
 

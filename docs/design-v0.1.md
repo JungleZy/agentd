@@ -1097,3 +1097,12 @@ Release workflow 必须使用与 CI 相同的两个目标三元组，并将资�
 - [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve)
 - [Tailscale 机器共享](https://tailscale.com/docs/features/sharing)
 - [T3 Code architecture](https://github.com/livemapai/t3code/blob/livemap/docs/internals/01_architecture.md)
+
+### Protocol v1 typed connect and snapshot compatibility
+
+`ConnectResponse` and `SnapshotResponse` retain their legacy JSON fields. Clients may
+use typed DTOs with additive optional fields including `snapshot_seq`,
+`oldest_event_seq`, `event_floor`, `projection_flags`, and host-qualified capability
+entries. Unknown fields are ignored for forward compatibility and omitted optional
+fields use safe defaults. Typed clients validate protocol version and non-negative
+sequence values, and reject an event floor above the oldest available event.

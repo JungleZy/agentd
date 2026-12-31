@@ -418,12 +418,51 @@ pub struct ConnectResponseDto {
 }
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
-pub struct HostCapabilityDto { pub host_id: Uuid, pub capabilities: Vec<String> }
-impl Default for ConnectResponseDto { fn default()->Self { Self { protocol: PROTOCOL_VERSION, accepted:false, host_id:Uuid::nil(), last_event_seq:0, oldest_event_seq:None, event_floor:None, capabilities:Vec::new(), capability_details:None, granted_scopes:Vec::new(), event_replay:String::new(), projection_flags:None } } }
+pub struct HostCapabilityDto {
+    pub host_id: Uuid,
+    pub capabilities: Vec<String>,
+}
+impl Default for ConnectResponseDto {
+    fn default() -> Self {
+        Self {
+            protocol: PROTOCOL_VERSION,
+            accepted: false,
+            host_id: Uuid::nil(),
+            last_event_seq: 0,
+            oldest_event_seq: None,
+            event_floor: None,
+            capabilities: Vec::new(),
+            capability_details: None,
+            granted_scopes: Vec::new(),
+            event_replay: String::new(),
+            projection_flags: None,
+        }
+    }
+}
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct SnapshotResponseDto {
- pub protocol:u32, pub snapshot_seq:Option<i64>, pub last_event_seq:i64, pub oldest_event_seq:Option<i64>, pub event_floor:Option<i64>, pub projection_flags:Option<Vec<String>>, pub snapshot_required:bool,
- #[serde(flatten)] pub extra: Map<String,Value>,
+    pub protocol: u32,
+    pub snapshot_seq: Option<i64>,
+    pub last_event_seq: i64,
+    pub oldest_event_seq: Option<i64>,
+    pub event_floor: Option<i64>,
+    pub projection_flags: Option<Vec<String>>,
+    pub snapshot_required: bool,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
-impl Default for SnapshotResponseDto { fn default()->Self { Self { protocol:PROTOCOL_VERSION,snapshot_seq:None,last_event_seq:0,oldest_event_seq:None,event_floor:None,projection_flags:None,snapshot_required:false,extra:Map::new() } } }
+impl Default for SnapshotResponseDto {
+    fn default() -> Self {
+        Self {
+            protocol: PROTOCOL_VERSION,
+            snapshot_seq: None,
+            last_event_seq: 0,
+            oldest_event_seq: None,
+            event_floor: None,
+            projection_flags: None,
+            snapshot_required: false,
+            extra: Map::new(),
+        }
+    }
+}

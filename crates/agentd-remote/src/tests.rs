@@ -910,3 +910,18 @@ async fn artifact_methods_complete_a_paired_http_flow() {
         .await
         .expect("artifact state root removes");
 }
+
+#[test]
+fn typed_connect_accepts_legacy_and_unknown_fields() {
+    let value = serde_json::json!({"protocol":1,"accepted":true,"host_id":uuid::Uuid::nil(),"last_event_seq":4,"capabilities":["codex"],"future":true});
+    let dto: ConnectResponseDto = serde_json::from_value(value).unwrap();
+    assert_eq!(dto.last_event_seq, 4);
+    assert!(dto.capability_details.is_none());
+}
+
+#[test]
+fn typed_snapshot_defaults_optional_fields() {
+    let dto: SnapshotResponseDto = serde_json::from_value(serde_json::json!({"protocol":1,"last_event_seq":0,"snapshot_required":true,"new_field":"ok"})).unwrap();
+    assert!(dto.snapshot_required);
+    assert!(dto.event_floor.is_none());
+}
