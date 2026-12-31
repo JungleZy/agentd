@@ -25,6 +25,7 @@ mod events;
 mod events_store;
 mod helpers;
 mod messages;
+mod operations;
 mod outbox;
 mod projects;
 mod runs;
@@ -34,6 +35,10 @@ mod worktrees;
 pub use auth::{AuthClient, PairingGrant};
 pub use events::{EventPage, Snapshot, SnapshotBot, EVENT_PAGE_SIZE, EVENT_REPLAY_WINDOW};
 pub(crate) use helpers::*;
+pub use operations::{
+    IntoOperationErrorCode, IntoOperationExternalRef, OperationId, OperationRecord,
+    OperationStatus, MAX_OPERATION_INTENT_BYTES,
+};
 pub(crate) use outbox::enqueue_outbox_effect_tx;
 
 pub type SharedDatabase = Arc<Database>;
@@ -117,6 +122,12 @@ pub enum StorageError {
         size_bytes: i64,
         max_bytes: i64,
     },
+    #[error("operation intent is invalid")]
+    InvalidOperationIntent,
+    #[error("operation intent exceeds the {max_bytes} byte limit")]
+    OperationIntentTooLarge { max_bytes: usize },
+    #[error("operation transition is not allowed")]
+    InvalidOperationTransition,
 }
 
 pub struct Database {
@@ -126,3 +137,6 @@ pub struct Database {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod operations_tests;

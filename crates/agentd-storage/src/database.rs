@@ -201,6 +201,31 @@ impl Database {
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS operations (
+                id TEXT PRIMARY KEY NOT NULL,
+                request_id TEXT NOT NULL UNIQUE,
+                host_id TEXT NOT NULL REFERENCES host_meta(id) ON DELETE RESTRICT,
+                project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+                task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+                run_id TEXT REFERENCES bot_runs(id) ON DELETE SET NULL,
+                kind TEXT NOT NULL,
+                phase TEXT NOT NULL DEFAULT 'intent',
+                intent_json TEXT NOT NULL,
+                external_ref TEXT,
+                attempt INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL,
+                error_code TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                last_heartbeat TEXT,
+                version INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE INDEX IF NOT EXISTS operations_status_idx
+                ON operations(status, updated_at);
+            CREATE INDEX IF NOT EXISTS operations_project_id_idx
+                ON operations(project_id, created_at);
+
             CREATE TABLE IF NOT EXISTS outbox_effects (
                 id TEXT PRIMARY KEY NOT NULL,
                 kind TEXT NOT NULL,
