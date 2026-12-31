@@ -119,21 +119,23 @@ pub type WorktreeDiffFile = GitDiffFile;
 
 #[derive(Debug, Error)]
 pub enum WorktreeError {
-    #[error("project root does not exist: {0}")]
+    #[error("project root does not exist")]
     ProjectRootMissing(PathBuf),
     #[error("worktree path must not equal the project root")]
     WorktreeEqualsProjectRoot,
-    #[error("worktree path must have an existing parent: {0}")]
+    #[error("worktree path must have an existing parent")]
     WorktreeParentMissing(PathBuf),
+    #[error("worktree path is already managed")]
+    WorktreePathCollision,
     #[error("git command failed: {0}")]
     GitCommand(String),
-    #[error("git command could not start: {0}")]
+    #[error("git command could not start")]
     Io(#[from] std::io::Error),
     #[error("git command timed out during {operation}")]
     GitCommandTimedOut { operation: String },
     #[error("git command was cancelled during {operation}")]
     GitCommandCancelled { operation: String },
-    #[error("worktree has uncommitted changes: {0}")]
+    #[error("worktree has uncommitted changes")]
     DirtyWorktree(PathBuf),
     #[error("worktree is not on a named branch")]
     DetachedHead,
@@ -267,6 +269,7 @@ impl GitWorktreeRunner {
         if branch.trim().is_empty() {
             return Err(WorktreeError::GitCommand("branch is empty".to_string()));
         }
+        reject_worktree_path_alias(&project_root, &path, self.timeouts.create).await?;
         let mut args = vec!["worktree", "add", "-b", branch];
         let path_string = path.to_string_lossy().to_string();
         args.push(&path_string);
@@ -1094,6 +1097,85 @@ async fn canonical_git_dir(
         .map_err(WorktreeError::Io)
 }
 
+/// A path used for equality and collision checks. The display path returned by
+/// the manager remains a `PathBuf`, while this key is deliberately kept out of
+/// errors and logs because it is an absolute host path.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct WorktreePathIdentity(String);
+
+impl WorktreePathIdentity {
+    fn from_path(path: &Path) -> Self {
+        let canonical = canonical_identity_path(path);
+        Self(normalize_identity_string(&canonical))
+    }
+}
+
+/// Return the comparison key used by managed worktree paths. This is
+/// `pub(crate)` so path-focused tests can assert the platform-independent
+/// normalization without making an absolute path part of the public API.
+pub(crate) fn worktree_path_identity_key(path: &Path) -> String {
+    WorktreePathIdentity::from_path(path).0
+}
+
+fn canonical_identity_path(path: &Path) -> PathBuf {
+    let path = strip_windows_verbatim_prefix(path.to_path_buf());
+    let path = lexical_normalize(&path).unwrap_or(path);
+    if let Ok(canonical) = std::fs::canonicalize(&path) {
+        return strip_windows_verbatim_prefix(canonical);
+    }
+    let Some(parent) = path.parent() else {
+        return path;
+    };
+    let Some(file_name) = path.file_name() else {
+        return path;
+    };
+    match std::fs::canonicalize(parent) {
+        Ok(parent) => strip_windows_verbatim_prefix(parent.join(file_name)),
+        Err(_) => path,
+    }
+}
+
+fn normalize_identity_string(path: &Path) -> String {
+    let value = strip_windows_verbatim_prefix(path.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    #[cfg(windows)]
+    let value = value.replace('\\', "/");
+    #[cfg(not(windows))]
+    let value = value.to_owned();
+
+    let unc = value.starts_with("//");
+    let mut normalized = String::with_capacity(value.len());
+    let mut previous_separator = false;
+    for character in value.chars() {
+        if character == '/' {
+            if !previous_separator || (unc && normalized.len() < 2) {
+                normalized.push(character);
+            }
+            previous_separator = true;
+        } else {
+            normalized.push(character);
+            previous_separator = false;
+        }
+    }
+    let is_root = normalized == "/"
+        || normalized.ends_with(":/")
+        || (unc && normalized.matches('/').count() <= 3);
+    if !is_root {
+        while normalized.ends_with('/') {
+            normalized.pop();
+        }
+    }
+    // The identity key is intentionally case-folded on every host. Windows
+    // requires this for NTFS aliases, and using the same conservative key on
+    // Linux keeps a managed path from changing identity when moved between
+    // hosts with different filesystem case rules.
+    normalized
+        .chars()
+        .flat_map(char::to_lowercase)
+        .collect::<String>()
+}
+
 async fn normalize_worktree_path(
     project_root: &Path,
     path: &Path,
@@ -1109,7 +1191,8 @@ async fn normalize_worktree_path(
     )
     .ok_or_else(|| WorktreeError::WorktreeParentMissing(path.to_path_buf()))?;
     let path = strip_windows_verbatim_prefix(path);
-    if path == project_root {
+    let project_identity = WorktreePathIdentity(worktree_path_identity_key(project_root));
+    if WorktreePathIdentity(worktree_path_identity_key(&path)) == project_identity {
         return Err(WorktreeError::WorktreeEqualsProjectRoot);
     }
     let parent = path
@@ -1124,17 +1207,64 @@ async fn normalize_worktree_path(
     let file_name = path
         .file_name()
         .ok_or_else(|| WorktreeError::WorktreeParentMissing(path.clone()))?;
-    Ok(strip_windows_verbatim_prefix(
-        canonical_parent.join(file_name),
-    ))
+    let display_path = strip_windows_verbatim_prefix(canonical_parent.join(file_name));
+    let display_path = match tokio::fs::symlink_metadata(&display_path).await {
+        Ok(_) => match tokio::fs::canonicalize(&display_path).await {
+            Ok(canonical) => strip_windows_verbatim_prefix(canonical),
+            Err(_) => display_path,
+        },
+        Err(_) => display_path,
+    };
+    if WorktreePathIdentity(worktree_path_identity_key(&display_path)) == project_identity {
+        return Err(WorktreeError::WorktreeEqualsProjectRoot);
+    }
+    Ok(display_path)
+}
+
+async fn reject_worktree_path_alias(
+    project_root: &Path,
+    candidate: &Path,
+    timeout: Duration,
+) -> Result<(), WorktreeError> {
+    let candidate_identity = WorktreePathIdentity(worktree_path_identity_key(candidate));
+    let output = run_git(
+        project_root,
+        &["worktree", "list", "--porcelain"],
+        timeout,
+        "worktree path identity",
+    )
+    .await?;
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Some(path) = line.strip_prefix("worktree ") else {
+            continue;
+        };
+        let path = Path::new(path.strip_suffix('\r').unwrap_or(path));
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            project_root.join(path)
+        };
+        if WorktreePathIdentity(worktree_path_identity_key(&path)) == candidate_identity {
+            return Err(WorktreeError::WorktreePathCollision);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
 fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
     let value = path.to_string_lossy();
-    if let Some(rest) = value.strip_prefix("\\\\?\\UNC\\") {
+    if value
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("\\\\?\\UNC\\"))
+    {
+        let rest = &value[8..];
         PathBuf::from(format!("\\\\{rest}"))
-    } else if let Some(rest) = value.strip_prefix("\\\\?\\") {
+    } else if value
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("\\\\?\\"))
+    {
+        let rest = &value[4..];
         PathBuf::from(rest)
     } else {
         path

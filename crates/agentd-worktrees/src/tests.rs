@@ -103,6 +103,27 @@ fn canonical_test_root(path: &Path) -> PathBuf {
     path
 }
 
+fn initialize_path_identity_repository(prefix: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("agentd-{prefix}-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&root).expect("root creates");
+    let run = |args: &[&str]| {
+        StdCommand::new("git")
+            .args(["-C", root.to_str().expect("utf8 path")])
+            .args(args)
+            .output()
+            .expect("git runs")
+    };
+    assert!(run(&["init", "-b", "main"]).status.success());
+    assert!(run(&["config", "user.name", "Test"]).status.success());
+    assert!(run(&["config", "user.email", "test@example.com"])
+        .status
+        .success());
+    std::fs::write(root.join("README.md"), "hello\n").expect("README writes");
+    assert!(run(&["add", "."]).status.success());
+    assert!(run(&["commit", "-m", "initial"]).status.success());
+    root
+}
+
 #[test]
 fn protects_default_integration_branches() {
     assert!(is_protected_branch("main"));
@@ -213,6 +234,122 @@ async fn resolves_relative_path_against_repository_root() {
     assert_eq!(resolved, canonical_root.join("relative-worktree"));
     assert_ne!(resolved, canonical_root);
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn worktree_identity_key_normalizes_case_and_dot_segments() {
+    let left = Path::new("/tmp/AgentD-Identity/Foo/../Managed");
+    let right = Path::new("/tmp/agentd-identity/managed");
+    assert_eq!(
+        crate::manager::worktree_path_identity_key(left),
+        crate::manager::worktree_path_identity_key(right)
+    );
+}
+
+#[tokio::test]
+async fn rejects_case_alias_of_existing_managed_worktree() {
+    let root = initialize_path_identity_repository("identity-case");
+    let parent = root.parent().expect("repository parent");
+    let managed = parent.join(format!(
+        "agentd-identity-{}-ManagedWorktree",
+        Uuid::new_v4()
+    ));
+    let alias = parent.join(
+        managed
+            .file_name()
+            .expect("managed file name")
+            .to_string_lossy()
+            .to_ascii_lowercase(),
+    );
+    assert_ne!(managed, alias);
+    assert_eq!(
+        crate::manager::worktree_path_identity_key(&managed),
+        crate::manager::worktree_path_identity_key(&alias)
+    );
+
+    let manager = GitWorktreeManager;
+    manager
+        .create(&root, &managed, "agentd/identity-case", Some("main"))
+        .await
+        .expect("managed worktree creates");
+    let error = manager
+        .create(&root, &alias, "agentd/identity-alias", Some("main"))
+        .await
+        .expect_err("case aliases must collide");
+    assert!(matches!(error, WorktreeError::WorktreePathCollision));
+    assert!(!error.to_string().contains(root.to_string_lossy().as_ref()));
+
+    manager
+        .remove(&root, &managed, true)
+        .await
+        .expect("managed worktree removes");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resolves_symlink_parent_to_canonical_display_path() {
+    let root = initialize_path_identity_repository("identity-symlink");
+    let parent = root.parent().expect("repository parent");
+    let real_parent = parent.join(format!("agentd-identity-real-{}", Uuid::new_v4()));
+    let link_parent = parent.join(format!("agentd-identity-link-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&real_parent).expect("real parent creates");
+    std::os::unix::fs::symlink(&real_parent, &link_parent).expect("parent symlink creates");
+
+    let requested = link_parent.join("managed");
+    let resolved = GitWorktreeManager
+        .resolve_path(&root, &requested)
+        .await
+        .expect("symlink parent resolves");
+    assert_eq!(resolved, real_parent.join("managed"));
+    assert_eq!(
+        crate::manager::worktree_path_identity_key(&requested),
+        crate::manager::worktree_path_identity_key(&resolved)
+    );
+
+    let _ = std::fs::remove_file(link_parent);
+    let _ = std::fs::remove_dir_all(real_parent);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rejects_final_symlink_alias_of_managed_worktree() {
+    let root = initialize_path_identity_repository("identity-final-symlink");
+    let parent = root.parent().expect("repository parent");
+    let managed = parent.join(format!("agentd-identity-managed-{}", Uuid::new_v4()));
+    let alias = parent.join(format!("agentd-identity-alias-{}", Uuid::new_v4()));
+    let manager = GitWorktreeManager;
+    manager
+        .create(&root, &managed, "agentd/identity-final", Some("main"))
+        .await
+        .expect("managed worktree creates");
+    std::os::unix::fs::symlink(&managed, &alias).expect("final symlink creates");
+
+    let error = manager
+        .create(&root, &alias, "agentd/identity-final-alias", Some("main"))
+        .await
+        .expect_err("symlink aliases must collide");
+    assert!(matches!(error, WorktreeError::WorktreePathCollision));
+    assert!(!error.to_string().contains(root.to_string_lossy().as_ref()));
+
+    let _ = std::fs::remove_file(alias);
+    manager
+        .remove(&root, &managed, true)
+        .await
+        .expect("managed worktree removes");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_verbatim_prefix_and_separator_aliases_share_identity() {
+    let regular = Path::new(r"C:/AgentD/Managed/Worktree");
+    let verbatim = Path::new(r"\\?\C:\agentd\managed\worktree\");
+    assert_eq!(
+        crate::manager::worktree_path_identity_key(regular),
+        crate::manager::worktree_path_identity_key(verbatim)
+    );
 }
 
 #[tokio::test]
