@@ -1413,3 +1413,173 @@ fn old_project_and_task_schema_migrates_policy_columns() {
     drop(database);
     std::fs::remove_file(path).expect("old database removes");
 }
+
+#[test]
+fn memory_proposals_schema_is_migrated() {
+    let db = Database::open_in_memory().expect("database opens");
+    let connection = db.lock();
+    let exists: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='memory_proposals'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(exists, 1);
+}
+
+#[test]
+fn memory_proposal_duplicate_same_scope_contract() {
+    let db = Database::open_in_memory().unwrap();
+    let project = db.create_project("p".into(), "/tmp/p".into()).unwrap();
+    let bot = db
+        .create_bot(
+            project.id,
+            "b".into(),
+            "worker".into(),
+            agentd_domain::AgentKind::Codex,
+            "".into(),
+        )
+        .unwrap();
+    let input = MemoryProposalInput {
+        id: uuid::Uuid::new_v4(),
+        host_id: None,
+        project_id: project.id,
+        task_id: None,
+        run_id: None,
+        bot_id: bot.id,
+        summary: "secret /tmp/private\u{0007}".into(),
+        content: "fact secret /tmp/private\u{0007}".into(),
+        source_start: None,
+        source_end: None,
+        source_marker: Some("m".into()),
+        request_id: "req".into(),
+    };
+    let a = db.create_memory_proposal(input.clone()).unwrap();
+    let b = db
+        .create_memory_proposal(MemoryProposalInput {
+            id: uuid::Uuid::new_v4(),
+            ..input
+        })
+        .unwrap();
+    assert_eq!(a.id, b.id);
+}
+#[test]
+fn memory_proposal_duplicate_mismatched_scope_contract() {
+    let db = Database::open_in_memory().unwrap();
+    let p = db.create_project("p".into(), "/tmp/p".into()).unwrap();
+    let q = db.create_project("q".into(), "/tmp/q".into()).unwrap();
+    let b = db
+        .create_bot(
+            p.id,
+            "b".into(),
+            "worker".into(),
+            agentd_domain::AgentKind::Codex,
+            "".into(),
+        )
+        .unwrap();
+    let x = MemoryProposalInput {
+        id: uuid::Uuid::new_v4(),
+        host_id: None,
+        project_id: p.id,
+        task_id: None,
+        run_id: None,
+        bot_id: b.id,
+        summary: "s".into(),
+        content: "c".into(),
+        source_start: None,
+        source_end: None,
+        source_marker: None,
+        request_id: "r".into(),
+    };
+    db.create_memory_proposal(x.clone()).unwrap();
+    let y = MemoryProposalInput {
+        id: uuid::Uuid::new_v4(),
+        project_id: q.id,
+        ..x
+    };
+    assert!(matches!(
+        db.create_memory_proposal(y),
+        Err(StorageError::MemoryProposalRequestConflict { .. })
+    ));
+}
+#[test]
+fn memory_proposal_acceptance_provenance_contract() {
+    let db = Database::open_in_memory().unwrap();
+    let p = db.create_project("p".into(), "/tmp/p".into()).unwrap();
+    let b = db
+        .create_bot(
+            p.id,
+            "b".into(),
+            "worker".into(),
+            agentd_domain::AgentKind::Codex,
+            "".into(),
+        )
+        .unwrap();
+    let x = MemoryProposalInput {
+        id: uuid::Uuid::new_v4(),
+        host_id: None,
+        project_id: p.id,
+        task_id: None,
+        run_id: None,
+        bot_id: b.id,
+        summary: "s".into(),
+        content: "fact".into(),
+        source_start: None,
+        source_end: None,
+        source_marker: None,
+        request_id: "r2".into(),
+    };
+    let a = db.create_memory_proposal(x).unwrap();
+    db.transition_memory_proposal_with_request_id(a.id, 1, MemoryProposalState::Accepted, "r2")
+        .unwrap();
+    let after = db.get_bot(b.id).unwrap();
+    let memory = after.memory_markdown.clone();
+    let retried = db
+        .transition_memory_proposal_with_request_id(a.id, 1, MemoryProposalState::Accepted, "r2")
+        .unwrap();
+    assert_eq!(retried.version, 2);
+    assert_eq!(db.get_bot(b.id).unwrap().memory_markdown, memory);
+    assert!(memory.contains("fact"));
+    for event in db.list_events_after(0).unwrap() {
+        if event.name.starts_with("memory_proposal.") || event.name == "bot.memory_updated" {
+            let payload = event.payload.to_string();
+            assert!(!payload.contains("secret"));
+            assert!(!payload.contains("/tmp/private"));
+            assert!(!payload.chars().any(char::is_control));
+        }
+    }
+}
+#[test]
+fn memory_proposal_expected_version_and_redaction_contract() {
+    let db = Database::open_in_memory().unwrap();
+    let p = db.create_project("p".into(), "/tmp/p".into()).unwrap();
+    let b = db
+        .create_bot(
+            p.id,
+            "b".into(),
+            "worker".into(),
+            agentd_domain::AgentKind::Codex,
+            "".into(),
+        )
+        .unwrap();
+    let x = MemoryProposalInput {
+        id: uuid::Uuid::new_v4(),
+        host_id: None,
+        project_id: p.id,
+        task_id: None,
+        run_id: None,
+        bot_id: b.id,
+        summary: "s".into(),
+        content: "fact".into(),
+        source_start: None,
+        source_end: None,
+        source_marker: None,
+        request_id: "r3".into(),
+    };
+    let a = db.create_memory_proposal(x).unwrap();
+    assert!(matches!(
+        db.transition_memory_proposal(a.id, 2, MemoryProposalState::Accepted),
+        Err(StorageError::VersionConflict { .. })
+    ));
+}

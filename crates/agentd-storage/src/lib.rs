@@ -19,6 +19,7 @@ use uuid::Uuid;
 mod artifacts;
 mod auth;
 mod bot_memory;
+mod bot_memory_proposals;
 mod bots;
 mod database;
 mod decisions;
@@ -33,6 +34,7 @@ mod projects;
 mod runs;
 mod tasks;
 mod worktrees;
+pub use bot_memory_proposals::{MemoryProposal, MemoryProposalInput, MemoryProposalState};
 pub use decisions::{HumanDecision, HumanDecisionStatus};
 pub use deliveries::{MessageDelivery, MessageDeliveryStatus};
 
@@ -130,6 +132,8 @@ pub enum StorageError {
     InvalidOperationIntent,
     #[error("operation request ID conflicts with an existing operation")]
     OperationRequestConflict { request_id: uuid::Uuid },
+    #[error("memory proposal request ID conflicts with existing scope")]
+    MemoryProposalRequestConflict { request_id: String },
     #[error("operation intent exceeds the {max_bytes} byte limit")]
     OperationIntentTooLarge { max_bytes: usize },
     #[error("operation transition is not allowed")]
