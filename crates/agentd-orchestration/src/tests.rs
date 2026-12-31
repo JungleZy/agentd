@@ -1450,3 +1450,93 @@ fn coordinator_schedule_operation_redacts_blocked_task_reasons() {
         .unwrap_or_default()
         .contains("/secret"));
 }
+
+#[derive(Default)]
+struct RecordingExecutor {
+    calls: std::sync::atomic::AtomicUsize,
+    receipts: Mutex<HashMap<Uuid, DispatchExecutionReceipt>>,
+}
+
+impl DispatchExecutor for RecordingExecutor {
+    type Error = std::convert::Infallible;
+
+    fn execute_dispatch(
+        &self,
+        input: &DispatchInput,
+        _decision: &DispatchDecision,
+        _delivery: &PersistedDispatchDelivery,
+    ) -> Result<DispatchExecutionReceipt, Self::Error> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut receipts = self.receipts.lock().expect("executor lock");
+        Ok(*receipts
+            .entry(input.request_id)
+            .or_insert_with(|| DispatchExecutionReceipt {
+                operation_id: Uuid::new_v4(),
+                run_id: input.task_id.map(|_| Uuid::new_v4()),
+                task_id: input.task_id,
+                reused: false,
+            }))
+    }
+}
+
+#[test]
+fn dispatch_executor_only_runs_accepted_targets_and_retries_explicitly() {
+    let persistence = RecordingDispatchPersistence::default();
+    let executor = RecordingExecutor::default();
+    let project_id = Uuid::from_u128(501);
+    let message_id = Uuid::from_u128(502);
+    let bot_id = Uuid::from_u128(503);
+    let request = DispatchPlanRequest::new(
+        project_id,
+        message_id,
+        Uuid::from_u128(504),
+        vec![MessageMentionTarget::Resolved(BotMention {
+            bot_id,
+            name: "worker".into(),
+            syntax: "@worker".into(),
+            ordinal: 0,
+        })],
+        vec![Some(Uuid::from_u128(505))],
+        vec![WakePolicy::WhenIdle],
+        vec![DispatchContext::default()],
+    );
+    let first = apply_dispatch_plan_with_executor(&persistence, &executor, &request).unwrap();
+    let second = apply_dispatch_plan_with_executor(&persistence, &executor, &request).unwrap();
+    assert!(second[0].execution.is_none());
+    let retried = retry_dispatch_plan_with_executor(&persistence, &executor, &request).unwrap();
+    assert_eq!(first.len(), 1);
+    assert!(first[0].execution.is_some());
+    assert!(second[0].delivery.reused);
+    assert_eq!(executor.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(
+        first[0].execution.unwrap().operation_id,
+        retried[0].execution.unwrap().operation_id
+    );
+}
+
+#[test]
+fn dispatch_executor_does_not_execute_pending_active_run() {
+    let persistence = RecordingDispatchPersistence::default();
+    let executor = RecordingExecutor::default();
+    let request = DispatchPlanRequest::new(
+        Uuid::from_u128(601),
+        Uuid::from_u128(602),
+        Uuid::from_u128(603),
+        vec![MessageMentionTarget::Resolved(BotMention {
+            bot_id: Uuid::from_u128(604),
+            name: "worker".into(),
+            syntax: "@worker".into(),
+            ordinal: 0,
+        })],
+        vec![Some(Uuid::from_u128(605))],
+        vec![WakePolicy::WhenIdle],
+        vec![DispatchContext {
+            has_active_run: true,
+            ..DispatchContext::default()
+        }],
+    );
+    let result = apply_dispatch_plan_with_executor(&persistence, &executor, &request).unwrap();
+    assert_eq!(result[0].delivery.code, DispatchReceiptCode::ActiveRun);
+    assert!(result[0].execution.is_none());
+    assert_eq!(executor.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
