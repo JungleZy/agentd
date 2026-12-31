@@ -53,6 +53,194 @@ fn persists_project_bot_task_and_events() {
 }
 
 #[test]
+fn delivery_and_human_decision_lifecycles_are_idempotent_and_redacted() {
+    let database = Database::open_in_memory().expect("database opens");
+    let project = database
+        .create_project(
+            "delivery-lifecycle".to_string(),
+            "/tmp/delivery-lifecycle".to_string(),
+        )
+        .expect("project creates");
+    let other_project = database
+        .create_project(
+            "other-project".to_string(),
+            "/tmp/other-project".to_string(),
+        )
+        .expect("other project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "handles delivery".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot creates");
+    let task = database
+        .create_task(
+            project.id,
+            "delivery task".to_string(),
+            String::new(),
+            Some(bot.id),
+        )
+        .expect("task creates");
+    let message = database
+        .create_message(
+            project.id,
+            Some(task.id),
+            None,
+            Some(bot.id),
+            "hello".to_string(),
+        )
+        .expect("message creates");
+    let request_id = Uuid::new_v4();
+    let delivery = database
+        .create_message_delivery(
+            project.id,
+            message.id,
+            Some(bot.id),
+            Some(task.id),
+            request_id,
+        )
+        .expect("delivery creates");
+    let duplicate = database
+        .create_message_delivery(
+            project.id,
+            message.id,
+            Some(bot.id),
+            Some(task.id),
+            request_id,
+        )
+        .expect("duplicate delivery is idempotent");
+    assert_eq!(delivery.id, duplicate.id);
+    assert_eq!(delivery.version, 1);
+    assert!(matches!(
+        database.transition_message_delivery(
+            delivery.id,
+            MessageDeliveryStatus::Done,
+            None,
+            delivery.version,
+        ),
+        Err(StorageError::InvalidOperationIntent)
+    ));
+    database
+        .transition_message_delivery(
+            delivery.id,
+            MessageDeliveryStatus::Accepted,
+            None,
+            delivery.version,
+        )
+        .expect("delivery accepts");
+    database
+        .increment_delivery_attempt(delivery.id, 2)
+        .expect("attempt increments");
+    let after_attempt = database
+        .get_message_delivery(delivery.id)
+        .expect("delivery reloads");
+    assert_eq!(after_attempt.attempt, 1);
+    assert_eq!(after_attempt.version, 3);
+    assert!(matches!(
+        database.create_message_delivery(
+            other_project.id,
+            message.id,
+            Some(bot.id),
+            Some(task.id),
+            Uuid::new_v4(),
+        ),
+        Err(StorageError::InvalidOperationIntent)
+    ));
+
+    let decision_request = Uuid::new_v4();
+    let options = vec!["approve".to_string(), "reject".to_string()];
+    let decision_id = database
+        .create_human_decision_with_request(
+            project.id,
+            "Choose a safe action",
+            &options,
+            Some("reject"),
+            decision_request,
+        )
+        .expect("decision creates");
+    let event_count_before_duplicate = database.list_events_after(0).expect("events list").len();
+    assert_eq!(
+        database
+            .create_human_decision_with_request(
+                project.id,
+                "different question must be ignored",
+                &options,
+                None,
+                decision_request,
+            )
+            .expect("duplicate decision is idempotent"),
+        decision_id
+    );
+    assert_eq!(
+        database.list_events_after(0).expect("events list").len(),
+        event_count_before_duplicate
+    );
+    let actor_id = Uuid::new_v4();
+    let answer_request = Uuid::new_v4();
+    assert!(matches!(
+        database.answer_human_decision_with_identity(
+            decision_id,
+            "unknown",
+            1,
+            actor_id,
+            answer_request,
+        ),
+        Err(StorageError::InvalidOperationIntent)
+    ));
+    database
+        .answer_human_decision_with_identity(decision_id, "approve", 1, actor_id, answer_request)
+        .expect("decision answers");
+    let decision = database
+        .get_human_decision(decision_id)
+        .expect("decision reloads");
+    assert_eq!(decision.status, HumanDecisionStatus::Answered);
+    assert_eq!(decision.answer.as_deref(), Some("approve"));
+    assert!(matches!(
+        database.cancel_human_decision_with_identity(
+            decision_id,
+            decision.version,
+            actor_id,
+            Uuid::new_v4(),
+        ),
+        Err(StorageError::VersionConflict { .. })
+    ));
+    let events = database.list_events_after(0).expect("events list");
+    assert!(events
+        .iter()
+        .any(|event| event.name == "message_delivery.created"));
+    assert!(events
+        .iter()
+        .any(|event| event.name == "human_decision.created"));
+    assert!(events
+        .iter()
+        .any(|event| event.name == "human_decision.answered"));
+    let answered_event = events
+        .iter()
+        .find(|event| event.name == "human_decision.answered")
+        .expect("answer event exists");
+    assert_eq!(
+        answered_event.payload["actor_id"],
+        serde_json::json!(actor_id)
+    );
+    assert_eq!(
+        answered_event.payload["request_id"],
+        serde_json::json!(answer_request)
+    );
+    assert!(events
+        .iter()
+        .filter(|event| {
+            event.name.starts_with("message_delivery.") || event.name.starts_with("human_decision.")
+        })
+        .all(|event| {
+            !event.payload.to_string().contains("Choose a safe action")
+                && !event.payload.to_string().contains("/tmp/")
+        }));
+}
+
+#[test]
 fn sqlite_busy_timeout_allows_a_second_connection_to_wait_for_a_writer() {
     let path = std::env::temp_dir().join(format!("agentd-busy-{}.sqlite3", Uuid::new_v4()));
     let first = Database::open(&path).expect("first database opens");
