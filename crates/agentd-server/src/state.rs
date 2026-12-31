@@ -156,6 +156,8 @@ pub struct UpdateTaskPolicyRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct ScheduleProvisionRequest {
+    #[serde(default = "Uuid::new_v4")]
+    pub request_id: Uuid,
     pub coordinator_bot_id: Uuid,
     pub base_branch: Option<String>,
     #[serde(default = "default_auto_create_worktree")]
@@ -182,6 +184,8 @@ pub struct ProjectToolCallRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct RemoveWorktreeRequest {
+    #[serde(default = "Uuid::new_v4")]
+    pub request_id: Uuid,
     pub expected_version: i64,
     #[serde(default)]
     pub force: bool,
@@ -189,6 +193,8 @@ pub struct RemoveWorktreeRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct MergeTaskRequest {
+    #[serde(default = "Uuid::new_v4")]
+    pub request_id: Uuid,
     pub expected_version: i64,
     pub worktree_id: Uuid,
     #[serde(default)]

@@ -14,6 +14,25 @@ pub(crate) fn safe_command_name(command: &str) -> &'static str {
     }
 }
 
+fn command_operation_intent(request: &CommandRequest) -> serde_json::Value {
+    // Keep the persisted intent bounded and free of command payload secrets.
+    // The digest still makes a reused request ID with a different payload a
+    // stable conflict instead of silently returning the first command result.
+    let payload = serde_json::to_vec(&request.payload).unwrap_or_default();
+    json!({
+        "command": safe_command_name(&request.command),
+        "command_digest": Sha256::digest(request.command.as_bytes()).to_vec(),
+        "payload_digest": Sha256::digest(payload).to_vec(),
+    })
+}
+
+fn command_operation_intent_matches(
+    operation: &agentd_storage::OperationRecord,
+    intent: &serde_json::Value,
+) -> bool {
+    serde_json::from_str::<serde_json::Value>(&operation.intent_json).ok() == Some(intent.clone())
+}
+
 pub(crate) async fn commands(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -25,76 +44,206 @@ pub(crate) async fn commands(
         _ => "project:read",
     };
     authenticate(&headers, &state, required_scope)?;
+    let command_name = safe_command_name(&request.command);
+    let command_intent = command_operation_intent(&request);
     if let Some(receipt) = state.database.get_command_receipt(request.request_id)? {
-        let response = serde_json::from_value(receipt)
-            .map_err(|error| ApiError::BadRequest(format!("invalid command receipt: {error}")))?;
+        let response: CommandResponse = serde_json::from_value(receipt)
+            .map_err(|_| ApiError::BadRequest("invalid command receipt".to_string()))?;
+        if response.command != request.command {
+            return Err(ApiError::Conflict(
+                "request ID is already used for another command".to_string(),
+            ));
+        }
+        if let Some(operation) = state
+            .database
+            .get_operation_by_request_id(request.request_id)?
+        {
+            let expected_kind = format!("command.{command_name}");
+            if operation.kind != expected_kind
+                || !command_operation_intent_matches(&operation, &command_intent)
+            {
+                return Err(ApiError::Conflict(
+                    "request ID is already used for another command scope".to_string(),
+                ));
+            }
+        }
         return Ok(Json(response));
     }
     // Persist the command intent before any external side effect. Repeated request
     // IDs reuse the durable operation and never execute the side effect twice.
-    let command_name = safe_command_name(&request.command);
-    let operation = state.database.create_or_get_operation(
-        request.request_id,
-        format!("command.{command_name}"),
-        serde_json::json!({"command": command_name}),
-    )?;
-    if !matches!(operation.status, agentd_storage::OperationStatus::Succeeded) {
-        if matches!(
-            operation.status,
-            agentd_storage::OperationStatus::Pending
-                | agentd_storage::OperationStatus::Failed
-                | agentd_storage::OperationStatus::NeedsReconcile
-        ) {
-            let operation = state
+    let operation = state
+        .database
+        .create_or_get_operation(
+            request.request_id,
+            format!("command.{command_name}"),
+            command_intent.clone(),
+        )
+        .map_err(public_storage_error)?;
+    if !command_operation_intent_matches(&operation, &command_intent) {
+        return Err(ApiError::Conflict(
+            "request ID is already used for another command scope".to_string(),
+        ));
+    }
+
+    match operation.status {
+        agentd_storage::OperationStatus::Succeeded => {
+            // A successful operation normally has a full command receipt.  If
+            // the host crashed after settling the operation but before writing
+            // that receipt, return a deterministic operation receipt and never
+            // execute the side effect again.
+            if let Some(receipt) = state.database.get_command_receipt(request.request_id)? {
+                let response = serde_json::from_value(receipt)
+                    .map_err(|_| ApiError::BadRequest("invalid command receipt".to_string()))?;
+                return Ok(Json(response));
+            }
+            let response = CommandResponse {
+                request_id: request.request_id,
+                command: request.command.clone(),
+                accepted: true,
+                result: operation_status_response(&operation, true),
+            };
+            state.database.save_command_receipt(
+                request.request_id,
+                &serde_json::to_value(&response).map_err(StorageError::from)?,
+            )?;
+            Ok(Json(response))
+        }
+        agentd_storage::OperationStatus::Failed => {
+            // Failed is terminal for this request ID.  Retrying with the same
+            // key must return the original operation result instead of running
+            // a second external side effect.
+            let response = CommandResponse {
+                request_id: request.request_id,
+                command: request.command.clone(),
+                accepted: true,
+                result: operation_status_response(&operation, true),
+            };
+            if state
                 .database
-                .claim_operation(operation.id, operation.version)?;
-            match execute_command(&state, &request).await {
-                Ok(result) => {
+                .get_command_receipt(request.request_id)?
+                .is_none()
+            {
+                state.database.save_command_receipt(
+                    request.request_id,
+                    &serde_json::to_value(&response).map_err(StorageError::from)?,
+                )?;
+            }
+            Ok(Json(response))
+        }
+        agentd_storage::OperationStatus::Running
+        | agentd_storage::OperationStatus::NeedsReconcile => Ok(Json(CommandResponse {
+            request_id: request.request_id,
+            command: request.command.clone(),
+            accepted: true,
+            result: operation_status_response(&operation, true),
+        })),
+        agentd_storage::OperationStatus::Pending => {
+            let operation = match state
+                .database
+                .claim_operation(operation.id, operation.version)
+            {
+                Ok(operation) => operation,
+                Err(StorageError::VersionConflict { .. })
+                | Err(StorageError::InvalidOperationTransition) => {
+                    // A concurrent claimant owns the intent.  Read the latest
+                    // state and acknowledge it without invoking the command.
                     state
                         .database
-                        .succeed_operation_without_ref(operation.id, operation.version)?;
+                        .get_operation(operation.id)?
+                        .unwrap_or(operation)
+                }
+                Err(error) => return Err(public_storage_error(error)),
+            };
+            if operation.status != agentd_storage::OperationStatus::Running {
+                return Ok(Json(CommandResponse {
+                    request_id: request.request_id,
+                    command: request.command.clone(),
+                    accepted: true,
+                    result: operation_status_response(&operation, true),
+                }));
+            }
+            match execute_command(&state, &request).await {
+                Ok(result) => {
+                    let settled = match state
+                        .database
+                        .succeed_operation_without_ref(operation.id, operation.version)
+                    {
+                        Ok(operation) => operation,
+                        Err(error) => {
+                            let _ = state.database.needs_reconcile_operation(
+                                operation.id,
+                                operation.version,
+                                "command_settle_failed",
+                            );
+                            return Err(public_storage_error(error));
+                        }
+                    };
                     let response = CommandResponse {
                         request_id: request.request_id,
                         command: request.command.clone(),
                         accepted: true,
-                        result,
+                        result: command_result_with_operation(result, &settled),
                     };
                     state.database.save_command_receipt(
                         request.request_id,
                         &serde_json::to_value(&response).map_err(StorageError::from)?,
                     )?;
-                    return Ok(Json(response));
+                    Ok(Json(response))
                 }
                 Err(error) => {
-                    let _ = state.database.fail_operation(
-                        operation.id,
-                        operation.version,
-                        "command_failed",
-                    );
-                    return Err(error);
+                    let failed = state
+                        .database
+                        .fail_operation(operation.id, operation.version, "command_failed")
+                        .map_err(public_storage_error)?;
+                    let response = CommandResponse {
+                        request_id: request.request_id,
+                        command: request.command.clone(),
+                        accepted: true,
+                        result: operation_status_response(&failed, true),
+                    };
+                    state.database.save_command_receipt(
+                        request.request_id,
+                        &serde_json::to_value(&response).map_err(StorageError::from)?,
+                    )?;
+                    // Keep the first request's public error stable and avoid
+                    // leaking provider, path, or SQLite diagnostics.
+                    Err(redact_command_error(error))
                 }
             }
         }
-        let response = CommandResponse {
-            request_id: request.request_id,
-            command: request.command.clone(),
-            accepted: true,
-            result: json!({"operation_id": operation.id, "status": operation.status}),
-        };
-        return Ok(Json(response));
     }
-    if let Some(receipt) = state.database.get_command_receipt(request.request_id)? {
-        let response = serde_json::from_value(receipt)
-            .map_err(|error| ApiError::BadRequest(format!("invalid command receipt: {error}")))?;
-        return Ok(Json(response));
+}
+
+fn command_result_with_operation(
+    result: serde_json::Value,
+    operation: &agentd_storage::OperationRecord,
+) -> serde_json::Value {
+    match result {
+        serde_json::Value::Object(mut object) => {
+            object.insert("operation_id".to_string(), json!(operation.id));
+            object.insert("operation_status".to_string(), json!(operation.status));
+            serde_json::Value::Object(object)
+        }
+        result => json!({
+            "value": result,
+            "operation_id": operation.id,
+            "operation_status": operation.status,
+        }),
     }
-    let response = CommandResponse {
-        request_id: request.request_id,
-        command: request.command.clone(),
-        accepted: true,
-        result: json!({"operation_id": operation.id, "status": operation.status}),
-    };
-    Ok(Json(response))
+}
+
+fn redact_command_error(error: ApiError) -> ApiError {
+    match error {
+        ApiError::Storage(error) => public_storage_error(error),
+        ApiError::Worktree(_) | ApiError::Process(_) | ApiError::Adapter(_) => {
+            ApiError::BadRequest("command side effect failed".to_string())
+        }
+        ApiError::BadRequest(_)
+        | ApiError::Conflict(_)
+        | ApiError::Unauthorized
+        | ApiError::Forbidden
+        | ApiError::NotImplemented => error,
+    }
 }
 
 pub(crate) async fn execute_command(
@@ -118,9 +267,13 @@ pub(crate) async fn execute_command(
                 .get("after")
                 .and_then(serde_json::Value::as_i64)
                 .unwrap_or(0);
+            let page = state.database.event_page(after)?;
             Ok(json!({
-                "events": state.database.list_events_after(after)?,
-                "last_event_seq": state.database.latest_event_sequence()?
+                "events": page.events,
+                "last_event_seq": page.last_event_seq,
+                "oldest_event_seq": page.oldest_event_seq,
+                "snapshot_required": page.snapshot_required,
+                "snapshot_reason": page.snapshot_reason,
             }))
         }
         "project.schedule" => {
@@ -144,7 +297,7 @@ pub(crate) async fn execute_command(
                 .schedule_project(project_id, coordinator_bot_id)
                 .map_err(|error| match error {
                     agentd_orchestration::OrchestrationError::Storage(error) => {
-                        ApiError::Storage(error)
+                        public_storage_error(error)
                     }
                     agentd_orchestration::OrchestrationError::NotCoordinator => {
                         ApiError::BadRequest("bot is not a coordinator".to_string())
@@ -204,7 +357,8 @@ pub(crate) async fn execute_command(
                 .transpose()?;
             let task = state
                 .database
-                .assign_task(task_id, expected_version, assignee_bot_id)?;
+                .assign_task(task_id, expected_version, assignee_bot_id)
+                .map_err(public_storage_error)?;
             Ok(json!({ "task": task }))
         }
         "run.input" => {
@@ -241,5 +395,22 @@ pub(crate) async fn execute_command(
             "unsupported command {}",
             request.command
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_command_result_keeps_operation_identity() {
+        let database = Database::open_in_memory().expect("database opens");
+        let operation = database
+            .create_or_get_operation(Uuid::new_v4(), "command.ping", json!({"command": "ping"}))
+            .expect("operation creates");
+        let first = command_result_with_operation(json!({"pong": true}), &operation);
+        let second = command_result_with_operation(json!({"pong": true}), &operation);
+        assert_eq!(first, second);
+        assert_eq!(first["operation_id"], operation.id.to_string());
     }
 }

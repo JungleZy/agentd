@@ -9,7 +9,8 @@ pub(crate) async fn transition_task(
     authenticate(&headers, &state, "task:write")?;
     let task = state
         .database
-        .transition_task(task_id, request.expected_version, request.status)?;
+        .transition_task(task_id, request.expected_version, request.status)
+        .map_err(public_storage_error)?;
     Ok(Json(json!({ "task": task })))
 }
 
@@ -27,10 +28,10 @@ pub(crate) async fn retry_task(
                 .to_string(),
         ));
     }
-    let task =
-        state
-            .database
-            .transition_task(task_id, request.expected_version, TaskStatus::Ready)?;
+    let task = state
+        .database
+        .transition_task(task_id, request.expected_version, TaskStatus::Ready)
+        .map_err(public_storage_error)?;
     Ok(Json(json!({ "task": task })))
 }
 
@@ -41,10 +42,10 @@ pub(crate) async fn transition_delivery(
     Json(request): Json<TransitionDeliveryRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     authenticate(&headers, &state, "task:write")?;
-    let task =
-        state
-            .database
-            .transition_delivery(task_id, request.expected_version, request.status)?;
+    let task = state
+        .database
+        .transition_delivery(task_id, request.expected_version, request.status)
+        .map_err(public_storage_error)?;
     Ok(Json(json!({ "task": task })))
 }
 
@@ -55,10 +56,10 @@ pub(crate) async fn assign_task(
     Json(request): Json<AssignTaskRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     authenticate(&headers, &state, "task:write")?;
-    let task =
-        state
-            .database
-            .assign_task(task_id, request.expected_version, request.assignee_bot_id)?;
+    let task = state
+        .database
+        .assign_task(task_id, request.expected_version, request.assignee_bot_id)
+        .map_err(public_storage_error)?;
     Ok(Json(json!({ "task": task })))
 }
 
@@ -204,10 +205,10 @@ pub(crate) async fn stream_events(mut socket: WebSocket, state: AppState, mut cu
                     changed = updates.changed() => if changed.is_err() { return; },
                 }
             }
-            Err(error) => {
+            Err(_error) => {
                 let _ = send_socket_json(
                     &mut socket,
-                    &json!({ "type": "error", "error": error.to_string() }),
+                    &json!({ "type": "error", "error": "event stream unavailable" }),
                 )
                 .await;
                 return;

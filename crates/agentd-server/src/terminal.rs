@@ -1,5 +1,14 @@
 use super::*;
 
+fn terminal_attach_is_in_flight(status: agentd_storage::OperationStatus) -> bool {
+    matches!(
+        status,
+        agentd_storage::OperationStatus::Running
+            | agentd_storage::OperationStatus::Failed
+            | agentd_storage::OperationStatus::NeedsReconcile
+    )
+}
+
 pub(crate) async fn terminal_socket(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -24,19 +33,22 @@ pub(crate) async fn terminal_socket(
         query.request_id,
         derived_request_id(run_id, "terminal.attach"),
     )?;
-    let operation = create_run_operation(
-        &state.database,
-        request_id,
-        "terminal.attach",
-        &run,
-        json!({
-            "run_id": run_id,
-            "process_id": process_id,
-            "after": query.after.unwrap_or(0),
-            "operation": "attach",
-        }),
-    )?;
-    if matches!(operation.status, agentd_storage::OperationStatus::Running) {
+    let terminal_intent = json!({
+        "run_id": run_id,
+        "process_id": process_id,
+        "after": query.after.unwrap_or(0),
+        "operation": "attach",
+    });
+    let operation =
+        create_terminal_operation(&state.database, request_id, &run, terminal_intent.clone())?;
+    if serde_json::from_str::<serde_json::Value>(&operation.intent_json).ok()
+        != Some(terminal_intent)
+    {
+        return Err(ApiError::Conflict(
+            "request ID is already used for another terminal attachment".to_string(),
+        ));
+    }
+    if terminal_attach_is_in_flight(operation.status) {
         return Err(ApiError::Conflict(
             "terminal attachment is already being reconciled".to_string(),
         ));
@@ -88,7 +100,14 @@ pub(crate) async fn terminal_session(
             .claim_operation(operation.id, operation.version)
         {
             Ok(operation) => Some(operation),
-            Err(_) => return,
+            Err(_) => {
+                let _ = send_socket_json(
+                    &mut socket,
+                    &json!({ "type": "error", "error": "terminal attachment is already being reconciled" }),
+                )
+                .await;
+                return;
+            }
         }
     } else {
         None
@@ -129,7 +148,27 @@ pub(crate) async fn terminal_session(
             process_id.to_string(),
         ) {
             Ok(operation) => operation,
-            Err(_) => operation,
+            Err(_) => {
+                let current = state
+                    .database
+                    .get_operation(operation.id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(operation.clone());
+                if current.status == agentd_storage::OperationStatus::Running {
+                    let _ = state.database.needs_reconcile_operation(
+                        current.id,
+                        current.version,
+                        "terminal_attach_settle_failed",
+                    );
+                }
+                let _ = send_socket_json(
+                    &mut socket,
+                    &json!({ "type": "error", "error": "terminal attachment unavailable" }),
+                )
+                .await;
+                return;
+            }
         },
         None => operation,
     };
@@ -263,5 +302,23 @@ pub(crate) async fn terminal_session(
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_upgrade_failure_leaves_pending_operation_retryable() {
+        assert!(!terminal_attach_is_in_flight(
+            agentd_storage::OperationStatus::Pending
+        ));
+        assert!(terminal_attach_is_in_flight(
+            agentd_storage::OperationStatus::Running
+        ));
+        assert!(terminal_attach_is_in_flight(
+            agentd_storage::OperationStatus::NeedsReconcile
+        ));
     }
 }
