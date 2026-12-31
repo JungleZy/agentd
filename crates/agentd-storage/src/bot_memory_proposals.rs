@@ -105,7 +105,7 @@ impl Database {
         let now = Utc::now();
         let mut c = self.lock();
         let tx = c.transaction()?;
-        if let Some(existing)=tx.query_row("SELECT id,host_id,project_id,task_id,run_id,bot_id,summary,content,source_start,source_end,source_marker,content_hash,state,request_id,version,created_at,updated_at FROM memory_proposals WHERE request_id=?1",[&input.request_id],map_proposal).optional()? { if existing.project_id!=input.project_id||existing.bot_id!=input.bot_id||existing.run_id!=input.run_id{return Err(StorageError::AlreadyExists{kind:"memory proposal request",id:input.request_id});} tx.commit()?; return Ok(existing); }
+        if let Some(existing)=tx.query_row("SELECT id,host_id,project_id,task_id,run_id,bot_id,summary,content,source_start,source_end,source_marker,content_hash,state,request_id,version,created_at,updated_at FROM memory_proposals WHERE request_id=?1",[&input.request_id],map_proposal).optional()? { if existing.project_id!=input.project_id||existing.task_id!=input.task_id||existing.bot_id!=input.bot_id||existing.run_id!=input.run_id{return Err(StorageError::MemoryProposalRequestConflict{request_id:input.request_id});} tx.commit()?; return Ok(existing); }
         tx.execute("INSERT INTO memory_proposals (id,host_id,project_id,task_id,run_id,bot_id,summary,content,source_start,source_end,source_marker,content_hash,state,request_id,version,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![input.id.to_string(),input.host_id.map(|x|x.to_string()),input.project_id.to_string(),input.task_id.map(|x|x.to_string()),input.run_id.map(|x|x.to_string()),input.bot_id.to_string(),summary,content,input.source_start,input.source_end,input.source_marker,hash,"suggested",input.request_id,1,now.to_rfc3339(),now.to_rfc3339()])?;
         append_event_tx(
             &tx,
@@ -176,7 +176,7 @@ impl Database {
                 let owner: ProjectId = tx.query_row(
                     "SELECT project_id FROM tasks WHERE id=?1",
                     [task_id.to_string()],
-                    |r| r.get::<_, String>(0).map(|s| parse_uuid(s).unwrap()),
+                    |r| r.get::<_, String>(0).and_then(parse_uuid),
                 )?;
                 if owner != project {
                     return Err(StorageError::InvalidIdentifier(
