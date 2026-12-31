@@ -67,6 +67,21 @@ impl Database {
         Ok(())
     }
 
+    /// Atomically replace a command receipt while retaining the request ID as
+    /// the idempotency key. This is used to settle an in-flight receipt.
+    pub fn replace_command_receipt(
+        &self,
+        request_id: Uuid,
+        response: &serde_json::Value,
+    ) -> Result<(), StorageError> {
+        let connection = self.lock();
+        connection.execute(
+            "INSERT INTO command_receipts (request_id, response, created_at) VALUES (?1, ?2, ?3) ON CONFLICT(request_id) DO UPDATE SET response = excluded.response",
+            params![request_id.to_string(), serde_json::to_string(response)?, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
     pub fn record_file_changed(
         &self,
         project_id: ProjectId,

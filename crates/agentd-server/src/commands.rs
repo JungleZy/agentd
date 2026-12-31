@@ -102,7 +102,7 @@ pub(crate) async fn commands(
                 accepted: true,
                 result: operation_status_response(&operation, true),
             };
-            state.database.save_command_receipt(
+            state.database.replace_command_receipt(
                 request.request_id,
                 &serde_json::to_value(&response).map_err(StorageError::from)?,
             )?;
@@ -123,7 +123,7 @@ pub(crate) async fn commands(
                 .get_command_receipt(request.request_id)?
                 .is_none()
             {
-                state.database.save_command_receipt(
+                state.database.replace_command_receipt(
                     request.request_id,
                     &serde_json::to_value(&response).map_err(StorageError::from)?,
                 )?;
@@ -162,6 +162,19 @@ pub(crate) async fn commands(
                     result: operation_status_response(&operation, true),
                 }));
             }
+            // Close the crash window between claiming the intent and settling
+            // the external side effect. A retry now sees the same durable
+            // receipt and cannot claim/spawn/execute the command again.
+            let in_flight = CommandResponse {
+                request_id: request.request_id,
+                command: request.command.clone(),
+                accepted: true,
+                result: operation_status_response(&operation, true),
+            };
+            state.database.replace_command_receipt(
+                request.request_id,
+                &serde_json::to_value(&in_flight).map_err(StorageError::from)?,
+            )?;
             match execute_command(&state, &request).await {
                 Ok(result) => {
                     let settled = match state
@@ -184,7 +197,7 @@ pub(crate) async fn commands(
                         accepted: true,
                         result: command_result_with_operation(result, &settled),
                     };
-                    state.database.save_command_receipt(
+                    state.database.replace_command_receipt(
                         request.request_id,
                         &serde_json::to_value(&response).map_err(StorageError::from)?,
                     )?;
@@ -201,7 +214,7 @@ pub(crate) async fn commands(
                         accepted: true,
                         result: operation_status_response(&failed, true),
                     };
-                    state.database.save_command_receipt(
+                    state.database.replace_command_receipt(
                         request.request_id,
                         &serde_json::to_value(&response).map_err(StorageError::from)?,
                     )?;
@@ -401,6 +414,24 @@ pub(crate) async fn execute_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_command_replaces_provisional_receipt() {
+        let database = Database::open_in_memory().expect("database opens");
+        let request_id = Uuid::new_v4();
+        let provisional = json!({"status": "running", "operation_id": Uuid::new_v4()});
+        database
+            .replace_command_receipt(request_id, &provisional)
+            .expect("provisional receipt writes");
+        let terminal = json!({"status": "failed", "error_code": "command_failed"});
+        database
+            .replace_command_receipt(request_id, &terminal)
+            .expect("terminal receipt replaces provisional");
+        assert_eq!(
+            database.get_command_receipt(request_id).unwrap(),
+            Some(terminal)
+        );
+    }
 
     #[test]
     fn duplicate_command_result_keeps_operation_identity() {
