@@ -274,6 +274,57 @@ test('formats host restart recovery event reasons', () => {
   assert.equal(chatState.formatEventReason({ payload: {} }), '');
 });
 
+test('classifies event cursors against the retained floor and host ceiling', () => {
+  const bounds = chatState.eventCursorBounds({ oldest_event_seq: 10, last_event_seq: 20 });
+  assert.deepEqual(bounds, { floor: 9, ceiling: 20, oldestEventSeq: 10, lastEventSeq: 20 });
+  assert.equal(chatState.classifyEventCursor(8, bounds), 'stale');
+  assert.equal(chatState.classifyEventCursor(9, bounds), 'valid');
+  assert.equal(chatState.classifyEventCursor(20, bounds), 'valid');
+  assert.equal(chatState.classifyEventCursor(21, bounds), 'future');
+  assert.deepEqual(chatState.resolveEventCursor(0, bounds), {
+    cursor: 9, status: 'stale', reset: true, floor: 9, ceiling: 20,
+  });
+  assert.deepEqual(chatState.resolveEventCursor(99, bounds), {
+    cursor: 20, status: 'future', reset: true, floor: 9, ceiling: 20,
+  });
+  assert.deepEqual(chatState.resolveEventCursor('malformed', bounds), {
+    cursor: 9, status: 'invalid', reset: true, floor: 9, ceiling: 20,
+  });
+});
+
+test('deduplicates and orders event stream packets without moving the cursor backwards', () => {
+  const first = chatState.seedEventStreamState([
+    { id: 'event-2', sequence: 2, name: 'second' },
+    { id: 'event-1', sequence: 1, name: 'first' },
+  ], 2);
+  assert.deepEqual(first.events.map((event) => event.sequence), [1, 2]);
+  const duplicate = chatState.mergeEventStreamState(first, { id: 'event-1', sequence: 1, name: 'first' });
+  assert.equal(duplicate.accepted, false);
+  assert.equal(duplicate.reason, 'duplicate');
+  const outOfOrder = chatState.mergeEventStreamState(duplicate, { id: 'event-3', sequence: 3, name: 'third' });
+  assert.equal(outOfOrder.accepted, true);
+  assert.deepEqual(outOfOrder.events.map((event) => event.sequence), [1, 2, 3]);
+  assert.equal(outOfOrder.cursor, 3);
+  const latePacket = chatState.mergeEventStreamState(outOfOrder, { id: 'event-late', sequence: 2, name: 'duplicate sequence' });
+  assert.equal(latePacket.accepted, false);
+  assert.equal(latePacket.reason, 'duplicate');
+  assert.equal(latePacket.cursor, 3);
+  assert.deepEqual(latePacket.events.map((event) => event.sequence), [1, 2, 3]);
+  const unseenLatePacket = chatState.mergeEventStreamState(
+    chatState.seedEventStreamState([{ id: 'event-3-only', sequence: 3 }], 3),
+    { id: 'event-2-unseen', sequence: 2 },
+  );
+  assert.equal(unseenLatePacket.accepted, false);
+  assert.equal(unseenLatePacket.reason, 'out_of_order');
+});
+
+test('resets event reconnect backoff after a successful recovery', () => {
+  assert.deepEqual(chatState.nextEventReconnectBackoff(0), { attempt: 1, delay: 1000 });
+  assert.deepEqual(chatState.nextEventReconnectBackoff(4), { attempt: 5, delay: 15000 });
+  assert.deepEqual(chatState.nextEventReconnectBackoff(10), { attempt: 11, delay: 15000 });
+  assert.deepEqual(chatState.resetEventReconnectBackoff(), { attempt: 0, delay: 0 });
+});
+
 test('formats delivery policy decisions for safe UI rendering', () => {
   assert.equal(chatState.formatMergePolicy('auto_after_tests'), '测试通过后自动');
   assert.equal(chatState.formatMergeDecision('wait_for_tests'), '等待测试通过');

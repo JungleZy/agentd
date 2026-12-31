@@ -519,6 +519,155 @@
     return Number.isFinite(number) ? Math.max(0, Math.floor(number)) : fallback;
   }
 
+  // Event cursors are host-owned sequence numbers. Keep all cursor arithmetic
+  // in this pure module so a reconnect cannot accidentally compare strings or
+  // let a malformed value move the cursor backwards.
+  const EVENT_STREAM_MAX_EVENTS = 1024;
+  const EVENT_RECONNECT_BASE_DELAY_MS = 1000;
+  const EVENT_RECONNECT_MAX_DELAY_MS = 15000;
+
+  function normalizeEventCursor(value, fallback = 0) {
+    const number = Number(value);
+    if (Number.isFinite(number)) return Math.max(0, Math.floor(number));
+    const fallbackNumber = Number(fallback);
+    return Number.isFinite(fallbackNumber) ? Math.max(0, Math.floor(fallbackNumber)) : 0;
+  }
+
+  function firstEventCursorValue(source, keys) {
+    if (!source || typeof source !== 'object') return null;
+    for (const key of keys) {
+      if (source[key] === undefined || source[key] === null || source[key] === '') continue;
+      const number = Number(source[key]);
+      if (Number.isFinite(number)) return normalizeEventCursor(number);
+    }
+    return null;
+  }
+
+  function eventCursorBounds(source = {}) {
+    const ceilingValue = firstEventCursorValue(source, [
+      'event_ceiling', 'eventCeiling', 'last_event_seq', 'lastEventSeq', 'ceiling',
+    ]);
+    const oldestValue = firstEventCursorValue(source, [
+      'oldest_event_seq', 'oldestEventSeq', 'event_oldest_seq', 'eventOldestSeq',
+    ]);
+    const explicitFloor = firstEventCursorValue(source, [
+      'event_floor', 'eventFloor', 'cursor_floor', 'cursorFloor', 'floor',
+    ]);
+    const ceiling = ceilingValue === null ? 0 : ceilingValue;
+    const floorFromOldest = oldestValue === null ? 0 : Math.max(0, oldestValue - 1);
+    const floor = Math.min(ceiling, explicitFloor === null ? floorFromOldest : explicitFloor);
+    return {
+      floor,
+      ceiling,
+      oldestEventSeq: oldestValue === null ? (floor ? floor + 1 : 0) : oldestValue,
+      lastEventSeq: ceiling,
+    };
+  }
+
+  function classifyEventCursor(cursor, source = {}) {
+    const number = Number(cursor);
+    if (!Number.isFinite(number)) return 'invalid';
+    const normalized = normalizeEventCursor(number);
+    const bounds = eventCursorBounds(source);
+    if (normalized < bounds.floor) return 'stale';
+    if (normalized > bounds.ceiling) return 'future';
+    return 'valid';
+  }
+
+  function resolveEventCursor(cursor, source = {}) {
+    const bounds = eventCursorBounds(source);
+    const status = classifyEventCursor(cursor, bounds);
+    const normalized = normalizeEventCursor(cursor);
+    return {
+      cursor: status === 'stale' || status === 'invalid' ? bounds.floor : status === 'future' ? bounds.ceiling : normalized,
+      status,
+      reset: status === 'stale' || status === 'future' || status === 'invalid',
+      floor: bounds.floor,
+      ceiling: bounds.ceiling,
+    };
+  }
+
+  function eventSequence(event = {}) {
+    const number = Number(event?.sequence);
+    return Number.isInteger(number) && number > 0 ? number : null;
+  }
+
+  function eventStreamKeys(event = {}) {
+    const keys = [];
+    const id = String(event?.id || '').trim();
+    if (id) keys.push(`id:${id}`);
+    const sequence = eventSequence(event);
+    if (sequence !== null) keys.push(`sequence:${sequence}`);
+    return keys;
+  }
+
+  function eventStreamSort(left, right) {
+    return (eventSequence(left) || 0) - (eventSequence(right) || 0)
+      || String(left?.id || '').localeCompare(String(right?.id || ''));
+  }
+
+  function seedEventStreamState(events = [], cursor = 0, maxEvents = EVENT_STREAM_MAX_EVENTS) {
+    const limit = Math.max(1, normalizeEventCursor(maxEvents, EVENT_STREAM_MAX_EVENTS));
+    const source = Array.isArray(events) ? events.slice().sort(eventStreamSort) : [];
+    const next = { events: [], cursor: normalizeEventCursor(cursor), seenEventKeys: [] };
+    source.forEach((event) => {
+      const sequence = eventSequence(event);
+      const keys = eventStreamKeys(event);
+      if (sequence === null || !keys.length || keys.some((key) => next.seenEventKeys.includes(key))) return;
+      next.events.push(event);
+      next.seenEventKeys = [...next.seenEventKeys, ...keys].slice(-(limit * 2));
+      next.cursor = Math.max(next.cursor, sequence);
+    });
+    next.events = next.events.slice(-limit);
+    return next;
+  }
+
+  function mergeEventStreamState(previous = {}, event = {}, maxEvents = EVENT_STREAM_MAX_EVENTS) {
+    const limit = Math.max(1, normalizeEventCursor(maxEvents, EVENT_STREAM_MAX_EVENTS));
+    const seeded = seedEventStreamState(previous.events, previous.cursor, limit);
+    const previousKeys = Array.isArray(previous?.seenEventKeys) ? previous.seenEventKeys : [];
+    seeded.seenEventKeys = [...new Set([...previousKeys, ...seeded.seenEventKeys])].slice(-(limit * 2));
+    const sequence = eventSequence(event);
+    const keys = eventStreamKeys(event);
+    if (sequence === null || !keys.length) return { ...seeded, accepted: false, reason: 'invalid' };
+    if (keys.some((key) => seeded.seenEventKeys.includes(key))) {
+      return { ...seeded, accepted: false, reason: 'duplicate' };
+    }
+    if (sequence <= seeded.cursor) {
+      return { ...seeded, accepted: false, reason: 'out_of_order' };
+    }
+    const events = [...seeded.events, event].sort(eventStreamSort).slice(-limit);
+    return {
+      events,
+      cursor: Math.max(seeded.cursor, sequence),
+      seenEventKeys: [...seeded.seenEventKeys, ...keys].slice(-(limit * 2)),
+      accepted: true,
+      reason: 'accepted',
+    };
+  }
+
+  function snapshotEventCursor(snapshot = {}) {
+    const direct = firstEventCursorValue(snapshot, [
+      'snapshot_seq', 'snapshotSeq', 'last_event_seq', 'lastEventSeq', 'event_ceiling', 'eventCeiling',
+    ]);
+    if (direct !== null) return direct;
+    return seedEventStreamState(snapshot?.events, 0).cursor;
+  }
+
+  function eventReconnectDelay(attempt = 0) {
+    const normalizedAttempt = normalizeEventCursor(attempt);
+    return Math.min(EVENT_RECONNECT_MAX_DELAY_MS, EVENT_RECONNECT_BASE_DELAY_MS * (2 ** Math.min(normalizedAttempt, 4)));
+  }
+
+  function nextEventReconnectBackoff(attempt = 0) {
+    const normalizedAttempt = normalizeEventCursor(attempt);
+    return { attempt: normalizedAttempt + 1, delay: eventReconnectDelay(normalizedAttempt) };
+  }
+
+  function resetEventReconnectBackoff() {
+    return { attempt: 0, delay: 0 };
+  }
+
   function safeDecisionOptions(value) {
     const options = Array.isArray(value) ? value : [];
     return options
@@ -1075,6 +1224,12 @@
       adapterProbeHostId: null,
       eventCursor: 0,
       eventHostId: null,
+      eventSeenKeys: [],
+      eventRecoveryStatus: '',
+      eventRecoveryRequest: nonNegativeInteger(previous.eventRecoveryRequest) + 1,
+      eventRecoveryPromise: null,
+      eventStreamGeneration: nonNegativeInteger(previous.eventStreamGeneration) + 1,
+      eventEnsureRequest: nonNegativeInteger(previous.eventEnsureRequest) + 1,
       chatRunId: null,
       chatMessageIds: new Set(),
       chatSourceSequences: new Set(),
@@ -1339,6 +1494,16 @@
     formatMessageDeliveryStatus,
     formatOperationStatus,
     redactSensitiveText,
+    normalizeEventCursor,
+    eventCursorBounds,
+    classifyEventCursor,
+    resolveEventCursor,
+    seedEventStreamState,
+    mergeEventStreamState,
+    snapshotEventCursor,
+    eventReconnectDelay,
+    nextEventReconnectBackoff,
+    resetEventReconnectBackoff,
     emptyCollaborationState,
     applyCollaborationEvent,
     reduceCollaborationState,

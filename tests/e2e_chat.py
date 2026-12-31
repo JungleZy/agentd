@@ -1052,6 +1052,20 @@ def main():
             and devtools.evaluate("document.querySelector('#adapter-panel').dataset.hostId") == local_probe_host,
             description="local Host adapter probe restored after switches",
         )
+        # Reloading rebuilds the browser controller from the Host snapshot and
+        # opens a fresh event stream. The cursor indicator must remain a valid
+        # host sequence after this reconnect.
+        devtools.evaluate("location.reload()")
+        wait_for(
+            lambda: devtools.evaluate("document.querySelector('#project-name').textContent") == "Browser E2E",
+            timeout=20,
+            description="snapshot recovery after browser reload",
+        )
+        wait_for(
+            lambda: str(devtools.evaluate("document.querySelector('#event-cursor').textContent") or "").startswith("序列 "),
+            timeout=20,
+            description="event cursor restored after browser reload",
+        )
 
         devtools.evaluate(f"document.querySelector('[data-action=\\\"run-log\\\"][data-id={run_id_json}]')?.click()")
         wait_for(
