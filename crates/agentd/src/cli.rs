@@ -266,4 +266,84 @@ pub(crate) enum RemoteCommand {
         #[arg(long)]
         json: bool,
     },
+    BotSoul {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        bot_id: Uuid,
+        /// Read Soul.md from a regular local file and update the remote Bot.
+        #[arg(long)]
+        set_file: Option<PathBuf>,
+        /// Version required when updating the remote Soul.
+        #[arg(long)]
+        expected_version: Option<i64>,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    BotMemory {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        bot_id: Uuid,
+        /// Prepend one dated fact to the remote Bot's main memory.
+        #[arg(long)]
+        append_fact: Option<String>,
+        /// Version required when appending a memory fact.
+        #[arg(long)]
+        expected_version: Option<i64>,
+        /// Search the remote Bot's main memory and notes.
+        #[arg(long)]
+        search: Option<String>,
+        /// Maximum number of search hits to display. The service caps this at 50.
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    WorktreeDiff {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        worktree_id: Uuid,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    McpConfig {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        run_id: Uuid,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    TaskRetry {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        task_id: Uuid,
+        #[arg(long)]
+        expected_version: i64,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
 }
