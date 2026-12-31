@@ -709,10 +709,8 @@ fn custom_adapter_impl_remains_source_compatible_with_default_trait_methods() {
         )
         .expect("default launch plan builds");
     assert_eq!(plan.command.program, "opencode");
-    assert_eq!(
-        plan.command.initial_input.as_deref(),
-        Some("Task:\nreview diff\n")
-    );
+    assert_eq!(plan.command.args, vec!["--prompt", "Task:\nreview diff"]);
+    assert_eq!(plan.command.initial_input, None);
 }
 
 #[test]
@@ -1342,4 +1340,155 @@ fn strict_profile_launch_rejects_invalid_prompt_pty_and_timeout_combinations() {
         build_launch_plan_strict(&request, &too_short),
         Err(AdapterError::InvalidLaunchCombination { .. })
     ));
+}
+
+#[test]
+fn portable_mcp_descriptor_contains_only_ids_and_scopes_for_all_profiles() {
+    let descriptor = McpMountDescriptor::new(
+        "project-tools",
+        "project-123",
+        "run-456",
+        "bot-789",
+        vec!["project:read".to_string(), "task:write".to_string()],
+    )
+    .expect("valid portable descriptor");
+    let json = descriptor.to_json();
+    assert!(json.contains("project-123"));
+    assert!(json.contains("run-456"));
+    assert!(json.contains("bot-789"));
+    assert!(json.contains("project:read"));
+    assert!(!json.contains("/private"));
+    assert!(!json.contains("secret"));
+    assert!(!json.contains("token"));
+
+    let config = descriptor.to_stdio_config().expect("fixed MCP launcher");
+    assert_eq!(config.command, "agentd");
+    assert!(config
+        .args
+        .windows(2)
+        .any(|pair| pair == ["--project-id", "project-123"]));
+    assert!(config
+        .args
+        .windows(2)
+        .any(|pair| pair == ["--run-id", "run-456"]));
+    assert!(config
+        .args
+        .windows(2)
+        .any(|pair| pair == ["--bot-id", "bot-789"]));
+    assert!(config
+        .args
+        .windows(2)
+        .any(|pair| pair == ["--scope", "project:read"]));
+
+    let request = AgentLaunchRequest {
+        kind: AgentKind::Codex,
+        command_override: None,
+        args: Vec::new(),
+        system_prompt: None,
+        task_prompt: None,
+    };
+    let options = AgentLaunchOptions::default().with_model("o4-mini");
+    for kind in supported_agent_kinds() {
+        let request = AgentLaunchRequest {
+            kind,
+            command_override: (kind == AgentKind::Custom).then(|| "custom-agent".to_string()),
+            ..request.clone()
+        };
+        let plan = build_launch_plan_with_mcp_descriptors(
+            &request,
+            std::slice::from_ref(&descriptor),
+            &options,
+        )
+        .expect("portable MCP launch plan");
+        let rendered = format!("{:?}", plan.profile());
+        assert!(!rendered.contains("/private"));
+        assert!(
+            plan.command
+                .args
+                .iter()
+                .any(|arg| arg.contains("project-123"))
+                || plan
+                    .env
+                    .iter()
+                    .any(|(_, value)| value.contains("project-123"))
+        );
+    }
+}
+
+#[test]
+fn default_prompt_delivery_prefers_native_modes_and_keeps_custom_on_pty() {
+    let expected = [
+        (AgentKind::Codex, vec!["Task:\ninspect"], false),
+        (AgentKind::Claude, vec!["Task:\ninspect"], false),
+        (
+            AgentKind::OpenCode,
+            vec!["--prompt", "Task:\ninspect"],
+            false,
+        ),
+        (
+            AgentKind::Agy,
+            vec!["--prompt-interactive", "Task:\ninspect"],
+            false,
+        ),
+    ];
+    for (kind, args, uses_stdin) in expected {
+        let plan = build_launch_plan(
+            &AgentLaunchRequest {
+                kind,
+                command_override: None,
+                args: Vec::new(),
+                system_prompt: None,
+                task_prompt: Some("inspect".to_string()),
+            },
+            &AgentLaunchOptions::default(),
+        )
+        .expect("native prompt plan");
+        assert_eq!(plan.command.args, args);
+        assert_eq!(plan.command.initial_input.is_some(), uses_stdin);
+    }
+
+    let custom = build_launch_plan(
+        &AgentLaunchRequest {
+            kind: AgentKind::Custom,
+            command_override: Some("custom-agent".to_string()),
+            args: Vec::new(),
+            system_prompt: None,
+            task_prompt: Some("inspect".to_string()),
+        },
+        &AgentLaunchOptions::default(),
+    )
+    .expect("custom PTY prompt plan");
+    assert!(custom.command.initial_input.is_some());
+    assert!(custom
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("stdin")));
+}
+
+#[test]
+fn handshake_timeout_fallback_is_explicit_and_warned() {
+    let mut handshake = LaunchHandshake::new(Some("provider-ready".to_string()), Some(1_000));
+    assert_eq!(handshake.state(), LaunchHandshakeState::Spawned);
+    assert_eq!(
+        handshake.begin_waiting().expect("waiting state"),
+        LaunchHandshakeState::WaitingReady
+    );
+    assert_eq!(
+        handshake
+            .transition_with_fallback(ReadySignal::DeadlineElapsed, true)
+            .expect("explicit fallback"),
+        LaunchHandshakeState::Ready
+    );
+    assert!(handshake.fallback_used());
+    assert!(handshake
+        .fallback_warning()
+        .is_some_and(|warning| warning.contains("explicit fallback")));
+    assert_eq!(
+        handshake
+            .transition(ReadySignal::PromptOutput {
+                digest: "output".to_string(),
+            })
+            .expect("prompt sent"),
+        LaunchHandshakeState::PromptSent
+    );
 }

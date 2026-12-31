@@ -13,3 +13,10 @@ readiness diagnostics. A process-launch boundary can use
 profile before command construction. Those entry points reject unsupported
 prompt/PTY combinations and unsafe readiness timeout choices without exposing
 prompt or secret data in their diagnostics.
+
+`PromptDelivery::default()` selects provider-native prompt arguments. A PTY
+stdin prompt is reserved for profiles that declare `requires_stdin`. Portable
+MCP attachment uses `McpMountDescriptor`, whose fields are limited to the MCP
+name, project/run/bot IDs, and granted scopes. `build_launch_plan_with_mcp_descriptors`
+turns those fields into the fixed `agentd mcp` stdio launcher without accepting
+host paths or credentials.

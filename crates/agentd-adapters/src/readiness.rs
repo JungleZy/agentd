@@ -45,6 +45,9 @@ pub enum LaunchDiagnosticCode {
     ReadyTimeoutNotConfigured,
     /// The configured ready timeout is below the safe floor.
     ReadyTimeoutTooShort,
+    /// The bounded ready timeout elapsed and the caller explicitly selected
+    /// the documented fallback path.
+    ReadyTimeoutFallback,
 }
 
 impl LaunchDiagnosticCode {
@@ -59,6 +62,7 @@ impl LaunchDiagnosticCode {
             Self::McpMountInvalid => "mcp_mount_invalid",
             Self::ReadyTimeoutNotConfigured => "ready_timeout_not_configured",
             Self::ReadyTimeoutTooShort => "ready_timeout_too_short",
+            Self::ReadyTimeoutFallback => "ready_timeout_fallback",
         }
     }
 
@@ -75,6 +79,9 @@ impl LaunchDiagnosticCode {
             Self::McpMountInvalid => "MCP mount descriptor failed validation",
             Self::ReadyTimeoutNotConfigured => "PTY prompt delivery has no bounded ready timeout",
             Self::ReadyTimeoutTooShort => "PTY ready timeout is below the safe minimum",
+            Self::ReadyTimeoutFallback => {
+                "PTY ready timeout elapsed; launch used the explicit fallback path"
+            }
         }
     }
 }
@@ -170,6 +177,33 @@ impl LaunchReadiness {
 
     pub fn profile(&self) -> AgentLaunchProfile {
         launch_profile_for(self.kind)
+    }
+
+    pub fn profile_digest(&self) -> String {
+        self.profile().profile_digest()
+    }
+
+    pub fn with_fallback_warning(mut self) -> Self {
+        self.add_fallback_warning();
+        self
+    }
+
+    pub fn add_fallback_warning(&mut self) {
+        if self
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == LaunchDiagnosticCode::ReadyTimeoutFallback)
+        {
+            return;
+        }
+        self.diagnostics.push(LaunchDiagnostic::new(
+            LaunchDiagnosticCode::ReadyTimeoutFallback,
+            LaunchDiagnosticSeverity::Warning,
+            &self.command_digest,
+        ));
+        if self.status == LaunchReadinessStatus::Ready {
+            self.status = LaunchReadinessStatus::ReadyWithWarnings;
+        }
     }
 
     pub fn warnings(&self) -> impl Iterator<Item = &LaunchDiagnostic> {
@@ -278,6 +312,22 @@ pub fn diagnose_launch_readiness_with_timeout(
         ready_timeout_ms,
         capabilities.pty_profile().min_ready_timeout_ms,
     )
+}
+
+/// Assess readiness and record that the caller selected the explicit fallback
+/// after the bounded ready timeout elapsed.
+pub fn diagnose_launch_readiness_with_fallback(
+    capabilities: &AgentCapabilities,
+    options: &AgentLaunchOptions,
+    command: &AgentCommand,
+    prompt_present: bool,
+    fallback_used: bool,
+) -> LaunchReadiness {
+    let mut readiness = diagnose_launch_readiness(capabilities, options, command, prompt_present);
+    if fallback_used {
+        readiness.add_fallback_warning();
+    }
+    readiness
 }
 
 fn diagnose_launch_readiness_with_timeout_and_minimum(
@@ -557,6 +607,7 @@ pub struct LaunchHandshake {
     state: LaunchHandshakeState,
     marker_digest: Option<String>,
     deadline_ms: Option<u64>,
+    fallback_used: bool,
 }
 
 impl LaunchHandshake {
@@ -565,6 +616,7 @@ impl LaunchHandshake {
             state: LaunchHandshakeState::Spawned,
             marker_digest: marker_digest.map(|s| bounded_digest(&s)),
             deadline_ms,
+            fallback_used: false,
         }
     }
     pub fn begin_waiting(&mut self) -> Result<LaunchHandshakeState, HandshakeError> {
@@ -579,6 +631,46 @@ impl LaunchHandshake {
     }
     pub fn deadline_ms(&self) -> Option<u64> {
         self.deadline_ms
+    }
+
+    pub fn fallback_used(&self) -> bool {
+        self.fallback_used
+    }
+
+    pub fn fallback_warning(&self) -> Option<&'static str> {
+        self.fallback_used
+            .then_some(LaunchDiagnosticCode::ReadyTimeoutFallback.summary())
+    }
+
+    /// Select the explicit timeout fallback. This keeps the public state
+    /// sequence at `spawned → waiting_ready → ready → prompt_sent` while
+    /// retaining a machine-readable warning that readiness was inferred from
+    /// the bounded deadline.
+    pub fn fallback_after_deadline(&mut self) -> Result<LaunchHandshakeState, HandshakeError> {
+        match self.state {
+            LaunchHandshakeState::WaitingReady | LaunchHandshakeState::TimedOut => {
+                self.state = LaunchHandshakeState::Ready;
+                self.fallback_used = true;
+                Ok(self.state)
+            }
+            LaunchHandshakeState::Spawned => Err(HandshakeError::InvalidTransition),
+            LaunchHandshakeState::Ready | LaunchHandshakeState::PromptSent => {
+                Err(HandshakeError::DuplicateReady)
+            }
+            LaunchHandshakeState::Failed => Err(HandshakeError::Failed),
+        }
+    }
+
+    pub fn transition_with_fallback(
+        &mut self,
+        signal: ReadySignal,
+        allow_fallback: bool,
+    ) -> Result<LaunchHandshakeState, HandshakeError> {
+        if matches!(signal, ReadySignal::DeadlineElapsed) && allow_fallback {
+            self.fallback_after_deadline()
+        } else {
+            self.transition(signal)
+        }
     }
     pub fn transition(
         &mut self,
