@@ -11,9 +11,12 @@ pub(crate) use helpers::{
     validate_relative_path, websocket_url,
 };
 pub use types::{
-    AgentLaunchRequest, ArtifactUploadOptions, ConnectResponseDto, EventReplayPage,
-    EventReplayReason, FileTransfer, HostCapabilityDto, HumanDecisionDto, HumanDecisionResponseDto,
-    HumanDecisionStatusDto, HumanDecisionsResponseDto, MessageDeliveriesResponseDto,
+    AgentLaunchRequest, ArtifactUploadOptions, ConnectResponseDto, CreateMemoryProposalRequest,
+    EventReplayPage, EventReplayReason, FileTransfer, HostCapabilityDto, HumanDecisionDto,
+    HumanDecisionResponseDto, HumanDecisionStatusDto, HumanDecisionsResponseDto, MemoryProposal,
+    MemoryProposalCreateRequest, MemoryProposalDto, MemoryProposalListResponse,
+    MemoryProposalListResponseDto, MemoryProposalResponse, MemoryProposalResponseDto,
+    MemoryProposalStateDto, MemoryProposalStatusDto, MessageDeliveriesResponseDto,
     MessageDeliveryDto, MessageDeliveryResponseDto, MessageDeliveryStatusDto, RemoteClient,
     RemoteClientMetadata, RemoteError, RemoteWebSocket, SecretEnvBinding, SnapshotResponseDto,
     StartAgentRequest,

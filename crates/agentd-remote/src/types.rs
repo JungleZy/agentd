@@ -274,6 +274,300 @@ impl Default for StartAgentRequest {
 /// Alias retained for code that names the payload after the adapter options.
 pub type AgentLaunchRequest = StartAgentRequest;
 
+/// The lifecycle state of a memory proposal.
+///
+/// Hosts may add states in a later protocol revision.  Keeping an explicit
+/// unknown variant lets an older client deserialize such a response without
+/// exposing the wire value through diagnostics.
+#[derive(Clone, PartialEq, Eq)]
+pub enum MemoryProposalStateDto {
+    Suggested,
+    Accepted,
+    Rejected,
+    Superseded,
+    Unknown(String),
+}
+
+impl MemoryProposalStateDto {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Suggested => "suggested",
+            Self::Accepted => "accepted",
+            Self::Rejected => "rejected",
+            Self::Superseded => "superseded",
+            Self::Unknown(value) => value,
+        }
+    }
+}
+
+impl fmt::Debug for MemoryProposalStateDto {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::Suggested => "suggested",
+            Self::Accepted => "accepted",
+            Self::Rejected => "rejected",
+            Self::Superseded => "superseded",
+            Self::Unknown(_) => "unknown",
+        };
+        formatter
+            .debug_tuple("MemoryProposalStateDto")
+            .field(&label)
+            .finish()
+    }
+}
+
+impl fmt::Display for MemoryProposalStateDto {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Suggested => "suggested",
+            Self::Accepted => "accepted",
+            Self::Rejected => "rejected",
+            Self::Superseded => "superseded",
+            Self::Unknown(_) => "unknown",
+        })
+    }
+}
+
+impl Serialize for MemoryProposalStateDto {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for MemoryProposalStateDto {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            "suggested" => Self::Suggested,
+            "accepted" => Self::Accepted,
+            "rejected" => Self::Rejected,
+            "superseded" => Self::Superseded,
+            _ => Self::Unknown(value),
+        })
+    }
+}
+
+/// A memory proposal returned by a Host.
+///
+/// The content is available to callers when requested, but deliberately does
+/// not appear in `Debug` or `Display` output.  This keeps accidental logs from
+/// becoming a second memory store.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryProposalDto {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    #[serde(default)]
+    pub task_id: Option<Uuid>,
+    #[serde(default)]
+    pub run_id: Option<Uuid>,
+    pub bot_id: Uuid,
+    pub summary: String,
+    #[serde(default)]
+    pub content: Option<String>,
+    pub content_hash: String,
+    #[serde(default)]
+    pub source_start: Option<i64>,
+    #[serde(default)]
+    pub source_end: Option<i64>,
+    #[serde(default)]
+    pub source_marker: Option<String>,
+    pub state: MemoryProposalStateDto,
+    pub request_id: Uuid,
+    pub version: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl fmt::Debug for MemoryProposalDto {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MemoryProposalDto")
+            .field("id", &self.id)
+            .field("project_id", &self.project_id)
+            .field("task_id", &self.task_id)
+            .field("run_id", &self.run_id)
+            .field("bot_id", &self.bot_id)
+            .field("state", &self.state)
+            .field("request_id", &self.request_id)
+            .field("version", &self.version)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+impl fmt::Display for MemoryProposalDto {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "memory proposal {} ({}, version {})",
+            self.id, self.state, self.version
+        )
+    }
+}
+
+/// The response returned by create, get, and lifecycle transition endpoints.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryProposalResponseDto {
+    pub protocol: u32,
+    pub operation_id: Uuid,
+    pub request_id: Uuid,
+    pub proposal: MemoryProposalDto,
+    #[serde(default)]
+    pub actor_id: Option<Uuid>,
+}
+
+impl fmt::Debug for MemoryProposalResponseDto {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MemoryProposalResponseDto")
+            .field("protocol", &self.protocol)
+            .field("operation_id", &self.operation_id)
+            .field("request_id", &self.request_id)
+            .field("actor_id", &self.actor_id)
+            .field("proposal", &self.proposal)
+            .finish()
+    }
+}
+
+impl fmt::Display for MemoryProposalResponseDto {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.proposal)
+    }
+}
+
+/// The response returned by the project-scoped list endpoint.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryProposalListResponseDto {
+    pub protocol: u32,
+    pub project_id: Uuid,
+    #[serde(default)]
+    pub proposals: Vec<MemoryProposalDto>,
+}
+
+impl fmt::Debug for MemoryProposalListResponseDto {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MemoryProposalListResponseDto")
+            .field("protocol", &self.protocol)
+            .field("project_id", &self.project_id)
+            .field("proposal_count", &self.proposals.len())
+            .finish()
+    }
+}
+
+impl fmt::Display for MemoryProposalListResponseDto {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "memory proposals for {} ({})",
+            self.project_id,
+            self.proposals.len()
+        )
+    }
+}
+
+/// Optional source metadata accepted by memory proposal creation.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct MemoryProposalCreateRequest {
+    pub protocol: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<Uuid>,
+    pub request_id: Uuid,
+    pub bot_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<Uuid>,
+    pub summary: String,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_start: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_end: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_marker: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor_id: Option<Uuid>,
+}
+
+impl Default for MemoryProposalCreateRequest {
+    fn default() -> Self {
+        Self {
+            protocol: PROTOCOL_VERSION,
+            id: None,
+            request_id: Uuid::nil(),
+            bot_id: Uuid::nil(),
+            task_id: None,
+            run_id: None,
+            summary: String::new(),
+            content: String::new(),
+            source_start: None,
+            source_end: None,
+            source_marker: None,
+            actor_id: None,
+        }
+    }
+}
+
+impl fmt::Debug for MemoryProposalCreateRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MemoryProposalCreateRequest")
+            .field("protocol", &self.protocol)
+            .field("id", &self.id)
+            .field("request_id", &self.request_id)
+            .field("bot_id", &self.bot_id)
+            .field("task_id", &self.task_id)
+            .field("run_id", &self.run_id)
+            .field("actor_id", &self.actor_id)
+            .field("summary_present", &!self.summary.is_empty())
+            .field("content_present", &!self.content.is_empty())
+            .finish()
+    }
+}
+
+impl fmt::Display for MemoryProposalCreateRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "memory proposal request {}", self.request_id)
+    }
+}
+
+/// Wire request shared by accept, reject, and supersede.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct MemoryProposalTransitionRequest {
+    pub(crate) protocol: u32,
+    pub(crate) request_id: Uuid,
+    pub(crate) expected_version: i64,
+    pub(crate) actor_id: Uuid,
+}
+
+impl fmt::Debug for MemoryProposalTransitionRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MemoryProposalTransitionRequest")
+            .field("protocol", &self.protocol)
+            .field("request_id", &self.request_id)
+            .field("expected_version", &self.expected_version)
+            .field("actor_id", &self.actor_id)
+            .finish()
+    }
+}
+
+/// Alias retained for callers that prefer the status terminology used by the
+/// HTTP query parameter.
+pub type MemoryProposalStatusDto = MemoryProposalStateDto;
+pub type MemoryProposal = MemoryProposalDto;
+pub type MemoryProposalResponse = MemoryProposalResponseDto;
+pub type MemoryProposalListResponse = MemoryProposalListResponseDto;
+pub type CreateMemoryProposalRequest = MemoryProposalCreateRequest;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageDeliveryStatusDto {
@@ -379,6 +673,10 @@ pub enum RemoteError {
     ArtifactTooLarge,
     #[error("artifact chunk size must be positive")]
     InvalidChunkSize,
+    #[error("memory proposal version is invalid")]
+    InvalidMemoryProposalVersion,
+    #[error("memory proposal source range is invalid")]
+    InvalidMemoryProposalSourceRange,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
