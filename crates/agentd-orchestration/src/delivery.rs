@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use uuid::Uuid;
 
 /// How a resolved mention may wake a Bot.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum WakePolicy {
     /// Record the delivery, but never wake or create work for it.
@@ -56,6 +56,7 @@ pub fn plan_message_deliveries(
 ) -> Vec<PlannedDelivery> {
     let mut seen = HashSet::new();
     let mut planned = Vec::with_capacity(mentions.len());
+    let mut target_seen = HashSet::new();
     for (ordinal, target) in mentions.iter().cloned().enumerate() {
         let MessageMentionTarget::Resolved(mention) = target.clone() else {
             planned.push(PlannedDelivery {
@@ -70,6 +71,17 @@ pub fn plan_message_deliveries(
             derive_dispatch_request_id(request_id, message_id, mention.bot_id, ordinal);
         let policy = policies.get(ordinal).copied().unwrap_or_default();
         let task_id = task_targets.get(ordinal).copied().flatten();
+        // Repeated mentions of the same Bot/task/policy are displayable but
+        // must not produce a second dispatchable decision.
+        if !target_seen.insert((mention.bot_id, task_id, policy)) {
+            planned.push(PlannedDelivery {
+                ordinal,
+                target,
+                input: None,
+                decision: None,
+            });
+            continue;
+        }
         let context = contexts.get(ordinal).copied().unwrap_or_default();
         let input = DispatchInput::new(
             project_id,

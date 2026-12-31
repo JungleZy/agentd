@@ -295,6 +295,32 @@ fn message_delivery_plan_is_deterministic_and_explicit() {
 }
 
 #[test]
+fn duplicate_same_target_has_only_one_dispatch_decision() {
+    let bot = Uuid::from_u128(303);
+    let mention = |ordinal| {
+        MessageMentionTarget::Resolved(BotMention {
+            bot_id: bot,
+            name: "worker".into(),
+            syntax: "@worker".into(),
+            ordinal,
+        })
+    };
+    let plan = plan_message_deliveries(
+        Uuid::from_u128(300),
+        Uuid::from_u128(301),
+        Uuid::from_u128(302),
+        &[mention(0), mention(1)],
+        &[Some(Uuid::from_u128(304)), Some(Uuid::from_u128(304))],
+        &[WakePolicy::WhenIdle, WakePolicy::WhenIdle],
+        &[],
+    );
+    assert_eq!(plan.len(), 2);
+    assert!(plan[0].decision.as_ref().unwrap().is_dispatchable());
+    assert!(plan[1].decision.is_none());
+    assert_eq!(plan[1].ordinal, 1);
+}
+
+#[test]
 fn project_tool_catalog_marks_high_privilege_tools() {
     let descriptors = project_tool_descriptors();
     for name in ["task.merge", "project.push", "worktree.cleanup"] {
