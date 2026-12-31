@@ -401,7 +401,7 @@ pub(crate) struct CreateArtifactUploadRequest<'a> {
     pub(crate) sha256: Option<&'a str>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct ConnectResponseDto {
     pub protocol: u32,
@@ -420,7 +420,7 @@ pub struct ConnectResponseDto {
 #[serde(default)]
 pub struct HostCapabilityDto { pub host_id: Uuid, pub capabilities: Vec<String> }
 impl Default for ConnectResponseDto { fn default()->Self { Self { protocol: PROTOCOL_VERSION, accepted:false, host_id:Uuid::nil(), last_event_seq:0, oldest_event_seq:None, event_floor:None, capabilities:Vec::new(), capability_details:None, granted_scopes:Vec::new(), event_replay:String::new(), projection_flags:None } } }
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct SnapshotResponseDto {
  pub protocol:u32, pub snapshot_seq:Option<i64>, pub last_event_seq:i64, pub oldest_event_seq:Option<i64>, pub event_floor:Option<i64>, pub projection_flags:Option<Vec<String>>, pub snapshot_required:bool,
