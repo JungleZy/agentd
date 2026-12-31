@@ -198,7 +198,7 @@ async fn request_stop_until(
                         // caller closes handles and publishes terminal state.
                     }
                 }
-                return Ok(());
+                Ok(())
             }
             #[cfg(not(windows))]
             {
@@ -270,7 +270,7 @@ async fn force_kill_process_until(
             // if the taskkill process has not acknowledged it yet.
             let _ = taskkill.start_kill();
         }
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(not(windows))]
