@@ -120,6 +120,25 @@ impl RemoteClient {
         Ok(value)
     }
 
+    pub async fn connect_typed(&self, after: i64) -> Result<ConnectResponseDto, RemoteError> {
+        let value = self.connect(after).await?;
+        let typed: ConnectResponseDto =
+            serde_json::from_value(value).map_err(|_| RemoteError::InvalidResponse)?;
+        if typed.protocol != PROTOCOL_VERSION
+            || typed.last_event_seq < 0
+            || typed.oldest_event_seq.is_some_and(|v| v < 0)
+            || typed.event_floor.is_some_and(|v| v < 0)
+        {
+            return Err(RemoteError::InvalidResponse);
+        }
+        if let (Some(floor), Some(oldest)) = (typed.event_floor, typed.oldest_event_seq) {
+            if floor > oldest {
+                return Err(RemoteError::InvalidResponse);
+            }
+        }
+        Ok(typed)
+    }
+
     pub async fn run_mcp_config(&self, run_id: Uuid) -> Result<Value, RemoteError> {
         let response = self
             .authorized(self.client.get(api_url(
@@ -820,6 +839,36 @@ impl RemoteClient {
             .json::<Value>()
             .await
             .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn snapshot_typed(&self) -> Result<SnapshotResponseDto, RemoteError> {
+        let value = self.snapshot().await?;
+        let typed: SnapshotResponseDto =
+            serde_json::from_value(value).map_err(|_| RemoteError::InvalidResponse)?;
+        if typed.protocol != PROTOCOL_VERSION
+            || typed.last_event_seq < 0
+            || typed.snapshot_seq.is_some_and(|v| v < 0)
+            || typed.oldest_event_seq.is_some_and(|v| v < 0)
+            || typed.event_floor.is_some_and(|v| v < 0)
+        {
+            return Err(RemoteError::InvalidResponse);
+        }
+        if let Some(floor) = typed.event_floor {
+            if floor > typed.last_event_seq {
+                return Err(RemoteError::InvalidResponse);
+            }
+        }
+        if let Some(seq) = typed.snapshot_seq {
+            if seq > typed.last_event_seq {
+                return Err(RemoteError::InvalidResponse);
+            }
+        }
+        if let (Some(floor), Some(oldest)) = (typed.event_floor, typed.oldest_event_seq) {
+            if floor > oldest {
+                return Err(RemoteError::InvalidResponse);
+            }
+        }
+        Ok(typed)
     }
 
     pub async fn command(&self, request: &Value) -> Result<Value, RemoteError> {

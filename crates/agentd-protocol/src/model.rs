@@ -30,6 +30,45 @@ pub struct ConnectResponse {
     pub last_event_seq: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostCapabilityDto {
+    pub host_id: Uuid,
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConnectResponseDto {
+    pub protocol: u32,
+    pub accepted: bool,
+    pub agentd_version: String,
+    pub host_id: Uuid,
+    pub host: Option<Host>,
+    pub capabilities: Vec<String>,
+    pub granted_scopes: Vec<String>,
+    pub event_replay: String,
+    pub last_event_seq: i64,
+    pub capability_details: Option<Vec<HostCapabilityDto>>,
+    pub projection_flags: Option<Vec<String>>,
+}
+impl Default for ConnectResponseDto {
+    fn default() -> Self {
+        Self {
+            protocol: crate::PROTOCOL_VERSION,
+            accepted: false,
+            agentd_version: String::new(),
+            host_id: Uuid::nil(),
+            host: None,
+            capabilities: Vec::new(),
+            granted_scopes: Vec::new(),
+            event_replay: String::new(),
+            last_event_seq: 0,
+            capability_details: None,
+            projection_flags: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentCapabilitiesDto {
     pub kind: AgentKind,
