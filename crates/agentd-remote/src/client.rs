@@ -853,8 +853,15 @@ impl RemoteClient {
         {
             return Err(RemoteError::InvalidResponse);
         }
-        if let (Some(floor), Some(seq)) = (typed.event_floor, Some(typed.last_event_seq)) {
-            let _ = (floor, seq);
+        if let Some(floor) = typed.event_floor {
+            if floor > typed.last_event_seq {
+                return Err(RemoteError::InvalidResponse);
+            }
+        }
+        if let Some(seq) = typed.snapshot_seq {
+            if seq > typed.last_event_seq {
+                return Err(RemoteError::InvalidResponse);
+            }
         }
         if let (Some(floor), Some(oldest)) = (typed.event_floor, typed.oldest_event_seq) {
             if floor > oldest {
