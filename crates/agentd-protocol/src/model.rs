@@ -619,6 +619,9 @@ pub struct SnapshotResponse {
     /// Whether the requested cursor fell outside the replay window.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_required: Option<bool>,
+    /// Stable classification for a cursor that requires rebuilding the snapshot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_reason: Option<String>,
     pub last_event_seq: i64,
     pub unread_counts: BTreeMap<Uuid, usize>,
     /// Names of the projections included in this response. Values are stable

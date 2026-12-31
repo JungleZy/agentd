@@ -475,6 +475,7 @@ pub(crate) fn build_snapshot(
     let oldest_event_seq = event_page.oldest_event_seq;
     let event_ceiling = event_page.last_event_seq;
     let snapshot_required = event_page.snapshot_required;
+    let snapshot_reason = event_page.snapshot_reason.clone();
     let events = event_page.events;
     Ok(SnapshotResponse {
         protocol: PROTOCOL_VERSION,
@@ -487,13 +488,15 @@ pub(crate) fn build_snapshot(
         dependencies,
         runs,
         worktrees,
-        messages,
-        artifacts,
+        // Keep snapshot payloads bounded. Full history is available through paging APIs.
+        messages: messages.into_iter().take(100).collect(),
+        artifacts: artifacts.into_iter().take(100).collect(),
         events,
         event_floor: Some(event_floor),
         oldest_event_seq: Some(oldest_event_seq),
         event_ceiling: Some(event_ceiling),
         snapshot_required: Some(snapshot_required),
+        snapshot_reason,
         last_event_seq: event_ceiling,
         unread_counts,
         projection_flags: Some(

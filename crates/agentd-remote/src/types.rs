@@ -985,6 +985,7 @@ pub struct SnapshotResponseDto {
     pub event_ceiling: Option<i64>,
     pub projection_flags: Option<Vec<String>>,
     pub snapshot_required: bool,
+    pub snapshot_reason: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -1000,6 +1001,7 @@ impl fmt::Debug for SnapshotResponseDto {
             .field("event_ceiling", &self.event_ceiling)
             .field("projection_flags", &self.projection_flags)
             .field("snapshot_required", &self.snapshot_required)
+            .field("snapshot_reason", &self.snapshot_reason)
             .field("extra_field_count", &self.extra.len())
             .finish()
     }
@@ -1017,6 +1019,7 @@ impl Default for SnapshotResponseDto {
             event_ceiling: None,
             projection_flags: None,
             snapshot_required: false,
+            snapshot_reason: None,
             extra: Map::new(),
         }
     }

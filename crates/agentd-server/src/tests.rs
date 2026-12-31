@@ -2205,6 +2205,18 @@ async fn local_crud_requires_auth_and_snapshot_contains_records() {
     assert_eq!(snapshot["tasks"].as_array().map(Vec::len), Some(1));
     assert_eq!(snapshot["runs"].as_array().map(Vec::len), Some(1));
     assert_eq!(snapshot["messages"].as_array().map(Vec::len), Some(1));
+    assert!(snapshot["messages"].as_array().unwrap().len() <= 100);
+    assert!(snapshot["artifacts"].as_array().unwrap().len() <= 100);
+    assert!(snapshot["projection_flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|flag| flag == "messages"));
+    assert!(snapshot["projection_flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|flag| flag == "artifacts"));
     assert!(snapshot["bots"][0].get("system_prompt").is_none());
 }
 
