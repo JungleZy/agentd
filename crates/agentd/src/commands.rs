@@ -1,7 +1,8 @@
 use crate::{
     cli::{
-        ConfigCommand, HostsCommand, McpConfigFormat, McpRole, MergePolicyArg, OutboxStatusArg,
-        PairCommand, RemoteCommand, SecretsCommand,
+        ConfigCommand, DecisionStatusArg, DeliveryStatusArg, HostsCommand, McpConfigFormat,
+        McpRole, MergePolicyArg, OutboxStatusArg, PairCommand, RemoteCommand,
+        RemoteDecisionCommand, RemoteDeliveryCommand, SecretsCommand,
     },
     config_sync::{self, SyncSummary},
     doctor,
@@ -1870,6 +1871,805 @@ pub async fn run_remote_outbox(
     Ok(())
 }
 
+fn require_lifecycle_protocol(response: &serde_json::Value, operation: &str) -> Result<()> {
+    if response.get("protocol").and_then(serde_json::Value::as_u64)
+        != Some(REMOTE_PROTOCOL_VERSION as u64)
+    {
+        return Err(anyhow!("remote {operation} response was invalid"));
+    }
+    Ok(())
+}
+
+fn sanitize_uuid_field(
+    object: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+    operation: &str,
+) -> Result<serde_json::Value> {
+    let value = object
+        .get(field)
+        .ok_or_else(|| anyhow!("remote {operation} response was invalid"))?;
+    let string = value
+        .as_str()
+        .ok_or_else(|| anyhow!("remote {operation} response was invalid"))?;
+    uuid::Uuid::parse_str(string)
+        .map_err(|_| anyhow!("remote {operation} response was invalid"))?;
+    Ok(serde_json::Value::String(string.to_string()))
+}
+
+fn sanitize_optional_uuid_field(
+    object: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+    operation: &str,
+) -> Result<serde_json::Value> {
+    let value = object
+        .get(field)
+        .ok_or_else(|| anyhow!("remote {operation} response was invalid"))?;
+    if value.is_null() {
+        return Ok(serde_json::Value::Null);
+    }
+    let string = value
+        .as_str()
+        .ok_or_else(|| anyhow!("remote {operation} response was invalid"))?;
+    uuid::Uuid::parse_str(string)
+        .map_err(|_| anyhow!("remote {operation} response was invalid"))?;
+    Ok(serde_json::Value::String(string.to_string()))
+}
+
+fn sanitize_string_field(
+    object: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+    operation: &str,
+) -> Result<serde_json::Value> {
+    let value = object
+        .get(field)
+        .ok_or_else(|| anyhow!("remote {operation} response was invalid"))?;
+    if !value.is_string() {
+        return Err(anyhow!("remote {operation} response was invalid"));
+    }
+    Ok(value.clone())
+}
+
+fn sanitize_i64_field(
+    object: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+    operation: &str,
+) -> Result<serde_json::Value> {
+    let value = object
+        .get(field)
+        .ok_or_else(|| anyhow!("remote {operation} response was invalid"))?;
+    if value.as_i64().is_none() {
+        return Err(anyhow!("remote {operation} response was invalid"));
+    }
+    Ok(value.clone())
+}
+
+fn sanitized_delivery(
+    value: &serde_json::Value,
+    expected_project_id: Option<uuid::Uuid>,
+    expected_delivery_id: Option<uuid::Uuid>,
+) -> Result<serde_json::Value> {
+    let operation = "delivery";
+    let object = value
+        .as_object()
+        .ok_or_else(|| anyhow!("remote {operation} response was invalid"))?;
+    let id = sanitize_uuid_field(object, "id", operation)?;
+    if expected_delivery_id
+        .is_some_and(|expected| id.as_str() != Some(expected.to_string().as_str()))
+    {
+        return Err(anyhow!("remote {operation} response was invalid"));
+    }
+    let project_id = sanitize_uuid_field(object, "project_id", operation)?;
+    if expected_project_id
+        .is_some_and(|expected| project_id.as_str() != Some(expected.to_string().as_str()))
+    {
+        return Err(anyhow!("remote {operation} response was invalid"));
+    }
+    let status = sanitize_string_field(object, "status", operation)?;
+    if !matches!(
+        status.as_str(),
+        Some("pending" | "accepted" | "ignored" | "running" | "done" | "failed")
+    ) {
+        return Err(anyhow!("remote {operation} response was invalid"));
+    }
+    let mut output = serde_json::Map::new();
+    output.insert("id".to_string(), id);
+    output.insert("project_id".to_string(), project_id);
+    output.insert(
+        "message_id".to_string(),
+        sanitize_uuid_field(object, "message_id", operation)?,
+    );
+    output.insert(
+        "bot_id".to_string(),
+        sanitize_optional_uuid_field(object, "bot_id", operation)?,
+    );
+    output.insert(
+        "task_id".to_string(),
+        sanitize_optional_uuid_field(object, "task_id", operation)?,
+    );
+    output.insert(
+        "run_id".to_string(),
+        sanitize_optional_uuid_field(object, "run_id", operation)?,
+    );
+    output.insert("status".to_string(), status);
+    output.insert(
+        "attempt".to_string(),
+        sanitize_i64_field(object, "attempt", operation)?,
+    );
+    output.insert(
+        "request_id".to_string(),
+        sanitize_uuid_field(object, "request_id", operation)?,
+    );
+    output.insert(
+        "version".to_string(),
+        sanitize_i64_field(object, "version", operation)?,
+    );
+    output.insert(
+        "created_at".to_string(),
+        sanitize_string_field(object, "created_at", operation)?,
+    );
+    output.insert(
+        "updated_at".to_string(),
+        sanitize_string_field(object, "updated_at", operation)?,
+    );
+    Ok(serde_json::Value::Object(output))
+}
+
+fn sanitized_delivery_response(
+    response: serde_json::Value,
+    expected_project_id: Option<uuid::Uuid>,
+    expected_delivery_id: Option<uuid::Uuid>,
+) -> Result<serde_json::Value> {
+    require_lifecycle_protocol(&response, "delivery")?;
+    let delivery = response
+        .get("delivery")
+        .ok_or_else(|| anyhow!("remote delivery response was invalid"))?;
+    Ok(serde_json::json!({
+        "protocol": REMOTE_PROTOCOL_VERSION,
+        "delivery": sanitized_delivery(delivery, expected_project_id, expected_delivery_id)?,
+    }))
+}
+
+fn sanitized_delivery_list_response(
+    response: serde_json::Value,
+    project_id: uuid::Uuid,
+) -> Result<serde_json::Value> {
+    require_lifecycle_protocol(&response, "delivery list")?;
+    let returned_project_id = response
+        .get("project_id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow!("remote delivery list response was invalid"))?;
+    if returned_project_id != project_id.to_string() {
+        return Err(anyhow!("remote delivery list response was invalid"));
+    }
+    let deliveries = response
+        .get("deliveries")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow!("remote delivery list response was invalid"))?
+        .iter()
+        .map(|delivery| sanitized_delivery(delivery, Some(project_id), None))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(serde_json::json!({
+        "protocol": REMOTE_PROTOCOL_VERSION,
+        "project_id": project_id,
+        "deliveries": deliveries,
+    }))
+}
+
+fn print_delivery(delivery: &serde_json::Value) -> Result<()> {
+    println!("delivery_id: {}", delivery["id"]);
+    println!("project_id: {}", delivery["project_id"]);
+    println!("status: {}", delivery["status"]);
+    println!("attempt: {}", delivery["attempt"]);
+    println!("version: {}", delivery["version"]);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn remote_delivery_list_output(
+    alias: &str,
+    project_id: uuid::Uuid,
+    message_id: Option<uuid::Uuid>,
+    task_id: Option<uuid::Uuid>,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    let client = remote_client_for_alias(alias, config_dir, data_dir, false)?;
+    let response = client
+        .list_message_deliveries(project_id, message_id, task_id)
+        .await
+        .map_err(|_| anyhow!("remote delivery list request failed"))?;
+    sanitized_delivery_list_response(response, project_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn remote_delivery_create_output(
+    alias: &str,
+    project_id: uuid::Uuid,
+    message_id: uuid::Uuid,
+    bot_id: Option<uuid::Uuid>,
+    task_id: Option<uuid::Uuid>,
+    request_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    let client = remote_client_for_alias(alias, config_dir, data_dir, false)?;
+    let response = client
+        .create_message_delivery(project_id, message_id, bot_id, task_id, request_id)
+        .await
+        .map_err(|_| anyhow!("remote delivery create request failed"))?;
+    sanitized_delivery_response(response, Some(project_id), None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn remote_delivery_transition_output(
+    alias: &str,
+    delivery_id: uuid::Uuid,
+    status: DeliveryStatusArg,
+    run_id: Option<uuid::Uuid>,
+    expected_version: i64,
+    request_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    let client = remote_client_for_alias(alias, config_dir, data_dir, false)?;
+    let response = client
+        .transition_message_delivery(
+            delivery_id,
+            status.as_str(),
+            run_id,
+            expected_version,
+            request_id,
+        )
+        .await
+        .map_err(|_| anyhow!("remote delivery transition request failed"))?;
+    sanitized_delivery_response(response, None, Some(delivery_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn remote_delivery_bind_run_output(
+    alias: &str,
+    delivery_id: uuid::Uuid,
+    run_id: uuid::Uuid,
+    expected_version: i64,
+    request_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    let client = remote_client_for_alias(alias, config_dir, data_dir, false)?;
+    let response = client
+        .bind_delivery_run(delivery_id, run_id, expected_version, request_id)
+        .await
+        .map_err(|_| anyhow!("remote delivery bind-run request failed"))?;
+    sanitized_delivery_response(response, None, Some(delivery_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn remote_delivery_attempt_output(
+    alias: &str,
+    delivery_id: uuid::Uuid,
+    expected_version: i64,
+    request_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    let client = remote_client_for_alias(alias, config_dir, data_dir, false)?;
+    let response = client
+        .increment_delivery_attempt(delivery_id, expected_version, request_id)
+        .await
+        .map_err(|_| anyhow!("remote delivery attempt request failed"))?;
+    sanitized_delivery_response(response, None, Some(delivery_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_remote_delivery_list(
+    alias: String,
+    project_id: uuid::Uuid,
+    message_id: Option<uuid::Uuid>,
+    task_id: Option<uuid::Uuid>,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output = remote_delivery_list_output(
+        &alias, project_id, message_id, task_id, config_dir, data_dir,
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        let deliveries = output["deliveries"]
+            .as_array()
+            .ok_or_else(|| anyhow!("remote delivery list response was invalid"))?;
+        println!("project_id: {project_id}");
+        println!("deliveries: {}", deliveries.len());
+        for delivery in deliveries {
+            print_delivery(delivery)?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_remote_delivery_create(
+    alias: String,
+    project_id: uuid::Uuid,
+    message_id: uuid::Uuid,
+    bot_id: Option<uuid::Uuid>,
+    task_id: Option<uuid::Uuid>,
+    request_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output = remote_delivery_create_output(
+        &alias, project_id, message_id, bot_id, task_id, request_id, config_dir, data_dir,
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        print_delivery(&output["delivery"])?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_remote_delivery_transition(
+    alias: String,
+    delivery_id: uuid::Uuid,
+    status: DeliveryStatusArg,
+    run_id: Option<uuid::Uuid>,
+    expected_version: i64,
+    request_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output = remote_delivery_transition_output(
+        &alias,
+        delivery_id,
+        status,
+        run_id,
+        expected_version,
+        request_id,
+        config_dir,
+        data_dir,
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        print_delivery(&output["delivery"])?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_remote_delivery_bind_run(
+    alias: String,
+    delivery_id: uuid::Uuid,
+    run_id: uuid::Uuid,
+    expected_version: i64,
+    request_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output = remote_delivery_bind_run_output(
+        &alias,
+        delivery_id,
+        run_id,
+        expected_version,
+        request_id,
+        config_dir,
+        data_dir,
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        print_delivery(&output["delivery"])?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_remote_delivery_attempt(
+    alias: String,
+    delivery_id: uuid::Uuid,
+    expected_version: i64,
+    request_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output = remote_delivery_attempt_output(
+        &alias,
+        delivery_id,
+        expected_version,
+        request_id,
+        config_dir,
+        data_dir,
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        print_delivery(&output["delivery"])?;
+    }
+    Ok(())
+}
+
+fn sanitized_decision(
+    value: &serde_json::Value,
+    expected_project_id: Option<uuid::Uuid>,
+    expected_decision_id: Option<uuid::Uuid>,
+) -> Result<serde_json::Value> {
+    let operation = "decision";
+    let object = value
+        .as_object()
+        .ok_or_else(|| anyhow!("remote {operation} response was invalid"))?;
+    let id = sanitize_uuid_field(object, "id", operation)?;
+    if expected_decision_id
+        .is_some_and(|expected| id.as_str() != Some(expected.to_string().as_str()))
+    {
+        return Err(anyhow!("remote {operation} response was invalid"));
+    }
+    let project_id = sanitize_uuid_field(object, "project_id", operation)?;
+    if expected_project_id
+        .is_some_and(|expected| project_id.as_str() != Some(expected.to_string().as_str()))
+    {
+        return Err(anyhow!("remote {operation} response was invalid"));
+    }
+    let status = sanitize_string_field(object, "status", operation)?;
+    if !matches!(
+        status.as_str(),
+        Some("pending" | "answered" | "expired" | "cancelled")
+    ) {
+        return Err(anyhow!("remote {operation} response was invalid"));
+    }
+    let mut output = serde_json::Map::new();
+    output.insert("id".to_string(), id);
+    output.insert("project_id".to_string(), project_id);
+    output.insert("status".to_string(), status);
+    output.insert(
+        "request_id".to_string(),
+        sanitize_uuid_field(object, "request_id", operation)?,
+    );
+    output.insert(
+        "version".to_string(),
+        sanitize_i64_field(object, "version", operation)?,
+    );
+    output.insert(
+        "created_at".to_string(),
+        sanitize_string_field(object, "created_at", operation)?,
+    );
+    output.insert(
+        "updated_at".to_string(),
+        sanitize_string_field(object, "updated_at", operation)?,
+    );
+    Ok(serde_json::Value::Object(output))
+}
+
+fn sanitized_decision_response(
+    response: serde_json::Value,
+    expected_project_id: Option<uuid::Uuid>,
+    expected_decision_id: Option<uuid::Uuid>,
+) -> Result<serde_json::Value> {
+    require_lifecycle_protocol(&response, "decision")?;
+    let decision = response
+        .get("decision")
+        .ok_or_else(|| anyhow!("remote decision response was invalid"))?;
+    Ok(serde_json::json!({
+        "protocol": REMOTE_PROTOCOL_VERSION,
+        "decision": sanitized_decision(decision, expected_project_id, expected_decision_id)?,
+    }))
+}
+
+fn sanitized_decision_list_response(
+    response: serde_json::Value,
+    project_id: uuid::Uuid,
+) -> Result<serde_json::Value> {
+    require_lifecycle_protocol(&response, "decision list")?;
+    let returned_project_id = response
+        .get("project_id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow!("remote decision list response was invalid"))?;
+    if returned_project_id != project_id.to_string() {
+        return Err(anyhow!("remote decision list response was invalid"));
+    }
+    let decisions = response
+        .get("decisions")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow!("remote decision list response was invalid"))?
+        .iter()
+        .map(|decision| sanitized_decision(decision, Some(project_id), None))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(serde_json::json!({
+        "protocol": REMOTE_PROTOCOL_VERSION,
+        "project_id": project_id,
+        "decisions": decisions,
+    }))
+}
+
+fn print_decision(decision: &serde_json::Value) -> Result<()> {
+    println!("decision_id: {}", decision["id"]);
+    println!("project_id: {}", decision["project_id"]);
+    println!("status: {}", decision["status"]);
+    println!("version: {}", decision["version"]);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn remote_decision_list_output(
+    alias: &str,
+    project_id: uuid::Uuid,
+    task_id: Option<uuid::Uuid>,
+    bot_id: Option<uuid::Uuid>,
+    status: Option<DecisionStatusArg>,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    let client = remote_client_for_alias(alias, config_dir, data_dir, false)?;
+    let response = client
+        .list_human_decisions(
+            project_id,
+            task_id,
+            bot_id,
+            status.map(DecisionStatusArg::as_str),
+        )
+        .await
+        .map_err(|_| anyhow!("remote decision list request failed"))?;
+    sanitized_decision_list_response(response, project_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn remote_decision_create_output(
+    alias: &str,
+    project_id: uuid::Uuid,
+    question: String,
+    options: Vec<String>,
+    default_option: Option<String>,
+    request_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    if question.trim().is_empty() {
+        return Err(anyhow!("decision question is required"));
+    }
+    if options.is_empty() || options.iter().any(|option| option.trim().is_empty()) {
+        return Err(anyhow!("decision options are required"));
+    }
+    if default_option
+        .as_deref()
+        .is_some_and(|default| !options.iter().any(|option| option == default))
+    {
+        return Err(anyhow!(
+            "decision default option must be one of the options"
+        ));
+    }
+    let client = remote_client_for_alias(alias, config_dir, data_dir, false)?;
+    let response = client
+        .create_human_decision(
+            project_id,
+            &question,
+            &options,
+            default_option.as_deref(),
+            request_id,
+        )
+        .await
+        .map_err(|_| anyhow!("remote decision create request failed"))?;
+    sanitized_decision_response(response, Some(project_id), None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn remote_decision_answer_output(
+    alias: &str,
+    decision_id: uuid::Uuid,
+    answer: String,
+    expected_version: i64,
+    actor_id: uuid::Uuid,
+    request_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    if answer.trim().is_empty() {
+        return Err(anyhow!("decision answer is required"));
+    }
+    let client = remote_client_for_alias(alias, config_dir, data_dir, false)?;
+    let response = client
+        .answer_human_decision(decision_id, &answer, expected_version, actor_id, request_id)
+        .await
+        .map_err(|_| anyhow!("remote decision answer request failed"))?;
+    sanitized_decision_response(response, None, Some(decision_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn remote_decision_cancel_output(
+    alias: &str,
+    decision_id: uuid::Uuid,
+    expected_version: i64,
+    actor_id: uuid::Uuid,
+    request_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    let client = remote_client_for_alias(alias, config_dir, data_dir, false)?;
+    let response = client
+        .cancel_human_decision(decision_id, expected_version, actor_id, request_id)
+        .await
+        .map_err(|_| anyhow!("remote decision cancel request failed"))?;
+    sanitized_decision_response(response, None, Some(decision_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn remote_decision_expire_output(
+    alias: &str,
+    decision_id: uuid::Uuid,
+    expected_version: i64,
+    actor_id: uuid::Uuid,
+    request_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value> {
+    let client = remote_client_for_alias(alias, config_dir, data_dir, false)?;
+    let response = client
+        .expire_human_decision(decision_id, expected_version, actor_id, request_id)
+        .await
+        .map_err(|_| anyhow!("remote decision expire request failed"))?;
+    sanitized_decision_response(response, None, Some(decision_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_remote_decision_list(
+    alias: String,
+    project_id: uuid::Uuid,
+    task_id: Option<uuid::Uuid>,
+    bot_id: Option<uuid::Uuid>,
+    status: Option<DecisionStatusArg>,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output = remote_decision_list_output(
+        &alias, project_id, task_id, bot_id, status, config_dir, data_dir,
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        let decisions = output["decisions"]
+            .as_array()
+            .ok_or_else(|| anyhow!("remote decision list response was invalid"))?;
+        println!("project_id: {project_id}");
+        println!("decisions: {}", decisions.len());
+        for decision in decisions {
+            print_decision(decision)?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_remote_decision_create(
+    alias: String,
+    project_id: uuid::Uuid,
+    question: String,
+    options: Vec<String>,
+    default_option: Option<String>,
+    request_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output = remote_decision_create_output(
+        &alias,
+        project_id,
+        question,
+        options,
+        default_option,
+        request_id,
+        config_dir,
+        data_dir,
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        print_decision(&output["decision"])?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_remote_decision_answer(
+    alias: String,
+    decision_id: uuid::Uuid,
+    answer: String,
+    expected_version: i64,
+    actor_id: uuid::Uuid,
+    request_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output = remote_decision_answer_output(
+        &alias,
+        decision_id,
+        answer,
+        expected_version,
+        actor_id,
+        request_id,
+        config_dir,
+        data_dir,
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        print_decision(&output["decision"])?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_remote_decision_cancel(
+    alias: String,
+    decision_id: uuid::Uuid,
+    expected_version: i64,
+    actor_id: uuid::Uuid,
+    request_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output = remote_decision_cancel_output(
+        &alias,
+        decision_id,
+        expected_version,
+        actor_id,
+        request_id,
+        config_dir,
+        data_dir,
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        print_decision(&output["decision"])?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_remote_decision_expire(
+    alias: String,
+    decision_id: uuid::Uuid,
+    expected_version: i64,
+    actor_id: uuid::Uuid,
+    request_id: uuid::Uuid,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output = remote_decision_expire_output(
+        &alias,
+        decision_id,
+        expected_version,
+        actor_id,
+        request_id,
+        config_dir,
+        data_dir,
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        print_decision(&output["decision"])?;
+    }
+    Ok(())
+}
+
 fn format_json_list(value: &serde_json::Value) -> String {
     value
         .as_array()
@@ -2245,6 +3045,214 @@ pub async fn dispatch(command: crate::cli::Command) -> Result<()> {
                 data_dir,
                 json,
             } => run_remote_outbox(host_alias, status, limit, config_dir, data_dir, json).await,
+            RemoteCommand::Delivery { command } => match command {
+                RemoteDeliveryCommand::List {
+                    host_alias,
+                    project_id,
+                    message_id,
+                    task_id,
+                    config_dir,
+                    data_dir,
+                    json,
+                } => {
+                    run_remote_delivery_list(
+                        host_alias, project_id, message_id, task_id, config_dir, data_dir, json,
+                    )
+                    .await
+                }
+                RemoteDeliveryCommand::Create {
+                    host_alias,
+                    project_id,
+                    message_id,
+                    bot_id,
+                    task_id,
+                    request_id,
+                    config_dir,
+                    data_dir,
+                    json,
+                } => {
+                    run_remote_delivery_create(
+                        host_alias, project_id, message_id, bot_id, task_id, request_id,
+                        config_dir, data_dir, json,
+                    )
+                    .await
+                }
+                RemoteDeliveryCommand::Transition {
+                    host_alias,
+                    delivery_id,
+                    status,
+                    run_id,
+                    expected_version,
+                    request_id,
+                    config_dir,
+                    data_dir,
+                    json,
+                } => {
+                    run_remote_delivery_transition(
+                        host_alias,
+                        delivery_id,
+                        status,
+                        run_id,
+                        expected_version,
+                        request_id,
+                        config_dir,
+                        data_dir,
+                        json,
+                    )
+                    .await
+                }
+                RemoteDeliveryCommand::BindRun {
+                    host_alias,
+                    delivery_id,
+                    run_id,
+                    expected_version,
+                    request_id,
+                    config_dir,
+                    data_dir,
+                    json,
+                } => {
+                    run_remote_delivery_bind_run(
+                        host_alias,
+                        delivery_id,
+                        run_id,
+                        expected_version,
+                        request_id,
+                        config_dir,
+                        data_dir,
+                        json,
+                    )
+                    .await
+                }
+                RemoteDeliveryCommand::Attempt {
+                    host_alias,
+                    delivery_id,
+                    expected_version,
+                    request_id,
+                    config_dir,
+                    data_dir,
+                    json,
+                } => {
+                    run_remote_delivery_attempt(
+                        host_alias,
+                        delivery_id,
+                        expected_version,
+                        request_id,
+                        config_dir,
+                        data_dir,
+                        json,
+                    )
+                    .await
+                }
+            },
+            RemoteCommand::Decision { command } => match command {
+                RemoteDecisionCommand::List {
+                    host_alias,
+                    project_id,
+                    task_id,
+                    bot_id,
+                    status,
+                    config_dir,
+                    data_dir,
+                    json,
+                } => {
+                    run_remote_decision_list(
+                        host_alias, project_id, task_id, bot_id, status, config_dir, data_dir, json,
+                    )
+                    .await
+                }
+                RemoteDecisionCommand::Create {
+                    host_alias,
+                    project_id,
+                    question,
+                    options,
+                    default_option,
+                    request_id,
+                    config_dir,
+                    data_dir,
+                    json,
+                } => {
+                    run_remote_decision_create(
+                        host_alias,
+                        project_id,
+                        question,
+                        options,
+                        default_option,
+                        request_id,
+                        config_dir,
+                        data_dir,
+                        json,
+                    )
+                    .await
+                }
+                RemoteDecisionCommand::Answer {
+                    host_alias,
+                    decision_id,
+                    answer,
+                    actor_id,
+                    expected_version,
+                    request_id,
+                    config_dir,
+                    data_dir,
+                    json,
+                } => {
+                    run_remote_decision_answer(
+                        host_alias,
+                        decision_id,
+                        answer,
+                        expected_version,
+                        actor_id,
+                        request_id,
+                        config_dir,
+                        data_dir,
+                        json,
+                    )
+                    .await
+                }
+                RemoteDecisionCommand::Cancel {
+                    host_alias,
+                    decision_id,
+                    actor_id,
+                    expected_version,
+                    request_id,
+                    config_dir,
+                    data_dir,
+                    json,
+                } => {
+                    run_remote_decision_cancel(
+                        host_alias,
+                        decision_id,
+                        expected_version,
+                        actor_id,
+                        request_id,
+                        config_dir,
+                        data_dir,
+                        json,
+                    )
+                    .await
+                }
+                RemoteDecisionCommand::Expire {
+                    host_alias,
+                    decision_id,
+                    actor_id,
+                    expected_version,
+                    request_id,
+                    config_dir,
+                    data_dir,
+                    json,
+                } => {
+                    run_remote_decision_expire(
+                        host_alias,
+                        decision_id,
+                        expected_version,
+                        actor_id,
+                        request_id,
+                        config_dir,
+                        data_dir,
+                        json,
+                    )
+                    .await
+                }
+            },
         },
     }
 }

@@ -484,6 +484,258 @@ pub(crate) enum RemoteCommand {
         #[arg(long)]
         json: bool,
     },
+    Delivery {
+        #[command(subcommand)]
+        command: RemoteDeliveryCommand,
+    },
+    Decision {
+        #[command(subcommand)]
+        command: RemoteDecisionCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum RemoteDeliveryCommand {
+    List {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        project_id: Uuid,
+        #[arg(long)]
+        message_id: Option<Uuid>,
+        #[arg(long)]
+        task_id: Option<Uuid>,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Create {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        project_id: Uuid,
+        #[arg(long)]
+        message_id: Uuid,
+        #[arg(long)]
+        bot_id: Option<Uuid>,
+        #[arg(long)]
+        task_id: Option<Uuid>,
+        /// Caller-supplied idempotency key.
+        #[arg(long, required = true)]
+        request_id: Uuid,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Transition {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        delivery_id: Uuid,
+        #[arg(long, value_enum)]
+        status: DeliveryStatusArg,
+        #[arg(long)]
+        run_id: Option<Uuid>,
+        #[arg(long, required = true)]
+        expected_version: i64,
+        /// Caller-supplied idempotency key.
+        #[arg(long, required = true)]
+        request_id: Uuid,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    BindRun {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        delivery_id: Uuid,
+        #[arg(long)]
+        run_id: Uuid,
+        #[arg(long, required = true)]
+        expected_version: i64,
+        /// Caller-supplied idempotency key.
+        #[arg(long, required = true)]
+        request_id: Uuid,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Attempt {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        delivery_id: Uuid,
+        #[arg(long, required = true)]
+        expected_version: i64,
+        /// Caller-supplied idempotency key.
+        #[arg(long, required = true)]
+        request_id: Uuid,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum DeliveryStatusArg {
+    Pending,
+    Accepted,
+    Ignored,
+    Running,
+    Done,
+    Failed,
+}
+
+impl DeliveryStatusArg {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Accepted => "accepted",
+            Self::Ignored => "ignored",
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum RemoteDecisionCommand {
+    List {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        project_id: Uuid,
+        #[arg(long)]
+        task_id: Option<Uuid>,
+        #[arg(long)]
+        bot_id: Option<Uuid>,
+        #[arg(long, value_enum)]
+        status: Option<DecisionStatusArg>,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Create {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        project_id: Uuid,
+        /// The decision text is sent to the Host but omitted from CLI output.
+        #[arg(long, required = true)]
+        question: String,
+        /// One or more allowed answers. Repeat the flag or provide several values.
+        #[arg(long = "option", alias = "options", num_args = 1.., required = true)]
+        options: Vec<String>,
+        #[arg(long)]
+        default_option: Option<String>,
+        /// Caller-supplied idempotency key.
+        #[arg(long, required = true)]
+        request_id: Uuid,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Answer {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        decision_id: Uuid,
+        #[arg(long, required = true)]
+        answer: String,
+        #[arg(long, required = true)]
+        actor_id: Uuid,
+        #[arg(long, required = true)]
+        expected_version: i64,
+        /// Caller-supplied idempotency key.
+        #[arg(long, required = true)]
+        request_id: Uuid,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Cancel {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        decision_id: Uuid,
+        #[arg(long, required = true)]
+        actor_id: Uuid,
+        #[arg(long, required = true)]
+        expected_version: i64,
+        /// Caller-supplied idempotency key.
+        #[arg(long, required = true)]
+        request_id: Uuid,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Expire {
+        /// Alias of a host in hosts.toml.
+        host_alias: String,
+        #[arg(long)]
+        decision_id: Uuid,
+        #[arg(long, required = true)]
+        actor_id: Uuid,
+        #[arg(long, required = true)]
+        expected_version: i64,
+        /// Caller-supplied idempotency key.
+        #[arg(long, required = true)]
+        request_id: Uuid,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum DecisionStatusArg {
+    Pending,
+    Answered,
+    Expired,
+    Cancelled,
+}
+
+impl DecisionStatusArg {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Answered => "answered",
+            Self::Expired => "expired",
+            Self::Cancelled => "cancelled",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

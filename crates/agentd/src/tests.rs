@@ -1,8 +1,15 @@
 use super::{
-    cli::{Cli, McpConfigFormat, McpRole, MergePolicyArg, OutboxStatusArg},
+    cli::{
+        Cli, DecisionStatusArg, DeliveryStatusArg, McpConfigFormat, McpRole, MergePolicyArg,
+        OutboxStatusArg,
+    },
     commands::{
         mcp_config_output, pair_create_output, pair_exchange_output, remote_bot_memory_output,
-        remote_bot_soul_output, remote_connect_output, remote_mcp_config_output,
+        remote_bot_soul_output, remote_connect_output, remote_decision_answer_output,
+        remote_decision_cancel_output, remote_decision_create_output,
+        remote_decision_expire_output, remote_decision_list_output, remote_delivery_attempt_output,
+        remote_delivery_bind_run_output, remote_delivery_create_output,
+        remote_delivery_list_output, remote_delivery_transition_output, remote_mcp_config_output,
         remote_outbox_output, remote_probe_output, remote_project_policy_output,
         remote_projects_output, remote_schedule_output, remote_schedule_provision_output,
         remote_task_policy_output, remote_task_retry_output, remote_worktree_diff_output,
@@ -506,6 +513,161 @@ fn cli_parses_commands() {
         "--json"
     ])
     .is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "remote",
+        "delivery",
+        "list",
+        "build-host",
+        "--project-id",
+        "00000000-0000-0000-0000-000000000001",
+        "--message-id",
+        "00000000-0000-0000-0000-000000000002",
+        "--task-id",
+        "00000000-0000-0000-0000-000000000003",
+        "--json"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "remote",
+        "delivery",
+        "create",
+        "build-host",
+        "--project-id",
+        "00000000-0000-0000-0000-000000000001",
+        "--message-id",
+        "00000000-0000-0000-0000-000000000002",
+        "--request-id",
+        "00000000-0000-0000-0000-000000000004"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "remote",
+        "delivery",
+        "transition",
+        "build-host",
+        "--delivery-id",
+        "00000000-0000-0000-0000-000000000005",
+        "--status",
+        "accepted",
+        "--expected-version",
+        "1",
+        "--request-id",
+        "00000000-0000-0000-0000-000000000006"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "remote",
+        "delivery",
+        "bind-run",
+        "build-host",
+        "--delivery-id",
+        "00000000-0000-0000-0000-000000000005",
+        "--run-id",
+        "00000000-0000-0000-0000-000000000007",
+        "--expected-version",
+        "1",
+        "--request-id",
+        "00000000-0000-0000-0000-000000000008"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "remote",
+        "delivery",
+        "attempt",
+        "build-host",
+        "--delivery-id",
+        "00000000-0000-0000-0000-000000000005",
+        "--expected-version",
+        "1",
+        "--request-id",
+        "00000000-0000-0000-0000-000000000009"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "remote",
+        "decision",
+        "list",
+        "build-host",
+        "--project-id",
+        "00000000-0000-0000-0000-000000000001",
+        "--status",
+        "pending",
+        "--json"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "remote",
+        "decision",
+        "create",
+        "build-host",
+        "--project-id",
+        "00000000-0000-0000-0000-000000000001",
+        "--question",
+        "choose",
+        "--option",
+        "yes",
+        "no",
+        "--default-option",
+        "yes",
+        "--request-id",
+        "00000000-0000-0000-0000-000000000010"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "remote",
+        "decision",
+        "answer",
+        "build-host",
+        "--decision-id",
+        "00000000-0000-0000-0000-000000000011",
+        "--answer",
+        "yes",
+        "--actor-id",
+        "00000000-0000-0000-0000-000000000012",
+        "--expected-version",
+        "1",
+        "--request-id",
+        "00000000-0000-0000-0000-000000000013"
+    ])
+    .is_ok());
+    for transition in ["cancel", "expire"] {
+        assert!(Cli::try_parse_from([
+            "agentd",
+            "remote",
+            "decision",
+            transition,
+            "build-host",
+            "--decision-id",
+            "00000000-0000-0000-0000-000000000011",
+            "--actor-id",
+            "00000000-0000-0000-0000-000000000012",
+            "--expected-version",
+            "1",
+            "--request-id",
+            "00000000-0000-0000-0000-000000000013"
+        ])
+        .is_ok());
+    }
+    assert!(Cli::try_parse_from([
+        "agentd",
+        "remote",
+        "delivery",
+        "create",
+        "build-host",
+        "--project-id",
+        "00000000-0000-0000-0000-000000000001",
+        "--message-id",
+        "00000000-0000-0000-0000-000000000002"
+    ])
+    .is_err());
 }
 
 #[test]
@@ -1252,6 +1414,409 @@ async fn remote_bot_worktree_mcp_and_retry_cli_round_trip_without_token_output()
     fs::remove_dir_all(config_dir).unwrap();
     fs::remove_dir_all(data_dir).unwrap();
     fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn remote_delivery_and_decision_cli_round_trip_is_idempotent_versioned_scoped_and_redacted() {
+    let database = Arc::new(Database::open_in_memory().unwrap());
+    let project = database
+        .create_project("delivery-cli".into(), "/srv/agentd/private/project".into())
+        .unwrap();
+    let other_project = database
+        .create_project("other-project".into(), "/srv/agentd/private/other".into())
+        .unwrap();
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".into(),
+            "developer".into(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .unwrap();
+    let task = database
+        .create_task(
+            project.id,
+            "delivery task".into(),
+            "delivery description".into(),
+            Some(bot.id),
+        )
+        .unwrap();
+    let run = database
+        .create_run(project.id, task.id, bot.id, None)
+        .unwrap();
+    let message = database
+        .create_message(
+            project.id,
+            Some(task.id),
+            None,
+            Some(bot.id),
+            "DO_NOT_LEAK_MESSAGE".into(),
+        )
+        .unwrap();
+    let other_message = database
+        .create_message(
+            other_project.id,
+            None,
+            None,
+            None,
+            "other project message".into(),
+        )
+        .unwrap();
+
+    let app = agentd_server::router(database.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let full_scopes = vec![
+        "host:read".to_string(),
+        "project:read".to_string(),
+        "project:write".to_string(),
+        "task:write".to_string(),
+        "delivery:read".to_string(),
+        "delivery:write".to_string(),
+        "decision:read".to_string(),
+        "decision:write".to_string(),
+        "decision:answer".to_string(),
+    ];
+    let created = pair_create_output(
+        "delivery-decision-cli",
+        &format!("http://{address}"),
+        full_scopes.clone(),
+    )
+    .await
+    .unwrap();
+    let invitation = serde_json::to_value(created).unwrap()["invitation"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let config_dir = temp();
+    let data_dir = temp();
+    pair_exchange_output(
+        &invitation,
+        "lifecycle-host".into(),
+        None,
+        full_scopes,
+        None,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    let token = SecretStore::new(&data_dir)
+        .read("host-lifecycle-host-token")
+        .unwrap();
+
+    let delivery_request_id = Uuid::new_v4();
+    let delivery = remote_delivery_create_output(
+        "lifecycle-host",
+        project.id,
+        message.id,
+        Some(bot.id),
+        Some(task.id),
+        delivery_request_id,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(delivery["delivery"]["status"], "pending");
+    assert!(!delivery.to_string().contains("DO_NOT_LEAK_MESSAGE"));
+    assert!(!delivery.to_string().contains("/srv/agentd/private"));
+    assert!(!delivery.to_string().contains(&token));
+    let duplicate_delivery = remote_delivery_create_output(
+        "lifecycle-host",
+        project.id,
+        message.id,
+        Some(bot.id),
+        Some(task.id),
+        delivery_request_id,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        duplicate_delivery["delivery"]["id"],
+        delivery["delivery"]["id"]
+    );
+    let listed_deliveries = remote_delivery_list_output(
+        "lifecycle-host",
+        project.id,
+        Some(message.id),
+        Some(task.id),
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed_deliveries["deliveries"].as_array().unwrap().len(), 1);
+    let delivery_id = Uuid::parse_str(delivery["delivery"]["id"].as_str().unwrap()).unwrap();
+
+    let version_error = remote_delivery_transition_output(
+        "lifecycle-host",
+        delivery_id,
+        DeliveryStatusArg::Accepted,
+        None,
+        99,
+        Uuid::new_v4(),
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        version_error.to_string(),
+        "remote delivery transition request failed"
+    );
+    let accepted = remote_delivery_transition_output(
+        "lifecycle-host",
+        delivery_id,
+        DeliveryStatusArg::Accepted,
+        None,
+        1,
+        Uuid::new_v4(),
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(accepted["delivery"]["version"], 2);
+    let bound = remote_delivery_bind_run_output(
+        "lifecycle-host",
+        delivery_id,
+        run.id,
+        2,
+        Uuid::new_v4(),
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bound["delivery"]["status"], "running");
+    let stale_attempt = remote_delivery_attempt_output(
+        "lifecycle-host",
+        delivery_id,
+        2,
+        Uuid::new_v4(),
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        stale_attempt.to_string(),
+        "remote delivery attempt request failed"
+    );
+    let attempted = remote_delivery_attempt_output(
+        "lifecycle-host",
+        delivery_id,
+        3,
+        Uuid::new_v4(),
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(attempted["delivery"]["attempt"], 1);
+
+    let cross_project = remote_delivery_create_output(
+        "lifecycle-host",
+        project.id,
+        other_message.id,
+        None,
+        None,
+        Uuid::new_v4(),
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        cross_project.to_string(),
+        "remote delivery create request failed"
+    );
+
+    let decision_request_id = Uuid::new_v4();
+    let decision = remote_decision_create_output(
+        "lifecycle-host",
+        project.id,
+        "DO_NOT_LEAK_PROMPT".into(),
+        vec!["safe".into(), "unsafe".into()],
+        Some("safe".into()),
+        decision_request_id,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(decision["decision"]["status"], "pending");
+    assert!(!decision.to_string().contains("DO_NOT_LEAK_PROMPT"));
+    assert!(!decision.to_string().contains("safe"));
+    assert!(!decision.to_string().contains(&token));
+    let duplicate_decision = remote_decision_create_output(
+        "lifecycle-host",
+        project.id,
+        "DO_NOT_LEAK_PROMPT".into(),
+        vec!["safe".into(), "unsafe".into()],
+        Some("safe".into()),
+        decision_request_id,
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        duplicate_decision["decision"]["id"],
+        decision["decision"]["id"]
+    );
+    let listed_decisions = remote_decision_list_output(
+        "lifecycle-host",
+        project.id,
+        None,
+        None,
+        Some(DecisionStatusArg::Pending),
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed_decisions["decisions"].as_array().unwrap().len(), 1);
+    assert!(!listed_decisions.to_string().contains("DO_NOT_LEAK_PROMPT"));
+    let decision_id = Uuid::parse_str(decision["decision"]["id"].as_str().unwrap()).unwrap();
+    let client_id = HostStore::new(&config_dir)
+        .list()
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+        .client_id
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    let answered = remote_decision_answer_output(
+        "lifecycle-host",
+        decision_id,
+        "safe".into(),
+        1,
+        client_id,
+        Uuid::new_v4(),
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(answered["decision"]["status"], "answered");
+    assert!(!answered.to_string().contains("safe"));
+    let pending_for_cancel = remote_decision_create_output(
+        "lifecycle-host",
+        project.id,
+        "cancel prompt".into(),
+        vec!["yes".into(), "no".into()],
+        None,
+        Uuid::new_v4(),
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    let cancelled = remote_decision_cancel_output(
+        "lifecycle-host",
+        Uuid::parse_str(pending_for_cancel["decision"]["id"].as_str().unwrap()).unwrap(),
+        1,
+        client_id,
+        Uuid::new_v4(),
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cancelled["decision"]["status"], "cancelled");
+    let pending_for_expire = remote_decision_create_output(
+        "lifecycle-host",
+        project.id,
+        "expire prompt".into(),
+        vec!["yes".into(), "no".into()],
+        None,
+        Uuid::new_v4(),
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    let expired = remote_decision_expire_output(
+        "lifecycle-host",
+        Uuid::parse_str(pending_for_expire["decision"]["id"].as_str().unwrap()).unwrap(),
+        1,
+        client_id,
+        Uuid::new_v4(),
+        Some(config_dir.clone()),
+        Some(data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(expired["decision"]["status"], "expired");
+
+    let read_scopes = vec![
+        "host:read".to_string(),
+        "project:read".to_string(),
+        "delivery:read".to_string(),
+        "decision:read".to_string(),
+    ];
+    let read_created = pair_create_output(
+        "delivery-read-only",
+        &format!("http://{address}"),
+        read_scopes.clone(),
+    )
+    .await
+    .unwrap();
+    let read_invitation = serde_json::to_value(read_created).unwrap()["invitation"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let read_config_dir = temp();
+    let read_data_dir = temp();
+    pair_exchange_output(
+        &read_invitation,
+        "read-only-host".into(),
+        None,
+        read_scopes,
+        None,
+        Some(read_config_dir.clone()),
+        Some(read_data_dir.clone()),
+    )
+    .await
+    .unwrap();
+    let scope_error = remote_delivery_create_output(
+        "read-only-host",
+        project.id,
+        message.id,
+        None,
+        None,
+        Uuid::new_v4(),
+        Some(read_config_dir.clone()),
+        Some(read_data_dir.clone()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        scope_error.to_string(),
+        "remote delivery create request failed"
+    );
+
+    server.abort();
+    fs::remove_dir_all(config_dir).unwrap();
+    fs::remove_dir_all(data_dir).unwrap();
+    fs::remove_dir_all(read_config_dir).unwrap();
+    fs::remove_dir_all(read_data_dir).unwrap();
 }
 
 fn config_sync_fixture() -> (PathBuf, PathBuf, Uuid) {
