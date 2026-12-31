@@ -1816,6 +1816,41 @@ fn memory_proposal_duplicate_request_id_includes_host_scope() {
 }
 
 #[test]
+fn memory_proposal_transition_request_id_preserves_version_conflict() {
+    let db = Database::open_in_memory().unwrap();
+    let project = db.create_project("p".into(), "/tmp/p".into()).unwrap();
+    let bot = db
+        .create_bot(
+            project.id,
+            "b".into(),
+            "worker".into(),
+            AgentKind::Codex,
+            String::new(),
+        )
+        .unwrap();
+    let proposal = db
+        .create_memory_proposal(memory_proposal_test_input(
+            project.id,
+            bot.id,
+            "version-request",
+        ))
+        .unwrap();
+    assert!(matches!(
+        db.transition_memory_proposal_with_request_id(
+            proposal.id,
+            2,
+            MemoryProposalState::Accepted,
+            &Uuid::new_v4().to_string(),
+        ),
+        Err(StorageError::VersionConflict {
+            expected: 2,
+            actual: 1,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn old_memory_proposal_migration_backfills_host_without_losing_data() {
     let path = std::env::temp_dir().join(format!("agentd-old-memory-{}.db", Uuid::new_v4()));
     let host_id = Uuid::new_v4();
@@ -1873,6 +1908,40 @@ fn old_memory_proposal_migration_backfills_host_without_losing_data() {
             |row| row.get(0),
         )
         .unwrap();
+    assert_eq!(host_not_null, 1);
+    drop(connection);
+    drop(db);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn old_empty_memory_proposal_table_without_host_id_migrates_without_fabricating_host() {
+    let path = std::env::temp_dir().join(format!("agentd-empty-memory-{}.db", Uuid::new_v4()));
+    {
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE projects (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, root_path TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1);
+                 CREATE TABLE memory_proposals (id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL, task_id TEXT, run_id TEXT, bot_id TEXT NOT NULL, summary TEXT NOT NULL, content TEXT NOT NULL, source_start INTEGER, source_end INTEGER, source_marker TEXT, content_hash TEXT NOT NULL, state TEXT NOT NULL, request_id TEXT NOT NULL UNIQUE, version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 CREATE TABLE events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, name TEXT NOT NULL, entity_kind TEXT NOT NULL, entity_id TEXT NOT NULL, payload TEXT NOT NULL, occurred_at TEXT NOT NULL);",
+            )
+            .unwrap();
+    }
+    let db = Database::open(&path).unwrap();
+    let connection = db.lock();
+    let proposal_count: i64 = connection
+        .query_row("SELECT count(*) FROM memory_proposals", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let host_not_null: i64 = connection
+        .query_row(
+            "SELECT \"notnull\" FROM pragma_table_info('memory_proposals') WHERE name='host_id'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(proposal_count, 0);
     assert_eq!(host_not_null, 1);
     drop(connection);
     drop(db);
