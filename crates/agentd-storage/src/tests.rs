@@ -1,4 +1,5 @@
 use super::*;
+use crate::outbox::{OutboxEffectState, OUTBOX_MAX_ATTEMPTS, OUTBOX_MAX_BACKOFF_SECONDS};
 
 #[test]
 fn persists_project_bot_task_and_events() {
@@ -407,7 +408,7 @@ fn outbox_effects_claim_complete_fail_and_recover() {
         .fail_outbox_effect(effect.id, "temporary failure")
         .expect("effect fails");
     assert_eq!(failed.status, OutboxStatus::Failed);
-    assert_eq!(failed.last_error.as_deref(), Some("temporary failure"));
+    assert_eq!(failed.last_error.as_deref(), Some("temporary_failure"));
 
     let retry = database
         .enqueue_outbox_effect("audit", "task", Uuid::new_v4(), "{}")
@@ -433,6 +434,362 @@ fn outbox_effects_claim_complete_fail_and_recover() {
         .complete_outbox_effect(retry.id)
         .expect("effect completes");
     assert_eq!(completed.status, OutboxStatus::Completed);
+}
+
+#[test]
+fn outbox_migration_adds_recovery_columns_and_redacts_legacy_errors() {
+    let path = std::env::temp_dir().join(format!(
+        "agentd-outbox-migration-{}.sqlite3",
+        Uuid::new_v4()
+    ));
+    let effect_id = Uuid::new_v4();
+    {
+        let connection = rusqlite::Connection::open(&path).expect("legacy database opens");
+        connection
+            .execute_batch(
+                "CREATE TABLE outbox_effects (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    kind TEXT NOT NULL,
+                    entity_kind TEXT NOT NULL,
+                    entity_id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );",
+            )
+            .expect("legacy table creates");
+        connection
+            .execute(
+                "INSERT INTO outbox_effects
+                 (id, kind, entity_kind, entity_id, payload_json, status, attempts,
+                  last_error, created_at, updated_at)
+                 VALUES (?1, 'audit', 'task', ?2, '{}', 'failed', 1,
+                         '/private/path token=secret', '2026-01-01T00:00:00+00:00',
+                         '2026-01-01T00:00:00+00:00')",
+                rusqlite::params![effect_id.to_string(), Uuid::new_v4().to_string()],
+            )
+            .expect("legacy effect inserts");
+    }
+    let database = Database::open(&path).expect("migrated database opens");
+    let effect = database
+        .list_outbox_effects(None, 10)
+        .expect("migrated effect lists")
+        .into_iter()
+        .find(|item| item.id == effect_id)
+        .expect("migrated effect exists");
+    assert_eq!(effect.last_error.as_deref(), Some("effect_failed"));
+    let columns: Vec<String> = database
+        .lock()
+        .prepare("PRAGMA table_info(outbox_effects)")
+        .expect("table info prepares")
+        .query_map([], |row| row.get(1))
+        .expect("table info reads")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("table info collects");
+    for column in [
+        "lease_id",
+        "lease_owner",
+        "lease_expires_at",
+        "next_attempt_at",
+    ] {
+        assert!(
+            columns.iter().any(|actual| actual == column),
+            "missing {column}"
+        );
+    }
+    drop(database);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn outbox_claims_are_bounded_and_single_owner_across_connections() {
+    use std::sync::{Arc, Barrier};
+
+    let path = std::env::temp_dir().join(format!("agentd-outbox-{}.sqlite3", Uuid::new_v4()));
+    let first = Arc::new(Database::open(&path).expect("first database opens"));
+    let second = Arc::new(Database::open(&path).expect("second database opens"));
+    let effect = first
+        .enqueue_outbox_effect(
+            "audit",
+            "task",
+            Uuid::new_v4(),
+            serde_json::json!({"token": "must stay out of events"}),
+        )
+        .expect("effect enqueues");
+    let barrier = Arc::new(Barrier::new(2));
+    let first_worker_id = Uuid::new_v4();
+    let second_worker_id = Uuid::new_v4();
+    let first_worker = Arc::clone(&first);
+    let first_barrier = Arc::clone(&barrier);
+    let first_thread = std::thread::spawn(move || {
+        first_barrier.wait();
+        first_worker
+            .claim_pending_outbox_effects_with_lease(first_worker_id, 10)
+            .expect("first worker claims")
+    });
+    let second_worker = Arc::clone(&second);
+    let second_barrier = Arc::clone(&barrier);
+    let second_thread = std::thread::spawn(move || {
+        second_barrier.wait();
+        second_worker
+            .claim_pending_outbox_effects_with_lease(second_worker_id, 10)
+            .expect("second worker claims")
+    });
+    let first_claims = first_thread.join().expect("first worker joins");
+    let second_claims = second_thread.join().expect("second worker joins");
+    assert_eq!(first_claims.len() + second_claims.len(), 1);
+    assert_eq!(
+        first.outbox_effect_state(effect.id).expect("state reads"),
+        OutboxEffectState::Processing
+    );
+
+    let original = if first_claims.is_empty() {
+        &second_claims[0]
+    } else {
+        &first_claims[0]
+    };
+    let same_worker = if first_claims.is_empty() {
+        second
+            .claim_pending_outbox_effects_with_lease(second_worker_id, 1)
+            .expect("same owner claim")
+    } else {
+        first
+            .claim_pending_outbox_effects_with_lease(first_worker_id, 1)
+            .expect("same owner claim")
+    };
+    assert_eq!(same_worker.len(), 1);
+    assert_eq!(same_worker[0].effect.id, original.effect.id);
+    assert_eq!(same_worker[0].effect.attempts, 1);
+    assert_eq!(same_worker[0].lease_id, original.lease_id);
+    let attempts: i64 = first
+        .lock()
+        .query_row(
+            "SELECT attempts FROM outbox_effects WHERE id = ?1",
+            [effect.id.to_string()],
+            |row| row.get(0),
+        )
+        .expect("attempts read");
+    assert_eq!(attempts, 1);
+    drop(first);
+    drop(second);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn outbox_lease_expiry_reclaims_and_rejects_stale_settlement() {
+    let path = std::env::temp_dir().join(format!("agentd-outbox-lease-{}.sqlite3", Uuid::new_v4()));
+    let first = Database::open(&path).expect("first database opens");
+    let second = Database::open(&path).expect("second database opens");
+    let effect = first
+        .enqueue_outbox_effect("audit", "task", Uuid::new_v4(), "{}")
+        .expect("effect enqueues");
+    let old_claim = first
+        .claim_pending_outbox_effects_with_lease(Uuid::new_v4(), 1)
+        .expect("old worker claims")
+        .pop()
+        .expect("old claim exists");
+    {
+        let connection = first.lock();
+        connection
+            .execute(
+                "UPDATE outbox_effects SET lease_expires_at = ?1 WHERE id = ?2",
+                rusqlite::params!["2000-01-01T00:00:00+00:00", effect.id.to_string()],
+            )
+            .expect("lease expires");
+    }
+    let new_claim = second
+        .claim_pending_outbox_effects_with_lease(Uuid::new_v4(), 1)
+        .expect("new worker reclaims")
+        .pop()
+        .expect("new claim exists");
+    assert_eq!(new_claim.effect.attempts, 2);
+    assert!(matches!(
+        first.complete_outbox_effect_with_lease(effect.id, old_claim.lease_id),
+        Err(StorageError::InvalidIdentifier(_))
+    ));
+    let completed = second
+        .complete_outbox_effect_with_lease(effect.id, new_claim.lease_id)
+        .expect("new owner completes");
+    assert_eq!(completed.status, OutboxStatus::Completed);
+    assert_eq!(
+        second.outbox_effect_state(effect.id).expect("state reads"),
+        OutboxEffectState::Completed
+    );
+
+    let reconcile = second
+        .enqueue_outbox_effect("audit", "task", Uuid::new_v4(), "{}")
+        .expect("reconcile effect enqueues");
+    second
+        .claim_pending_outbox_effects_with_lease(Uuid::new_v4(), 1)
+        .expect("reconcile effect claims");
+    {
+        let connection = second.lock();
+        connection
+            .execute(
+                "UPDATE outbox_effects
+                 SET attempts = ?1, lease_expires_at = ?2 WHERE id = ?3",
+                rusqlite::params![
+                    OUTBOX_MAX_ATTEMPTS,
+                    "2000-01-01T00:00:00+00:00",
+                    reconcile.id.to_string()
+                ],
+            )
+            .expect("reconcile lease expires");
+    }
+    assert!(second
+        .claim_pending_outbox_effects_with_lease(Uuid::new_v4(), 1)
+        .expect("reconcile state settles")
+        .is_empty());
+    assert_eq!(
+        second
+            .outbox_effect_state(reconcile.id)
+            .expect("reconcile state reads"),
+        OutboxEffectState::NeedsReconcile
+    );
+    drop(first);
+    drop(second);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn outbox_recovery_preserves_completed_effects_and_invalidates_processing_leases() {
+    let database = Database::open_in_memory().expect("database opens");
+    let completed = database
+        .enqueue_outbox_effect("audit", "task", Uuid::new_v4(), "{}")
+        .expect("completed effect enqueues");
+    let completed_claim = database
+        .claim_pending_outbox_effects_with_lease(Uuid::new_v4(), 1)
+        .expect("completed effect claims")
+        .pop()
+        .expect("completed claim exists");
+    database
+        .complete_outbox_effect_with_lease(completed.id, completed_claim.lease_id)
+        .expect("effect completes");
+
+    let processing = database
+        .enqueue_outbox_effect("audit", "task", Uuid::new_v4(), "{}")
+        .expect("processing effect enqueues");
+    let processing_claim = database
+        .claim_pending_outbox_effects_with_lease(Uuid::new_v4(), 1)
+        .expect("processing effect claims")
+        .pop()
+        .expect("processing claim exists");
+    let (_, recovered) = database
+        .recover_unsettled_runs_with_effects()
+        .expect("effects recover");
+    assert_eq!(recovered, 1);
+    assert_eq!(
+        database
+            .outbox_effect_state(completed.id)
+            .expect("completed state"),
+        OutboxEffectState::Completed
+    );
+    assert_eq!(
+        database
+            .outbox_effect_state(processing.id)
+            .expect("recovered state"),
+        OutboxEffectState::Pending
+    );
+    assert!(matches!(
+        database.complete_outbox_effect_with_lease(processing.id, processing_claim.lease_id),
+        Err(StorageError::InvalidIdentifier(_))
+    ));
+    let recovered_claim = database
+        .claim_pending_outbox_effects_with_lease(Uuid::new_v4(), 1)
+        .expect("recovered effect claims")
+        .pop()
+        .expect("recovered claim exists");
+    assert_eq!(recovered_claim.effect.id, processing.id);
+}
+
+#[test]
+fn outbox_failures_backoff_to_dead_and_duplicate_settlements_are_idempotent() {
+    let database = Database::open_in_memory().expect("database opens");
+    let effect = database
+        .enqueue_outbox_effect(
+            "audit",
+            "task",
+            Uuid::new_v4(),
+            serde_json::json!({"path": "/private/path", "token": "secret-token"}),
+        )
+        .expect("effect enqueues");
+
+    for attempt in 1..=OUTBOX_MAX_ATTEMPTS {
+        let claim = database
+            .claim_pending_outbox_effects_with_lease(Uuid::new_v4(), 1)
+            .expect("effect claims")
+            .pop()
+            .expect("claim exists");
+        assert_eq!(claim.effect.attempts, attempt);
+        let failed = database
+            .fail_outbox_effect_with_lease(effect.id, claim.lease_id, "/private/path secret-token")
+            .expect("effect fails");
+        if attempt < OUTBOX_MAX_ATTEMPTS {
+            assert_eq!(failed.status, OutboxStatus::Failed);
+            let (next, updated): (String, String) = database
+                .lock()
+                .query_row(
+                    "SELECT next_attempt_at, updated_at FROM outbox_effects WHERE id = ?1",
+                    [effect.id.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("retry timestamps read");
+            let next = parse_time(next).expect("next timestamp parses");
+            let updated = parse_time(updated).expect("updated timestamp parses");
+            assert!(next >= updated);
+            assert!((next - updated).num_seconds() <= OUTBOX_MAX_BACKOFF_SECONDS);
+            database
+                .lock()
+                .execute(
+                    "UPDATE outbox_effects SET next_attempt_at = ?1 WHERE id = ?2",
+                    rusqlite::params!["2000-01-01T00:00:00+00:00", effect.id.to_string()],
+                )
+                .expect("retry becomes due");
+        } else {
+            assert_eq!(failed.status, OutboxStatus::Failed);
+            assert_eq!(
+                database.outbox_effect_state(effect.id).expect("dead state"),
+                OutboxEffectState::Dead
+            );
+        }
+    }
+    let events_before_duplicate = database.list_events_after(0).expect("events list").len();
+    let duplicate = database
+        .fail_outbox_effect(effect.id, "/private/path secret-token")
+        .expect("duplicate fail is idempotent");
+    assert_eq!(duplicate.status, OutboxStatus::Failed);
+    assert_eq!(
+        database.list_events_after(0).expect("events list").len(),
+        events_before_duplicate
+    );
+    let events = database.list_events_after(0).expect("events list");
+    let events_json = serde_json::to_string(&events).expect("events serialize");
+    assert!(!events_json.contains("/private/path"));
+    assert!(!events_json.contains("secret-token"));
+    assert!(!events_json.contains("path"));
+
+    let completed = database
+        .enqueue_outbox_effect("audit", "task", Uuid::new_v4(), "{}")
+        .expect("second effect enqueues");
+    let claim = database
+        .claim_pending_outbox_effects_with_lease(Uuid::new_v4(), 1)
+        .expect("second effect claims")
+        .pop()
+        .expect("second claim exists");
+    database
+        .complete_outbox_effect_with_lease(completed.id, claim.lease_id)
+        .expect("second effect completes");
+    let duplicate_complete = database
+        .complete_outbox_effect_with_lease(completed.id, claim.lease_id)
+        .expect("duplicate complete is idempotent");
+    assert_eq!(duplicate_complete.status, OutboxStatus::Completed);
+    let duplicate_fail = database
+        .fail_outbox_effect_with_lease(completed.id, claim.lease_id, "secret-token")
+        .expect("fail after complete is idempotent");
+    assert_eq!(duplicate_fail.status, OutboxStatus::Completed);
 }
 
 #[test]
