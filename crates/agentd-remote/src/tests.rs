@@ -24,6 +24,7 @@ async fn control_plane_methods_build_delivery_and_tool_requests() {
                         "protocol": 1,
                         "model": request.0.get("model").cloned(),
                         "auto_attach_mcp": request.0.get("auto_attach_mcp").cloned(),
+                        "request_id": request.0.get("request_id").cloned(),
                     }))
                 },
             ),
@@ -106,6 +107,24 @@ async fn control_plane_methods_build_delivery_and_tool_requests() {
         .expect("start-agent request succeeds");
     assert_eq!(started["model"], "o4-mini");
     assert_eq!(started["auto_attach_mcp"], true);
+    let launch_request_id = Uuid::new_v4();
+    let started_with_request_id = client
+        .start_agent_with_options_and_request_id(
+            run_id,
+            launch_request_id,
+            None,
+            &[],
+            None,
+            None,
+            false,
+            &[],
+        )
+        .await
+        .expect("start-agent request id helper succeeds");
+    assert_eq!(
+        started_with_request_id["request_id"],
+        launch_request_id.to_string()
+    );
     let restarted = client
         .restart_agent(run_id, StartAgentRequest::default())
         .await
@@ -157,6 +176,108 @@ async fn control_plane_methods_build_delivery_and_tool_requests() {
         .expect("tool call request succeeds");
     assert_eq!(called["response"]["ok"], true);
     server.abort();
+}
+
+#[tokio::test]
+async fn delivery_and_decision_typed_methods_round_trip_loopback() {
+    let database =
+        std::sync::Arc::new(agentd_storage::Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project(
+            "remote-delivery".to_string(),
+            "/tmp/remote-delivery".to_string(),
+        )
+        .expect("project creates");
+    let message = database
+        .create_message(
+            project.id,
+            None,
+            None,
+            None,
+            "remote delivery message".to_string(),
+        )
+        .expect("message creates");
+    let scopes = vec![
+        "project:read".to_string(),
+        "project:write".to_string(),
+        "task:write".to_string(),
+    ];
+    let (_, bootstrap_token) = database
+        .create_pairing_grant(
+            "remote-delivery".to_string(),
+            &scopes,
+            chrono::Utc::now() + chrono::Duration::minutes(5),
+        )
+        .expect("pairing grant creates");
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("listener binds");
+    let address = listener.local_addr().expect("address reads");
+    let server_database = database.clone();
+    let server =
+        tokio::spawn(
+            async move { axum::serve(listener, agentd_server::router(server_database)).await },
+        );
+    let invitation = format!("http://127.0.0.1:{}#{bootstrap_token}", address.port());
+    let client = RemoteClient::pair_with_scopes(&invitation, "remote-delivery", &scopes)
+        .await
+        .expect("pairing succeeds");
+    let delivery = client
+        .create_message_delivery_typed(project.id, message.id, None, None, Uuid::new_v4())
+        .await
+        .expect("delivery creates");
+    assert_eq!(delivery.delivery.status, MessageDeliveryStatusDto::Pending);
+    let listed = client
+        .list_message_deliveries_typed(project.id, Some(message.id), None)
+        .await
+        .expect("delivery lists");
+    assert_eq!(listed.deliveries.len(), 1);
+    let fetched = client
+        .get_message_delivery_typed(delivery.delivery.id)
+        .await
+        .expect("delivery gets");
+    assert_eq!(fetched.delivery.id, delivery.delivery.id);
+    let accepted = client
+        .transition_message_delivery_typed(
+            delivery.delivery.id,
+            "accepted",
+            None,
+            delivery.delivery.version,
+            Uuid::new_v4(),
+        )
+        .await
+        .expect("delivery transitions");
+    assert_eq!(accepted.delivery.status, MessageDeliveryStatusDto::Accepted);
+
+    let decision = client
+        .create_human_decision_typed(
+            project.id,
+            "Pick an option",
+            &["one".to_string(), "two".to_string()],
+            Some("one"),
+            Uuid::new_v4(),
+        )
+        .await
+        .expect("decision creates");
+    assert_eq!(decision.decision.status, HumanDecisionStatusDto::Pending);
+    let listed = client
+        .list_human_decisions_typed(project.id, None, None, Some("pending"))
+        .await
+        .expect("decisions list");
+    assert_eq!(listed.decisions.len(), 1);
+    let answered = client
+        .answer_human_decision_typed(
+            decision.decision.id,
+            "one",
+            decision.decision.version,
+            client.client_id(),
+            Uuid::new_v4(),
+        )
+        .await
+        .expect("decision answers");
+    assert_eq!(answered.decision.status, HumanDecisionStatusDto::Answered);
+    server.abort();
+    let _ = server.await;
 }
 
 #[tokio::test]

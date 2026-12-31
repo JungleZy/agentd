@@ -1,7 +1,13 @@
 use super::*;
+use crate::types::{
+    AnswerHumanDecisionRequest, BindMessageDeliveryRunRequest, CreateHumanDecisionRequest,
+    CreateMessageDeliveryRequest, HumanDecisionResponseDto, HumanDecisionsResponseDto,
+    IncrementMessageDeliveryAttemptRequest, MessageDeliveriesResponseDto,
+    MessageDeliveryResponseDto, TransitionHumanDecisionRequest, TransitionMessageDeliveryRequest,
+};
 use http::Request;
 use reqwest::StatusCode;
-use serde::Serialize;
+use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, SeekFrom};
 use tokio_tungstenite::connect_async;
@@ -227,6 +233,37 @@ impl RemoteClient {
         .await
     }
 
+    /// Start an Agent with the same launch options and a stable request ID.
+    /// The request ID is optional on the wire so this helper remains additive
+    /// for callers that use the legacy options method above.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_agent_with_options_and_request_id(
+        &self,
+        run_id: Uuid,
+        request_id: Uuid,
+        command_override: Option<&str>,
+        args: &[String],
+        task_prompt: Option<&str>,
+        model: Option<&str>,
+        auto_attach_mcp: bool,
+        env_secret_refs: &[crate::SecretEnvBinding],
+    ) -> Result<Value, RemoteError> {
+        self.start_agent(
+            run_id,
+            crate::StartAgentRequest {
+                request_id: Some(request_id),
+                command_override: command_override.map(str::to_owned),
+                args: args.to_vec(),
+                task_prompt: task_prompt.map(str::to_owned),
+                model: model.map(str::to_owned),
+                auto_attach_mcp,
+                env_secret_refs: env_secret_refs.to_vec(),
+                ..crate::StartAgentRequest::default()
+            },
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn restart_agent_with_options(
         &self,
@@ -241,6 +278,34 @@ impl RemoteClient {
         self.restart_agent(
             run_id,
             crate::StartAgentRequest {
+                command_override: command_override.map(str::to_owned),
+                args: args.to_vec(),
+                task_prompt: task_prompt.map(str::to_owned),
+                model: model.map(str::to_owned),
+                auto_attach_mcp,
+                env_secret_refs: env_secret_refs.to_vec(),
+                ..crate::StartAgentRequest::default()
+            },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn restart_agent_with_options_and_request_id(
+        &self,
+        run_id: Uuid,
+        request_id: Uuid,
+        command_override: Option<&str>,
+        args: &[String],
+        task_prompt: Option<&str>,
+        model: Option<&str>,
+        auto_attach_mcp: bool,
+        env_secret_refs: &[crate::SecretEnvBinding],
+    ) -> Result<Value, RemoteError> {
+        self.restart_agent(
+            run_id,
+            crate::StartAgentRequest {
+                request_id: Some(request_id),
                 command_override: command_override.map(str::to_owned),
                 args: args.to_vec(),
                 task_prompt: task_prompt.map(str::to_owned),
@@ -531,6 +596,666 @@ impl RemoteClient {
         }
         let response = self
             .authorized(self.client.get(url))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    /// Create one durable message delivery.  The Value-returning method is
+    /// retained as the low-level API used by older callers.
+    pub async fn create_message_delivery(
+        &self,
+        project_id: Uuid,
+        message_id: Uuid,
+        bot_id: Option<Uuid>,
+        task_id: Option<Uuid>,
+        request_id: Uuid,
+    ) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.post(api_url(
+                &self.base_url,
+                &format!("/projects/{project_id}/deliveries"),
+            )?))
+            .json(&CreateMessageDeliveryRequest {
+                request_id,
+                message_id,
+                bot_id,
+                task_id,
+            })
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn create_message_delivery_typed(
+        &self,
+        project_id: Uuid,
+        message_id: Uuid,
+        bot_id: Option<Uuid>,
+        task_id: Option<Uuid>,
+        request_id: Uuid,
+    ) -> Result<MessageDeliveryResponseDto, RemoteError> {
+        typed_response(
+            self.create_message_delivery(project_id, message_id, bot_id, task_id, request_id)
+                .await?,
+        )
+    }
+
+    pub async fn create_delivery(
+        &self,
+        project_id: Uuid,
+        message_id: Uuid,
+        bot_id: Option<Uuid>,
+        task_id: Option<Uuid>,
+        request_id: Uuid,
+    ) -> Result<Value, RemoteError> {
+        self.create_message_delivery(project_id, message_id, bot_id, task_id, request_id)
+            .await
+    }
+
+    pub async fn create_delivery_typed(
+        &self,
+        project_id: Uuid,
+        message_id: Uuid,
+        bot_id: Option<Uuid>,
+        task_id: Option<Uuid>,
+        request_id: Uuid,
+    ) -> Result<MessageDeliveryResponseDto, RemoteError> {
+        self.create_message_delivery_typed(project_id, message_id, bot_id, task_id, request_id)
+            .await
+    }
+
+    pub async fn list_message_deliveries(
+        &self,
+        project_id: Uuid,
+        message_id: Option<Uuid>,
+        task_id: Option<Uuid>,
+    ) -> Result<Value, RemoteError> {
+        let mut url = api_url(
+            &self.base_url,
+            &format!("/projects/{project_id}/deliveries"),
+        )?;
+        if let Some(message_id) = message_id {
+            url.query_pairs_mut()
+                .append_pair("message_id", &message_id.to_string());
+        }
+        if let Some(task_id) = task_id {
+            url.query_pairs_mut()
+                .append_pair("task_id", &task_id.to_string());
+        }
+        let response = self
+            .authorized(self.client.get(url))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn list_message_deliveries_typed(
+        &self,
+        project_id: Uuid,
+        message_id: Option<Uuid>,
+        task_id: Option<Uuid>,
+    ) -> Result<MessageDeliveriesResponseDto, RemoteError> {
+        typed_response(
+            self.list_message_deliveries(project_id, message_id, task_id)
+                .await?,
+        )
+    }
+
+    pub async fn list_deliveries(
+        &self,
+        project_id: Uuid,
+        message_id: Option<Uuid>,
+        task_id: Option<Uuid>,
+    ) -> Result<Value, RemoteError> {
+        self.list_message_deliveries(project_id, message_id, task_id)
+            .await
+    }
+
+    pub async fn list_deliveries_typed(
+        &self,
+        project_id: Uuid,
+        message_id: Option<Uuid>,
+        task_id: Option<Uuid>,
+    ) -> Result<MessageDeliveriesResponseDto, RemoteError> {
+        self.list_message_deliveries_typed(project_id, message_id, task_id)
+            .await
+    }
+
+    pub async fn get_message_delivery(&self, delivery_id: Uuid) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.get(api_url(
+                &self.base_url,
+                &format!("/deliveries/{delivery_id}"),
+            )?))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn get_message_delivery_typed(
+        &self,
+        delivery_id: Uuid,
+    ) -> Result<MessageDeliveryResponseDto, RemoteError> {
+        typed_response(self.get_message_delivery(delivery_id).await?)
+    }
+
+    pub async fn get_delivery(&self, delivery_id: Uuid) -> Result<Value, RemoteError> {
+        self.get_message_delivery(delivery_id).await
+    }
+
+    pub async fn get_delivery_typed(
+        &self,
+        delivery_id: Uuid,
+    ) -> Result<MessageDeliveryResponseDto, RemoteError> {
+        self.get_message_delivery_typed(delivery_id).await
+    }
+
+    pub async fn transition_message_delivery(
+        &self,
+        delivery_id: Uuid,
+        status: &str,
+        run_id: Option<Uuid>,
+        expected_version: i64,
+        request_id: Uuid,
+    ) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.post(api_url(
+                &self.base_url,
+                &format!("/deliveries/{delivery_id}/transition"),
+            )?))
+            .json(&TransitionMessageDeliveryRequest {
+                request_id,
+                expected_version,
+                status: status.to_owned(),
+                run_id,
+            })
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn transition_message_delivery_typed(
+        &self,
+        delivery_id: Uuid,
+        status: &str,
+        run_id: Option<Uuid>,
+        expected_version: i64,
+        request_id: Uuid,
+    ) -> Result<MessageDeliveryResponseDto, RemoteError> {
+        typed_response(
+            self.transition_message_delivery(
+                delivery_id,
+                status,
+                run_id,
+                expected_version,
+                request_id,
+            )
+            .await?,
+        )
+    }
+
+    pub async fn transition_delivery(
+        &self,
+        delivery_id: Uuid,
+        status: &str,
+        run_id: Option<Uuid>,
+        expected_version: i64,
+        request_id: Uuid,
+    ) -> Result<Value, RemoteError> {
+        self.transition_message_delivery(delivery_id, status, run_id, expected_version, request_id)
+            .await
+    }
+
+    pub async fn transition_delivery_typed(
+        &self,
+        delivery_id: Uuid,
+        status: &str,
+        run_id: Option<Uuid>,
+        expected_version: i64,
+        request_id: Uuid,
+    ) -> Result<MessageDeliveryResponseDto, RemoteError> {
+        self.transition_message_delivery_typed(
+            delivery_id,
+            status,
+            run_id,
+            expected_version,
+            request_id,
+        )
+        .await
+    }
+
+    pub async fn bind_delivery_run(
+        &self,
+        delivery_id: Uuid,
+        run_id: Uuid,
+        expected_version: i64,
+        request_id: Uuid,
+    ) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.post(api_url(
+                &self.base_url,
+                &format!("/deliveries/{delivery_id}/bind-run"),
+            )?))
+            .json(&BindMessageDeliveryRunRequest {
+                request_id,
+                expected_version,
+                run_id,
+            })
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn bind_delivery_run_typed(
+        &self,
+        delivery_id: Uuid,
+        run_id: Uuid,
+        expected_version: i64,
+        request_id: Uuid,
+    ) -> Result<MessageDeliveryResponseDto, RemoteError> {
+        typed_response(
+            self.bind_delivery_run(delivery_id, run_id, expected_version, request_id)
+                .await?,
+        )
+    }
+
+    pub async fn increment_delivery_attempt(
+        &self,
+        delivery_id: Uuid,
+        expected_version: i64,
+        request_id: Uuid,
+    ) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.post(api_url(
+                &self.base_url,
+                &format!("/deliveries/{delivery_id}/attempt"),
+            )?))
+            .json(&IncrementMessageDeliveryAttemptRequest {
+                request_id,
+                expected_version,
+            })
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn increment_delivery_attempt_typed(
+        &self,
+        delivery_id: Uuid,
+        expected_version: i64,
+        request_id: Uuid,
+    ) -> Result<MessageDeliveryResponseDto, RemoteError> {
+        typed_response(
+            self.increment_delivery_attempt(delivery_id, expected_version, request_id)
+                .await?,
+        )
+    }
+
+    pub async fn create_human_decision(
+        &self,
+        project_id: Uuid,
+        question: &str,
+        options: &[String],
+        default_option: Option<&str>,
+        request_id: Uuid,
+    ) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.post(api_url(
+                &self.base_url,
+                &format!("/projects/{project_id}/decisions"),
+            )?))
+            .json(&CreateHumanDecisionRequest {
+                request_id,
+                question,
+                options,
+                default_option,
+            })
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn create_human_decision_typed(
+        &self,
+        project_id: Uuid,
+        question: &str,
+        options: &[String],
+        default_option: Option<&str>,
+        request_id: Uuid,
+    ) -> Result<HumanDecisionResponseDto, RemoteError> {
+        typed_response(
+            self.create_human_decision(project_id, question, options, default_option, request_id)
+                .await?,
+        )
+    }
+
+    pub async fn create_decision(
+        &self,
+        project_id: Uuid,
+        question: &str,
+        options: &[String],
+        default_option: Option<&str>,
+        request_id: Uuid,
+    ) -> Result<Value, RemoteError> {
+        self.create_human_decision(project_id, question, options, default_option, request_id)
+            .await
+    }
+
+    pub async fn create_decision_typed(
+        &self,
+        project_id: Uuid,
+        question: &str,
+        options: &[String],
+        default_option: Option<&str>,
+        request_id: Uuid,
+    ) -> Result<HumanDecisionResponseDto, RemoteError> {
+        self.create_human_decision_typed(project_id, question, options, default_option, request_id)
+            .await
+    }
+
+    pub async fn list_human_decisions(
+        &self,
+        project_id: Uuid,
+        task_id: Option<Uuid>,
+        bot_id: Option<Uuid>,
+        status: Option<&str>,
+    ) -> Result<Value, RemoteError> {
+        let mut url = api_url(&self.base_url, &format!("/projects/{project_id}/decisions"))?;
+        if let Some(task_id) = task_id {
+            url.query_pairs_mut()
+                .append_pair("task_id", &task_id.to_string());
+        }
+        if let Some(bot_id) = bot_id {
+            url.query_pairs_mut()
+                .append_pair("bot_id", &bot_id.to_string());
+        }
+        if let Some(status) = status {
+            url.query_pairs_mut().append_pair("status", status);
+        }
+        let response = self
+            .authorized(self.client.get(url))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn list_human_decisions_typed(
+        &self,
+        project_id: Uuid,
+        task_id: Option<Uuid>,
+        bot_id: Option<Uuid>,
+        status: Option<&str>,
+    ) -> Result<HumanDecisionsResponseDto, RemoteError> {
+        typed_response(
+            self.list_human_decisions(project_id, task_id, bot_id, status)
+                .await?,
+        )
+    }
+
+    pub async fn get_human_decision(&self, decision_id: Uuid) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.get(api_url(
+                &self.base_url,
+                &format!("/decisions/{decision_id}"),
+            )?))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn get_human_decision_typed(
+        &self,
+        decision_id: Uuid,
+    ) -> Result<HumanDecisionResponseDto, RemoteError> {
+        typed_response(self.get_human_decision(decision_id).await?)
+    }
+
+    pub async fn get_decision(&self, decision_id: Uuid) -> Result<Value, RemoteError> {
+        self.get_human_decision(decision_id).await
+    }
+
+    pub async fn get_decision_typed(
+        &self,
+        decision_id: Uuid,
+    ) -> Result<HumanDecisionResponseDto, RemoteError> {
+        self.get_human_decision_typed(decision_id).await
+    }
+
+    pub async fn answer_human_decision(
+        &self,
+        decision_id: Uuid,
+        answer: &str,
+        expected_version: i64,
+        actor_id: Uuid,
+        request_id: Uuid,
+    ) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.post(api_url(
+                &self.base_url,
+                &format!("/decisions/{decision_id}/answer"),
+            )?))
+            .json(&AnswerHumanDecisionRequest {
+                request_id,
+                expected_version,
+                answer,
+                actor_id,
+            })
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn answer_human_decision_typed(
+        &self,
+        decision_id: Uuid,
+        answer: &str,
+        expected_version: i64,
+        actor_id: Uuid,
+        request_id: Uuid,
+    ) -> Result<HumanDecisionResponseDto, RemoteError> {
+        typed_response(
+            self.answer_human_decision(decision_id, answer, expected_version, actor_id, request_id)
+                .await?,
+        )
+    }
+
+    pub async fn answer_decision(
+        &self,
+        decision_id: Uuid,
+        answer: &str,
+        expected_version: i64,
+        actor_id: Uuid,
+        request_id: Uuid,
+    ) -> Result<Value, RemoteError> {
+        self.answer_human_decision(decision_id, answer, expected_version, actor_id, request_id)
+            .await
+    }
+
+    pub async fn answer_decision_typed(
+        &self,
+        decision_id: Uuid,
+        answer: &str,
+        expected_version: i64,
+        actor_id: Uuid,
+        request_id: Uuid,
+    ) -> Result<HumanDecisionResponseDto, RemoteError> {
+        self.answer_human_decision_typed(
+            decision_id,
+            answer,
+            expected_version,
+            actor_id,
+            request_id,
+        )
+        .await
+    }
+
+    pub async fn cancel_human_decision(
+        &self,
+        decision_id: Uuid,
+        expected_version: i64,
+        actor_id: Uuid,
+        request_id: Uuid,
+    ) -> Result<Value, RemoteError> {
+        self.transition_human_decision(
+            decision_id,
+            "cancel",
+            expected_version,
+            actor_id,
+            request_id,
+        )
+        .await
+    }
+
+    pub async fn cancel_human_decision_typed(
+        &self,
+        decision_id: Uuid,
+        expected_version: i64,
+        actor_id: Uuid,
+        request_id: Uuid,
+    ) -> Result<HumanDecisionResponseDto, RemoteError> {
+        typed_response(
+            self.cancel_human_decision(decision_id, expected_version, actor_id, request_id)
+                .await?,
+        )
+    }
+
+    pub async fn cancel_decision(
+        &self,
+        decision_id: Uuid,
+        expected_version: i64,
+        actor_id: Uuid,
+        request_id: Uuid,
+    ) -> Result<Value, RemoteError> {
+        self.cancel_human_decision(decision_id, expected_version, actor_id, request_id)
+            .await
+    }
+
+    pub async fn cancel_decision_typed(
+        &self,
+        decision_id: Uuid,
+        expected_version: i64,
+        actor_id: Uuid,
+        request_id: Uuid,
+    ) -> Result<HumanDecisionResponseDto, RemoteError> {
+        self.cancel_human_decision_typed(decision_id, expected_version, actor_id, request_id)
+            .await
+    }
+
+    pub async fn expire_human_decision(
+        &self,
+        decision_id: Uuid,
+        expected_version: i64,
+        actor_id: Uuid,
+        request_id: Uuid,
+    ) -> Result<Value, RemoteError> {
+        self.transition_human_decision(
+            decision_id,
+            "expire",
+            expected_version,
+            actor_id,
+            request_id,
+        )
+        .await
+    }
+
+    pub async fn expire_human_decision_typed(
+        &self,
+        decision_id: Uuid,
+        expected_version: i64,
+        actor_id: Uuid,
+        request_id: Uuid,
+    ) -> Result<HumanDecisionResponseDto, RemoteError> {
+        typed_response(
+            self.expire_human_decision(decision_id, expected_version, actor_id, request_id)
+                .await?,
+        )
+    }
+
+    pub async fn expire_decision(
+        &self,
+        decision_id: Uuid,
+        expected_version: i64,
+        actor_id: Uuid,
+        request_id: Uuid,
+    ) -> Result<Value, RemoteError> {
+        self.expire_human_decision(decision_id, expected_version, actor_id, request_id)
+            .await
+    }
+
+    pub async fn expire_decision_typed(
+        &self,
+        decision_id: Uuid,
+        expected_version: i64,
+        actor_id: Uuid,
+        request_id: Uuid,
+    ) -> Result<HumanDecisionResponseDto, RemoteError> {
+        self.expire_human_decision_typed(decision_id, expected_version, actor_id, request_id)
+            .await
+    }
+
+    async fn transition_human_decision(
+        &self,
+        decision_id: Uuid,
+        transition: &str,
+        expected_version: i64,
+        actor_id: Uuid,
+        request_id: Uuid,
+    ) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.post(api_url(
+                &self.base_url,
+                &format!("/decisions/{decision_id}/{transition}"),
+            )?))
+            .json(&TransitionHumanDecisionRequest {
+                request_id,
+                expected_version,
+                actor_id,
+            })
             .send()
             .await
             .map_err(|_| RemoteError::Transport)?;
@@ -1777,4 +2502,8 @@ impl RemoteClient {
         }
         Ok(stream)
     }
+}
+
+fn typed_response<T: DeserializeOwned>(value: Value) -> Result<T, RemoteError> {
+    serde_json::from_value(value).map_err(|_| RemoteError::InvalidResponse)
 }

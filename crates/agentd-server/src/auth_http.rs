@@ -32,6 +32,8 @@ pub(crate) async fn hello(State(state): State<AppState>) -> Result<Json<HelloRes
             "run_mcp_config",
             "project_worktree_root",
             "outbox_effects",
+            "message_deliveries",
+            "human_decisions",
         ],
     }))
 }
@@ -151,6 +153,8 @@ pub(crate) fn protocol_capabilities() -> Vec<String> {
         "run_mcp_config",
         "project_worktree_root",
         "outbox_effects",
+        "message_deliveries",
+        "human_decisions",
     ]
     .into_iter()
     .map(str::to_string)
@@ -167,6 +171,11 @@ const ALLOWED_SCOPES: &[&str] = &[
     "file:read",
     "file:write",
     "host:admin",
+    "delivery:read",
+    "delivery:write",
+    "decision:read",
+    "decision:write",
+    "decision:answer",
 ];
 pub(crate) const DEFAULT_PAIR_SCOPES: &[&str] = &[
     "host:read",

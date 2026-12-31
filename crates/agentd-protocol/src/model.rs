@@ -1,6 +1,6 @@
 use agentd_domain::{
     AgentKind, Artifact, BotId, BotMemoryNote, BotMemorySearchHit, BotRun, DomainEvent, Host,
-    Message, OutboxEffect, Project, ProjectId, Task, Worktree, WorktreeId,
+    Message, OutboxEffect, Project, ProjectId, Task, TaskId, Worktree, WorktreeId,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -236,6 +236,155 @@ pub struct ProjectToolCallResponseDto {
     pub result: Value,
 }
 
+/// The persisted lifecycle state of one message delivery.  This mirrors the
+/// storage enum while keeping the public protocol independent of SQLite.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageDeliveryStatusDto {
+    Pending,
+    Accepted,
+    Ignored,
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MessageDeliveryDto {
+    pub id: Uuid,
+    pub project_id: ProjectId,
+    pub message_id: Uuid,
+    pub bot_id: Option<BotId>,
+    pub task_id: Option<TaskId>,
+    pub run_id: Option<Uuid>,
+    pub status: MessageDeliveryStatusDto,
+    pub attempt: i64,
+    pub request_id: Uuid,
+    pub version: i64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MessageDeliveryResponseDto {
+    pub protocol: u32,
+    pub delivery: MessageDeliveryDto,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MessageDeliveriesResponseDto {
+    pub protocol: u32,
+    pub project_id: ProjectId,
+    pub deliveries: Vec<MessageDeliveryDto>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HumanDecisionStatusDto {
+    Pending,
+    Answered,
+    Expired,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HumanDecisionDto {
+    pub id: Uuid,
+    pub project_id: ProjectId,
+    pub question: String,
+    pub options: Vec<String>,
+    pub default_option: Option<String>,
+    pub status: HumanDecisionStatusDto,
+    pub answer: Option<String>,
+    pub request_id: Uuid,
+    pub version: i64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HumanDecisionResponseDto {
+    pub protocol: u32,
+    pub decision: HumanDecisionDto,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HumanDecisionsResponseDto {
+    pub protocol: u32,
+    pub project_id: ProjectId,
+    pub decisions: Vec<HumanDecisionDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateMessageDeliveryRequestDto {
+    pub request_id: Uuid,
+    pub message_id: Uuid,
+    #[serde(default)]
+    pub bot_id: Option<BotId>,
+    #[serde(default)]
+    pub task_id: Option<TaskId>,
+    #[serde(default)]
+    pub actor_role: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransitionMessageDeliveryRequestDto {
+    pub request_id: Uuid,
+    pub expected_version: i64,
+    pub status: MessageDeliveryStatusDto,
+    #[serde(default)]
+    pub run_id: Option<Uuid>,
+    #[serde(default)]
+    pub actor_role: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BindMessageDeliveryRunRequestDto {
+    pub request_id: Uuid,
+    pub expected_version: i64,
+    pub run_id: Uuid,
+    #[serde(default)]
+    pub actor_role: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IncrementMessageDeliveryAttemptRequestDto {
+    pub request_id: Uuid,
+    pub expected_version: i64,
+    #[serde(default)]
+    pub actor_role: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateHumanDecisionRequestDto {
+    pub request_id: Uuid,
+    pub question: String,
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub default_option: Option<String>,
+    #[serde(default)]
+    pub actor_role: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AnswerHumanDecisionRequestDto {
+    pub request_id: Uuid,
+    pub expected_version: i64,
+    pub answer: String,
+    pub actor_id: Uuid,
+    #[serde(default)]
+    pub actor_role: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransitionHumanDecisionRequestDto {
+    pub request_id: Uuid,
+    pub expected_version: i64,
+    pub actor_id: Uuid,
+    #[serde(default)]
+    pub actor_role: Option<String>,
+}
+
 fn default_protocol() -> u32 {
     crate::PROTOCOL_VERSION
 }
@@ -373,6 +522,10 @@ pub struct SecretEnvBinding {
 pub struct StartAgentRunRequest {
     #[serde(default = "default_protocol")]
     pub protocol: u32,
+    /// Optional idempotency identity for a launch intent.  Older clients may
+    /// omit it and retain the original launch semantics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<Uuid>,
     pub command_override: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
@@ -390,6 +543,7 @@ impl Default for StartAgentRunRequest {
     fn default() -> Self {
         Self {
             protocol: crate::PROTOCOL_VERSION,
+            request_id: None,
             command_override: None,
             args: Vec::new(),
             task_prompt: None,
@@ -474,6 +628,7 @@ mod tests {
         }))
         .expect("request deserializes");
         assert_eq!(request.protocol, crate::PROTOCOL_VERSION);
+        assert!(request.request_id.is_none());
         assert_eq!(request.model.as_deref(), Some("o4-mini"));
         assert!(request.auto_attach_mcp);
         assert_eq!(request.env_secret_refs.len(), 1);
@@ -486,12 +641,24 @@ mod tests {
             "openai.api-key"
         );
         assert!(!serialized.to_string().contains("OPENAI_API_KEY_VALUE"));
+
+        let request_id = Uuid::new_v4();
+        let request: StartAgentRunRequest = serde_json::from_value(serde_json::json!({
+            "request_id": request_id,
+        }))
+        .expect("request id deserializes");
+        assert_eq!(request.request_id, Some(request_id));
+        assert_eq!(
+            serde_json::to_value(request).expect("request id serializes")["request_id"],
+            request_id.to_string()
+        );
     }
 
     #[test]
     fn start_agent_request_defaults_without_new_fields() {
         let request: StartAgentRunRequest = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(request.protocol, crate::PROTOCOL_VERSION);
+        assert!(request.request_id.is_none());
         assert!(request.model.is_none());
         assert!(!request.auto_attach_mcp);
         let serialized = serde_json::to_value(request).unwrap();

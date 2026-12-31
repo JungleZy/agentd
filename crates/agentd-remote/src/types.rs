@@ -233,6 +233,8 @@ pub struct StartAgentRequest {
     #[serde(default = "default_protocol")]
     pub protocol: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_override: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
@@ -258,6 +260,7 @@ impl Default for StartAgentRequest {
     fn default() -> Self {
         Self {
             protocol: PROTOCOL_VERSION,
+            request_id: None,
             command_override: None,
             args: Vec::new(),
             task_prompt: None,
@@ -270,6 +273,83 @@ impl Default for StartAgentRequest {
 
 /// Alias retained for code that names the payload after the adapter options.
 pub type AgentLaunchRequest = StartAgentRequest;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageDeliveryStatusDto {
+    Pending,
+    Accepted,
+    Ignored,
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MessageDeliveryDto {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub message_id: Uuid,
+    pub bot_id: Option<Uuid>,
+    pub task_id: Option<Uuid>,
+    pub run_id: Option<Uuid>,
+    pub status: MessageDeliveryStatusDto,
+    pub attempt: i64,
+    pub request_id: Uuid,
+    pub version: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MessageDeliveryResponseDto {
+    pub protocol: u32,
+    pub delivery: MessageDeliveryDto,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MessageDeliveriesResponseDto {
+    pub protocol: u32,
+    pub project_id: Uuid,
+    pub deliveries: Vec<MessageDeliveryDto>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HumanDecisionStatusDto {
+    Pending,
+    Answered,
+    Expired,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HumanDecisionDto {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub question: String,
+    pub options: Vec<String>,
+    pub default_option: Option<String>,
+    pub status: HumanDecisionStatusDto,
+    pub answer: Option<String>,
+    pub request_id: Uuid,
+    pub version: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HumanDecisionResponseDto {
+    pub protocol: u32,
+    pub decision: HumanDecisionDto,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HumanDecisionsResponseDto {
+    pub protocol: u32,
+    pub project_id: Uuid,
+    pub decisions: Vec<HumanDecisionDto>,
+}
 
 #[derive(Debug, Error)]
 pub enum RemoteError {
@@ -378,6 +458,62 @@ pub(crate) struct CreateMessageRequest {
     pub(crate) sender_bot_id: Option<Uuid>,
     pub(crate) recipient_bot_id: Option<Uuid>,
     pub(crate) body: String,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct CreateMessageDeliveryRequest {
+    pub(crate) request_id: Uuid,
+    pub(crate) message_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) bot_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) task_id: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct TransitionMessageDeliveryRequest {
+    pub(crate) request_id: Uuid,
+    pub(crate) expected_version: i64,
+    pub(crate) status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) run_id: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct BindMessageDeliveryRunRequest {
+    pub(crate) request_id: Uuid,
+    pub(crate) expected_version: i64,
+    pub(crate) run_id: Uuid,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct IncrementMessageDeliveryAttemptRequest {
+    pub(crate) request_id: Uuid,
+    pub(crate) expected_version: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct CreateHumanDecisionRequest<'a> {
+    pub(crate) request_id: Uuid,
+    pub(crate) question: &'a str,
+    pub(crate) options: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) default_option: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct AnswerHumanDecisionRequest<'a> {
+    pub(crate) request_id: Uuid,
+    pub(crate) expected_version: i64,
+    pub(crate) answer: &'a str,
+    pub(crate) actor_id: Uuid,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct TransitionHumanDecisionRequest {
+    pub(crate) request_id: Uuid,
+    pub(crate) expected_version: i64,
+    pub(crate) actor_id: Uuid,
 }
 
 #[derive(Debug, Serialize)]

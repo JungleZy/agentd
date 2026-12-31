@@ -97,6 +97,14 @@ pub fn router_with_state(state: AppState) -> Router {
             get(list_messages).post(create_message),
         )
         .route(
+            "/api/v1/projects/{project_id}/deliveries",
+            get(list_message_deliveries).post(create_message_delivery),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/decisions",
+            get(list_human_decisions).post(create_human_decision),
+        )
+        .route(
             "/api/v1/runs/{run_id}/messages",
             get(list_run_messages).post(create_run_message),
         )
@@ -204,6 +212,35 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/api/v1/runs/{run_id}/terminal", get(terminal_socket))
         .route("/api/v1/tasks/{task_id}/transition", post(transition_task))
         .route("/api/v1/tasks/{task_id}/retry", post(retry_task))
+        .route(
+            "/api/v1/deliveries/{delivery_id}",
+            get(get_message_delivery),
+        )
+        .route(
+            "/api/v1/deliveries/{delivery_id}/transition",
+            post(transition_message_delivery),
+        )
+        .route(
+            "/api/v1/deliveries/{delivery_id}/bind-run",
+            post(bind_message_delivery_run),
+        )
+        .route(
+            "/api/v1/deliveries/{delivery_id}/attempt",
+            post(increment_message_delivery_attempt),
+        )
+        .route("/api/v1/decisions/{decision_id}", get(get_human_decision))
+        .route(
+            "/api/v1/decisions/{decision_id}/answer",
+            post(answer_human_decision),
+        )
+        .route(
+            "/api/v1/decisions/{decision_id}/cancel",
+            post(cancel_human_decision),
+        )
+        .route(
+            "/api/v1/decisions/{decision_id}/expire",
+            post(expire_human_decision),
+        )
         .route(
             "/api/v1/tasks/{task_id}/delivery",
             post(transition_delivery),
