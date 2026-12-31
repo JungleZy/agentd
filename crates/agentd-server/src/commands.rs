@@ -1,4 +1,16 @@
-use super::*;
+pub(crate) fn safe_command_name(command: &str) -> &'static str {
+    match command {
+        "ping" => "ping",
+        "snapshot" => "snapshot",
+        "events.replay" => "events.replay",
+        "project.schedule" => "project.schedule",
+        "task.add_dependency" => "task.add_dependency",
+        "task.assign" => "task.assign",
+        "run.input" => "run.input",
+        "run.stop" => "run.stop",
+        _ => "unknown",
+    }
+}
 
 pub(crate) async fn commands(
     State(state): State<AppState>,
@@ -18,10 +30,11 @@ pub(crate) async fn commands(
     }
     // Persist the command intent before any external side effect. Repeated request
     // IDs reuse the durable operation and never execute the side effect twice.
+    let command_name = safe_command_name(&request.command);
     let operation = state.database.create_or_get_operation(
         request.request_id,
-        format!("command.{}", request.command),
-        serde_json::json!({"command": request.command}),
+        format!("command.{command_name}"),
+        serde_json::json!({"command": command_name}),
     )?;
     if !matches!(operation.status, agentd_storage::OperationStatus::Succeeded) {
         if matches!(

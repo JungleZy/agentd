@@ -4927,3 +4927,19 @@ fn git_push_failure_transitions_operation_to_failed() {
     assert_eq!(failed.status, agentd_storage::OperationStatus::Failed);
     assert_eq!(failed.error_code.as_deref(), Some("git_push_failed"));
 }
+
+#[test]
+fn command_operation_intent_redacts_free_form_command_text() {
+    let database = Database::open_in_memory().expect("database opens");
+    let token = "secret-token-value";
+    let name = super::commands::safe_command_name(&format!("run.stop {token}"));
+    let operation = database
+        .create_or_get_operation(
+            Uuid::new_v4(),
+            format!("command.{name}"),
+            serde_json::json!({"command": name}),
+        )
+        .expect("operation creates");
+    assert!(!operation.intent_json.contains(token));
+    assert!(!operation.kind.contains(token));
+}
