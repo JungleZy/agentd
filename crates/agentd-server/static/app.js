@@ -2796,6 +2796,30 @@
     renderCommandPalette();
   }
 
+  function renderProjectHomeSummary(project) {
+    const container = $('project-home-summary');
+    if (!container || !project) return;
+    const formatter = chatStateApi();
+    const summary = formatter.buildProjectHomeSummary?.({
+      ...state.data,
+      collaborationState: state.collaborationState,
+      project,
+    }, { hostId: activeHost()?.id || '', projectId: project.id }) || {};
+    const entries = [
+      ['host-qualified project', summary.hostQualifiedProjectId || project.id],
+      ['active runs', summary.activeRuns || 0],
+      ['pending deliveries', summary.pendingDeliveries || 0],
+      ['Needs You', summary.needsYou || 0],
+      ['needs_reconcile', summary.needsReconcile || 0],
+    ];
+    container.replaceChildren(...entries.map(([label, value]) => {
+      const item = document.createElement('div'); item.className = 'project-home-summary-item';
+      const strong = document.createElement('strong'); strong.textContent = String(value); item.appendChild(strong);
+      const small = document.createElement('small'); small.textContent = label; item.appendChild(small); return item;
+    }));
+    container.hidden = false;
+  }
+
   function selectProject(projectId) {
     if (state.activeProjectId !== projectId) {
       clearWorktreeDiff();
@@ -2824,6 +2848,7 @@
     $('project-name').textContent = project.name;
     $('project-path').textContent = project.root_path;
     $('project-stats').innerHTML = `<div><strong>${bots.length}</strong><small>Bots</small></div><div><strong>${tasks.length}</strong><small>任务</small></div><div><strong>${(state.data.runs || []).filter((run) => run.project_id === project.id).length}</strong><small>Runs</small></div>`;
+    renderProjectHomeSummary(project);
     $('bots-list').innerHTML = bots.length ? bots.map((bot) => `<article class="resource-card" data-bot-id="${escapeHtml(bot.id)}"><strong>${escapeHtml(bot.name)}</strong><small>${escapeHtml(bot.role)}</small><span class="tag">${escapeHtml(bot.agent_kind)}</span><div class="resource-card-actions"><button class="button ghost small" type="button" data-action="bot-memory" data-id="${escapeHtml(bot.id)}">灵魂与记忆</button></div></article>`).join('') : '<p class="no-data">还没有 Bot，先添加一个角色。</p>';
     $('task-assignee').innerHTML = `<option value="">未分配</option>${bots.map((bot) => `<option value="${escapeHtml(bot.id)}">${escapeHtml(bot.name)} · ${escapeHtml(bot.role)}</option>`).join('')}`;
     renderTaskList(project, tasks);

@@ -1482,6 +1482,31 @@
     return cards.sort(collaborationCardSort);
   }
 
+  // Build the project landing summary exclusively from host snapshot/event data.
+  // Callers may pass either the project record or the complete snapshot.
+  function buildProjectHomeSummary(snapshot = {}, { hostId = '', projectId = '' } = {}) {
+    const source = snapshot && typeof snapshot === 'object' ? snapshot : {};
+    const project = source.project || (Array.isArray(source.projects)
+      ? source.projects.find((item) => String(item?.id || '') === String(projectId)) : source);
+    const selectedId = String(projectId || project?.id || source.active_project_id || '').trim();
+    const qualified = String(project?.host_qualified_id || source.host_qualified_project_id ||
+      (hostId && selectedId ? `${hostId}:${selectedId}` : selectedId)).trim();
+    const runs = Array.isArray(source.runs) ? source.runs : Array.isArray(project?.runs) ? project.runs : [];
+    const activeRuns = runs.filter((run) => ['queued', 'starting', 'running', 'waiting_user', 'stopping'].includes(
+      String(run?.status || run?.state || '').toLowerCase(),
+    )).length;
+    const collaboration = source.collaborationState || source.collaboration || {};
+    const deliveries = Object.values(collaboration.deliveries || {});
+    const pendingDeliveries = deliveries.filter((delivery) => ['pending', 'accepted', 'running'].includes(
+      String(delivery?.status || '').toLowerCase(),
+    )).length;
+    const decisions = Object.values(collaboration.decisions || source.needs_you || {});
+    const needsYou = decisions.filter((decision) => String(decision?.status || 'pending').toLowerCase() === 'pending').length;
+    const operations = Object.values(collaboration.operations || {});
+    const needsReconcile = operations.filter((operation) => String(operation?.status || '').toLowerCase() === 'needs_reconcile').length;
+    return { projectId: selectedId, hostQualifiedProjectId: qualified, activeRuns, pendingDeliveries, needsYou, needsReconcile };
+  }
+
   const selectCollaborationCards = buildCollaborationCards;
 
   function buildDeliveryRetryRequest(receipt = {}, projectId = '', delivery = null) {
@@ -2063,6 +2088,7 @@
     seedCollaborationState,
     mergeCollaborationEvents,
     buildCollaborationCards,
+    buildProjectHomeSummary,
     selectCollaborationCards,
     buildDeliveryRetryRequest,
     buildRetryRequest,
