@@ -424,6 +424,80 @@ impl RemoteClient {
             .map_err(|_| RemoteError::InvalidResponse)
     }
 
+    pub async fn update_project_merge_policy(
+        &self,
+        project_id: Uuid,
+        expected_version: i64,
+        merge_policy: &str,
+    ) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.patch(api_url(
+                &self.base_url,
+                &format!("/projects/{project_id}/policy"),
+            )?))
+            .json(&json!({
+                "expected_version": expected_version,
+                "merge_policy": merge_policy,
+            }))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn update_task_merge_policy(
+        &self,
+        task_id: Uuid,
+        expected_version: i64,
+        merge_policy_override: Option<&str>,
+    ) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.patch(api_url(
+                &self.base_url,
+                &format!("/tasks/{task_id}/policy"),
+            )?))
+            .json(&json!({
+                "expected_version": expected_version,
+                "merge_policy_override": merge_policy_override,
+            }))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
+    pub async fn schedule_and_provision(
+        &self,
+        project_id: Uuid,
+        coordinator_bot_id: Uuid,
+        base_branch: Option<&str>,
+        auto_create_worktree: bool,
+    ) -> Result<Value, RemoteError> {
+        let response = self
+            .authorized(self.client.post(api_url(
+                &self.base_url,
+                &format!("/projects/{project_id}/schedule-provision"),
+            )?))
+            .json(&json!({
+                "coordinator_bot_id": coordinator_bot_id,
+                "base_branch": base_branch,
+                "auto_create_worktree": auto_create_worktree,
+            }))
+            .send()
+            .await
+            .map_err(|_| RemoteError::Transport)?;
+        checked_response(response)?
+            .json::<Value>()
+            .await
+            .map_err(|_| RemoteError::InvalidResponse)
+    }
+
     pub async fn list_project_tools(
         &self,
         project_id: Uuid,

@@ -62,6 +62,36 @@ pub(crate) async fn assign_task(
     Ok(Json(json!({ "task": task })))
 }
 
+pub(crate) async fn update_project_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<ProjectId>,
+    Json(request): Json<UpdateProjectPolicyRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    authenticate(&headers, &state, "project:write")?;
+    let project = state.database.update_project_merge_policy(
+        project_id,
+        request.expected_version,
+        request.merge_policy,
+    )?;
+    Ok(Json(json!({ "project": project })))
+}
+
+pub(crate) async fn update_task_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(task_id): Path<TaskId>,
+    Json(request): Json<UpdateTaskPolicyRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    authenticate(&headers, &state, "task:write")?;
+    let task = state.database.update_task_merge_policy(
+        task_id,
+        request.expected_version,
+        request.merge_policy_override,
+    )?;
+    Ok(Json(json!({ "task": task })))
+}
+
 pub(crate) async fn list_task_dependencies(
     State(state): State<AppState>,
     headers: HeaderMap,

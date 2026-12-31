@@ -14,6 +14,24 @@ pub type ArtifactId = Uuid;
 pub type ArtifactUploadId = Uuid;
 pub type MessageId = Uuid;
 
+/// The policy used when deciding whether a proposed delivery may be approved.
+///
+/// This type lives in the domain crate so persisted projects, tasks, protocol
+/// adapters, and orchestration all share the same wire-compatible values.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MergePolicy {
+    /// A human with the delivery approval scope must approve the delivery.
+    #[default]
+    Manual,
+    /// Approval can happen after the required tests have passed.
+    AutoAfterTests,
+    /// Approval can happen after review has been approved.
+    AutoAfterReview,
+    /// The coordinator must explicitly recommend approval.
+    CoordinatorDecides,
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentKind {
@@ -33,6 +51,8 @@ pub struct Project {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub version: i64,
+    #[serde(default)]
+    pub merge_policy: MergePolicy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -189,6 +209,8 @@ pub struct Task {
     pub status: TaskStatus,
     pub delivery_status: DeliveryStatus,
     pub assignee_bot_id: Option<BotId>,
+    #[serde(default)]
+    pub merge_policy_override: Option<MergePolicy>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub version: i64,

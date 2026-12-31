@@ -8,6 +8,8 @@ use thiserror::Error;
 pub struct DispatchRecord {
     pub task: Task,
     pub run: BotRun,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -85,7 +87,11 @@ impl CoordinatorScheduler {
                 .database
                 .dispatch_task(project_id, task.id, bot_id, None)
             {
-                Ok((task, run)) => result.dispatched.push(DispatchRecord { task, run }),
+                Ok((task, run)) => result.dispatched.push(DispatchRecord {
+                    task,
+                    run,
+                    worktree_error: None,
+                }),
                 Err(error) if is_expected_block(&error) => result.blocked.push(BlockedTask {
                     task_id: task.id,
                     reason: error.to_string(),

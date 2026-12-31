@@ -4163,6 +4163,165 @@ async fn delivery_evaluate_endpoint_applies_policies_and_rejects_workers() {
 }
 
 #[tokio::test]
+async fn delivery_evaluation_uses_persisted_policies_when_omitted() {
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let (project_id, _, task) = create_proposed_delivery_fixture(&database, "persisted-policy");
+    let project = database.get_project(project_id).expect("project loads");
+    let project = database
+        .update_project_merge_policy(project.id, project.version, MergePolicy::AutoAfterTests)
+        .expect("project policy updates");
+    let (_, token) = issue_test_client(&database);
+    let response = router(database.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/tasks/{}/delivery/evaluate", task.id))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "expected_version": task.version,
+                        "tests_passed": true,
+                        "actor_role": "authorized_user"
+                    })
+                    .to_string(),
+                ))
+                .expect("evaluation request builds"),
+        )
+        .await
+        .expect("evaluation responds");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("evaluation body reads"),
+    )
+    .expect("evaluation body parses");
+    assert_eq!(body["effective_policy"], "auto_after_tests");
+    assert_eq!(body["decision"], "approve");
+    assert_eq!(project.merge_policy, MergePolicy::AutoAfterTests);
+}
+
+#[tokio::test]
+async fn schedule_provision_creates_and_binds_managed_worktree() {
+    let root = std::env::temp_dir().join(format!("agentd-schedule-provision-{}", Uuid::new_v4()));
+    tokio::fs::create_dir_all(&root)
+        .await
+        .expect("project root creates");
+    let run_git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(["-C", root.to_str().expect("utf8 root")])
+            .args(args)
+            .output()
+            .expect("git runs")
+    };
+    assert!(run_git(&["init", "-b", "main"]).status.success());
+    std::fs::write(root.join("README.md"), "initial\n").expect("file writes");
+    assert!(run_git(&["add", "."]).status.success());
+    assert!(run_git(&[
+        "-c",
+        "user.name=agentd-test",
+        "-c",
+        "user.email=agentd-test@example.com",
+        "commit",
+        "-m",
+        "initial",
+    ])
+    .status
+    .success());
+
+    let database = Arc::new(Database::open_in_memory().expect("database opens"));
+    let project = database
+        .create_project(
+            "Schedule Project".to_string(),
+            root.to_string_lossy().to_string(),
+        )
+        .expect("project creates");
+    let coordinator = database
+        .create_bot(
+            project.id,
+            "coordinator".to_string(),
+            "coordinator".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("coordinator creates");
+    let worker = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "developer".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("worker creates");
+    let task = database
+        .create_task(
+            project.id,
+            "Implement Feature".to_string(),
+            String::new(),
+            Some(worker.id),
+        )
+        .expect("task creates");
+    database
+        .transition_task(task.id, task.version, TaskStatus::Ready)
+        .expect("task becomes ready");
+    let (_, token) = issue_test_client(&database);
+    let response = router(database.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/projects/{}/schedule-provision",
+                    project.id
+                ))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "coordinator_bot_id": coordinator.id,
+                        "base_branch": "main"
+                    })
+                    .to_string(),
+                ))
+                .expect("schedule request builds"),
+        )
+        .await
+        .expect("schedule responds");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("schedule body reads"),
+    )
+    .expect("schedule body parses");
+    assert_eq!(body["dispatched"].as_array().map(Vec::len), Some(1));
+    assert!(body["dispatched"][0].get("worktree_error").is_none());
+    let run = database
+        .list_runs(project.id)
+        .expect("runs list")
+        .pop()
+        .unwrap();
+    let worktree_path = run.worktree_path.clone().expect("run binds worktree");
+    assert!(worktree_path.contains(".agentd-worktrees"));
+    assert_eq!(
+        database
+            .list_worktrees(project.id)
+            .expect("worktrees list")
+            .len(),
+        1
+    );
+    let worktree = database.list_worktrees(project.id).expect("worktrees list")[0].clone();
+    assert!(worktree.branch.starts_with("agentd/schedule-project/"));
+    assert_eq!(worktree.status, WorktreeStatus::Ready);
+    GitWorktreeManager
+        .remove(&root, &worktree.path, false)
+        .await
+        .expect("managed worktree removes");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn project_tools_endpoints_enforce_scope_role_and_project() {
     let database = Arc::new(Database::open_in_memory().expect("database opens"));
     let project = database

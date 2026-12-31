@@ -122,6 +122,239 @@ pub(crate) async fn create_worktree(
     }
 }
 
+pub(crate) async fn schedule_and_provision(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<ProjectId>,
+    Json(request): Json<ScheduleProvisionRequest>,
+) -> Result<Json<ScheduleResult>, ApiError> {
+    // Scheduling changes both project-owned and task-owned state. Require both
+    // scopes instead of accepting either one as sufficient.
+    authenticate(&headers, &state, "task:write")?;
+    authenticate(&headers, &state, "project:write")?;
+    let project = state.database.get_project(project_id)?;
+    if request
+        .base_branch
+        .as_deref()
+        .is_some_and(|branch| branch.trim().is_empty() || branch.starts_with('-'))
+    {
+        return Err(ApiError::BadRequest(
+            "base_branch must be a non-empty Git ref".to_string(),
+        ));
+    }
+    let mut result = CoordinatorScheduler::new(state.database.clone())
+        .schedule_project(project_id, request.coordinator_bot_id)
+        .map_err(map_scheduler_error)?;
+    if !request.auto_create_worktree || result.dispatched.is_empty() {
+        return Ok(Json(result));
+    }
+
+    let project_root = match state
+        .worktrees
+        .validate_repository(&project.root_path)
+        .await
+    {
+        Ok(path) => path,
+        Err(_) => {
+            for dispatch in &mut result.dispatched {
+                dispatch.worktree_error = Some("project root is not a valid Git repository".into());
+            }
+            return Ok(Json(result));
+        }
+    };
+    let allowed_root = project_root
+        .parent()
+        .unwrap_or_else(|| FsPath::new("."))
+        .join(".agentd-worktrees")
+        .join(project.id.to_string());
+    if let Err(error) = tokio::fs::create_dir_all(&allowed_root).await {
+        let diagnostic = public_worktree_error(&WorktreeError::Io(error));
+        for dispatch in &mut result.dispatched {
+            dispatch.worktree_error = Some(diagnostic.clone());
+        }
+        return Ok(Json(result));
+    }
+    let canonical_allowed_root = match tokio::fs::canonicalize(&allowed_root).await {
+        Ok(path) => match state.worktrees.candidate_path(&project_root, path) {
+            Ok(path) if path == allowed_root => path,
+            Ok(_) => {
+                for dispatch in &mut result.dispatched {
+                    dispatch.worktree_error =
+                        Some("managed worktree root traverses a symlink".into());
+                }
+                return Ok(Json(result));
+            }
+            Err(_) => {
+                for dispatch in &mut result.dispatched {
+                    dispatch.worktree_error =
+                        Some("managed worktree root traverses a symlink".into());
+                }
+                return Ok(Json(result));
+            }
+        },
+        Err(error) => {
+            let diagnostic = public_worktree_error(&WorktreeError::Io(error));
+            for dispatch in &mut result.dispatched {
+                dispatch.worktree_error = Some(diagnostic.clone());
+            }
+            return Ok(Json(result));
+        }
+    };
+
+    let project_slug = slug_component(&project.name);
+    for dispatch in &mut result.dispatched {
+        let task_id = dispatch.task.id;
+        let active_worktree =
+            state
+                .database
+                .list_worktrees(project_id)?
+                .into_iter()
+                .find(|worktree| {
+                    worktree.task_id == Some(task_id)
+                        && matches!(
+                            worktree.status,
+                            WorktreeStatus::Ready
+                                | WorktreeStatus::Active
+                                | WorktreeStatus::Review
+                                | WorktreeStatus::Retained
+                        )
+                });
+        if let Some(worktree) = active_worktree {
+            match state.database.bind_run_worktree(
+                dispatch.run.id,
+                dispatch.run.version,
+                worktree.path,
+            ) {
+                Ok(run) => dispatch.run = run,
+                Err(error) => dispatch.worktree_error = Some(public_storage_worktree_error(&error)),
+            }
+            continue;
+        }
+        let short_task_id = task_id.simple().to_string()[..8].to_string();
+        let task_slug = slug_component(&dispatch.task.title);
+        let fragment = format!("{short_task_id}-{task_slug}");
+        let branch = format!("agentd/{project_slug}/{fragment}");
+        let path = canonical_allowed_root.join(&fragment);
+        let path = match state
+            .worktrees
+            .resolve_path(&project.root_path, &path)
+            .await
+        {
+            Ok(path) if path.starts_with(&canonical_allowed_root) => path,
+            Ok(_) => {
+                dispatch.worktree_error =
+                    Some("managed worktree path is outside the project root".into());
+                continue;
+            }
+            Err(error) => {
+                dispatch.worktree_error = Some(public_worktree_error(&error));
+                continue;
+            }
+        };
+        let record = match state.database.create_worktree_record(
+            project_id,
+            Some(task_id),
+            path.to_string_lossy().to_string(),
+            branch.clone(),
+            WorktreeStatus::Provisioning,
+        ) {
+            Ok(record) => record,
+            Err(error) => {
+                dispatch.worktree_error = Some(public_storage_worktree_error(&error));
+                continue;
+            }
+        };
+        match state
+            .worktrees
+            .create(
+                &project.root_path,
+                &path,
+                &branch,
+                request.base_branch.as_deref(),
+            )
+            .await
+        {
+            Ok(_) => match state.database.update_worktree_status(
+                record.id,
+                record.version,
+                WorktreeStatus::Ready,
+            ) {
+                Ok(_) => match state.database.bind_run_worktree(
+                    dispatch.run.id,
+                    dispatch.run.version,
+                    path.to_string_lossy().to_string(),
+                ) {
+                    Ok(run) => dispatch.run = run,
+                    Err(error) => {
+                        dispatch.worktree_error = Some(public_storage_worktree_error(&error))
+                    }
+                },
+                Err(error) => dispatch.worktree_error = Some(public_storage_worktree_error(&error)),
+            },
+            Err(error) => {
+                let _ = state.database.update_worktree_status(
+                    record.id,
+                    record.version,
+                    WorktreeStatus::RetainedWithError,
+                );
+                dispatch.worktree_error = Some(public_worktree_error(&error));
+            }
+        }
+    }
+    Ok(Json(result))
+}
+
+fn map_scheduler_error(error: agentd_orchestration::OrchestrationError) -> ApiError {
+    match error {
+        agentd_orchestration::OrchestrationError::Storage(error) => ApiError::Storage(error),
+        agentd_orchestration::OrchestrationError::NotCoordinator => {
+            ApiError::BadRequest("bot is not a coordinator".to_string())
+        }
+        agentd_orchestration::OrchestrationError::CoordinatorProjectMismatch => {
+            ApiError::BadRequest("coordinator bot does not belong to project".to_string())
+        }
+    }
+}
+
+fn slug_component(value: &str) -> String {
+    let mut slug = String::new();
+    let mut previous_separator = false;
+    for character in value.chars().flat_map(char::to_lowercase) {
+        if character.is_ascii_alphanumeric() {
+            slug.push(character);
+            previous_separator = false;
+        } else if !previous_separator {
+            slug.push('-');
+            previous_separator = true;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    if slug.is_empty() {
+        "task".to_string()
+    } else {
+        slug.chars().take(48).collect()
+    }
+}
+
+fn public_storage_worktree_error(error: &StorageError) -> String {
+    match error {
+        StorageError::VersionConflict { .. } => "run changed while provisioning worktree".into(),
+        StorageError::AlreadyExists { .. } => "managed worktree already exists".into(),
+        _ => "unable to persist managed worktree".into(),
+    }
+}
+
+fn public_worktree_error(error: &WorktreeError) -> String {
+    match error {
+        WorktreeError::ProjectRootMissing(_) => "project root is not a valid Git repository".into(),
+        WorktreeError::WorktreeEqualsProjectRoot
+        | WorktreeError::WorktreeParentMissing(_)
+        | WorktreeError::GitCommand(_) => "Git worktree creation failed".into(),
+        WorktreeError::Io(_) => "managed worktree filesystem operation failed".into(),
+        _ => "managed worktree creation failed".into(),
+    }
+}
+
 pub(crate) async fn push_project(
     State(state): State<AppState>,
     headers: HeaderMap,

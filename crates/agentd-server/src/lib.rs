@@ -13,7 +13,7 @@ use agentd_execution::{
 use agentd_orchestration::{
     effective_merge_policy, evaluate_merge_policy, CoordinatorScheduler, MergeActorRole,
     MergeDecision, MergeEvaluationInput, MergePolicy, ProjectToolExecutor, ProjectToolRequest,
-    ToolActorContext, ToolActorRole, ToolError,
+    ScheduleResult, ToolActorContext, ToolActorRole, ToolError,
 };
 use agentd_protocol::{
     AgentCapabilitiesDto, AgentProbeListResponse, AgentProbeReportDto, BotSummary, CommandRequest,

@@ -32,7 +32,7 @@ pub(crate) fn find_task_tx(
 ) -> Result<Option<Task>, StorageError> {
     transaction
         .query_row(
-            "SELECT id, project_id, title, description, status, delivery_status, assignee_bot_id, created_at, updated_at, version FROM tasks WHERE id = ?1",
+            "SELECT id, project_id, title, description, status, delivery_status, assignee_bot_id, merge_policy_override, created_at, updated_at, version FROM tasks WHERE id = ?1",
             [task_id.to_string()],
             map_task,
         )
@@ -46,7 +46,7 @@ pub(crate) fn find_task(
 ) -> Result<Option<Task>, StorageError> {
     connection
         .query_row(
-            "SELECT id, project_id, title, description, status, delivery_status, assignee_bot_id, created_at, updated_at, version FROM tasks WHERE id = ?1",
+            "SELECT id, project_id, title, description, status, delivery_status, assignee_bot_id, merge_policy_override, created_at, updated_at, version FROM tasks WHERE id = ?1",
             [task_id.to_string()],
             map_task,
         )
@@ -114,6 +114,7 @@ pub(crate) fn map_project(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> 
         created_at: parse_time(row.get::<_, String>(3)?)?,
         updated_at: parse_time(row.get::<_, String>(4)?)?,
         version: row.get(5)?,
+        merge_policy: decode_merge_policy(row.get::<_, String>(6)?)?,
     })
 }
 
@@ -157,9 +158,13 @@ pub(crate) fn map_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
             .get::<_, Option<String>>(6)?
             .map(parse_uuid)
             .transpose()?,
-        created_at: parse_time(row.get::<_, String>(7)?)?,
-        updated_at: parse_time(row.get::<_, String>(8)?)?,
-        version: row.get(9)?,
+        merge_policy_override: row
+            .get::<_, Option<String>>(7)?
+            .map(decode_merge_policy)
+            .transpose()?,
+        created_at: parse_time(row.get::<_, String>(8)?)?,
+        updated_at: parse_time(row.get::<_, String>(9)?)?,
+        version: row.get(10)?,
     })
 }
 
@@ -333,6 +338,29 @@ pub(crate) fn decode_agent_kind(value: String) -> rusqlite::Result<AgentKind> {
         _ => Err(rusqlite::Error::InvalidColumnType(
             0,
             "agent_kind".to_string(),
+            rusqlite::types::Type::Text,
+        )),
+    }
+}
+
+pub(crate) fn encode_merge_policy(policy: agentd_domain::MergePolicy) -> &'static str {
+    match policy {
+        agentd_domain::MergePolicy::Manual => "manual",
+        agentd_domain::MergePolicy::AutoAfterTests => "auto_after_tests",
+        agentd_domain::MergePolicy::AutoAfterReview => "auto_after_review",
+        agentd_domain::MergePolicy::CoordinatorDecides => "coordinator_decides",
+    }
+}
+
+pub(crate) fn decode_merge_policy(value: String) -> rusqlite::Result<agentd_domain::MergePolicy> {
+    match value.as_str() {
+        "manual" => Ok(agentd_domain::MergePolicy::Manual),
+        "auto_after_tests" => Ok(agentd_domain::MergePolicy::AutoAfterTests),
+        "auto_after_review" => Ok(agentd_domain::MergePolicy::AutoAfterReview),
+        "coordinator_decides" => Ok(agentd_domain::MergePolicy::CoordinatorDecides),
+        _ => Err(rusqlite::Error::InvalidColumnType(
+            0,
+            "merge_policy".to_string(),
             rusqlite::types::Type::Text,
         )),
     }

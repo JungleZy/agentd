@@ -1,20 +1,9 @@
 use agentd_domain::{DeliveryStatus, TaskStatus};
 use serde::{Deserialize, Serialize};
 
-/// The policy used when deciding whether a proposed delivery may be approved.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum MergePolicy {
-    /// A human with the delivery approval scope must approve the delivery.
-    #[default]
-    Manual,
-    /// Approval can happen after the required tests have passed.
-    AutoAfterTests,
-    /// Approval can happen after review has been approved.
-    AutoAfterReview,
-    /// The coordinator must explicitly recommend approval.
-    CoordinatorDecides,
-}
+// Keep the historical orchestration import path available while the policy
+// itself belongs to the shared domain model.
+pub use agentd_domain::MergePolicy;
 
 /// The role of the actor attempting to approve a delivery.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

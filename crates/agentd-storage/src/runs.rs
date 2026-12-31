@@ -323,4 +323,73 @@ impl Database {
         self.notify_events();
         Ok(updated)
     }
+
+    /// Bind a newly provisioned managed Worktree to a queued Run. The update
+    /// uses the Run version to avoid replacing a worker's concurrent change.
+    pub fn bind_run_worktree(
+        &self,
+        run_id: agentd_domain::RunId,
+        expected_version: i64,
+        worktree_path: String,
+    ) -> Result<BotRun, StorageError> {
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        let run = transaction
+            .query_row(
+                "SELECT id, project_id, task_id, bot_id, agent_kind, worktree_path, process_id, status, created_at, updated_at, version FROM bot_runs WHERE id = ?1",
+                [run_id.to_string()],
+                map_run,
+            )
+            .optional()?
+            .ok_or_else(|| StorageError::NotFound {
+                kind: "run",
+                id: run_id.to_string(),
+            })?;
+        if run.version != expected_version {
+            return Err(StorageError::VersionConflict {
+                kind: "run",
+                id: run_id.to_string(),
+                expected: expected_version,
+                actual: run.version,
+            });
+        }
+        if run.status != RunStatus::Queued {
+            return Err(StorageError::InvalidIdentifier(
+                "only queued runs can be bound to a worktree".to_string(),
+            ));
+        }
+        let now = Utc::now();
+        let next_version = run.version + 1;
+        transaction.execute(
+            "UPDATE bot_runs SET worktree_path = ?1, updated_at = ?2, version = ?3 WHERE id = ?4 AND version = ?5",
+            params![
+                &worktree_path,
+                now.to_rfc3339(),
+                next_version,
+                run_id.to_string(),
+                expected_version,
+            ],
+        )?;
+        let updated = BotRun {
+            worktree_path: Some(worktree_path),
+            updated_at: now,
+            version: next_version,
+            ..run
+        };
+        append_event_tx(
+            &transaction,
+            "run.worktree_bound",
+            "run",
+            run_id.to_string(),
+            serde_json::json!({
+                "worktree_bound": true,
+                "version": next_version,
+            }),
+            now,
+        )?;
+        transaction.commit()?;
+        drop(connection);
+        self.notify_events();
+        Ok(updated)
+    }
 }

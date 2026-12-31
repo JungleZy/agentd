@@ -139,8 +139,9 @@ pub enum MergeDecisionDto {
 pub struct EvaluateTaskDeliveryRequestDto {
     pub expected_version: i64,
     #[serde(default)]
-    pub project_policy: MergePolicyDto,
-    pub task_policy_override: Option<MergePolicyDto>,
+    pub project_policy: Option<MergePolicyDto>,
+    #[serde(default)]
+    pub task_policy_override: Option<Option<MergePolicyDto>>,
     pub tests_passed: bool,
     pub review_approved: bool,
     pub coordinator_recommends_approval: bool,

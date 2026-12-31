@@ -867,3 +867,100 @@ fn old_bots_schema_migrates_profile_columns() {
     drop(database);
     std::fs::remove_file(path).expect("old database removes");
 }
+
+#[test]
+fn persists_merge_policies_with_optimistic_versions_and_events() {
+    let database = Database::open_in_memory().expect("database opens");
+    let project = database
+        .create_project("policy".to_string(), "/tmp/policy".to_string())
+        .expect("project creates");
+    let bot = database
+        .create_bot(
+            project.id,
+            "worker".to_string(),
+            "worker".to_string(),
+            AgentKind::Custom,
+            String::new(),
+        )
+        .expect("bot creates");
+    let task = database
+        .create_task(project.id, "task".to_string(), String::new(), Some(bot.id))
+        .expect("task creates");
+    assert_eq!(project.merge_policy, agentd_domain::MergePolicy::Manual);
+    assert_eq!(task.merge_policy_override, None);
+
+    let project = database
+        .update_project_merge_policy(
+            project.id,
+            project.version,
+            agentd_domain::MergePolicy::AutoAfterTests,
+        )
+        .expect("project policy updates");
+    let task = database
+        .update_task_merge_policy(
+            task.id,
+            task.version,
+            Some(agentd_domain::MergePolicy::AutoAfterReview),
+        )
+        .expect("task policy updates");
+    assert_eq!(
+        project.merge_policy,
+        agentd_domain::MergePolicy::AutoAfterTests
+    );
+    assert_eq!(
+        task.merge_policy_override,
+        Some(agentd_domain::MergePolicy::AutoAfterReview)
+    );
+    assert!(matches!(
+        database.update_project_merge_policy(
+            project.id,
+            project.version - 1,
+            agentd_domain::MergePolicy::Manual,
+        ),
+        Err(StorageError::VersionConflict { .. })
+    ));
+    let events = database.list_events_after(0).expect("events list");
+    assert!(events
+        .iter()
+        .any(|event| event.name == "project.policy_updated"));
+    assert!(events
+        .iter()
+        .any(|event| event.name == "task.policy_updated"));
+}
+
+#[test]
+fn old_project_and_task_schema_migrates_policy_columns() {
+    let path = std::env::temp_dir().join(format!("agentd-old-policy-{}.db", Uuid::new_v4()));
+    {
+        let connection = Connection::open(&path).expect("old database opens");
+        connection
+            .execute_batch(
+                "CREATE TABLE projects (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, root_path TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1);\
+                 CREATE TABLE tasks (id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, delivery_status TEXT NOT NULL, assignee_bot_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1);",
+            )
+            .expect("old schema creates");
+    }
+    let database = Database::open(&path).expect("old schema migrates");
+    let connection = database.lock();
+    for table in ["projects", "tasks"] {
+        let mut statement = connection
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .expect("table info loads");
+        let columns = statement
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("columns query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("columns collect");
+        assert!(columns.iter().any(|column| {
+            column
+                == if table == "projects" {
+                    "merge_policy"
+                } else {
+                    "merge_policy_override"
+                }
+        }));
+    }
+    drop(connection);
+    drop(database);
+    std::fs::remove_file(path).expect("old database removes");
+}
