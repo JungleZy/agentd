@@ -110,27 +110,50 @@ impl Database {
         if !d.options.iter().any(|option| option == answer) {
             return Err(StorageError::InvalidOperationIntent);
         }
+        self.answer_human_decision_with_event_context(id, answer, expected_version, None, None)
+    }
+
+    fn answer_human_decision_with_event_context(
+        &self,
+        id: Uuid,
+        answer: &str,
+        expected_version: i64,
+        actor_id: Option<Uuid>,
+        request_id: Option<Uuid>,
+    ) -> Result<(), StorageError> {
         let mut c = self.lock();
         let tx = c.transaction()?;
         let now = Utc::now();
-        let n=tx.execute("UPDATE human_decisions SET status='answered',answer=?1,version=version+1,updated_at=?2 WHERE id=?3 AND version=?4 AND status='pending'",params![answer,now.to_rfc3339(),id.to_string(),expected_version])?;
+        let n = tx.execute("UPDATE human_decisions SET status='answered',answer=?1,version=version+1,updated_at=?2 WHERE id=?3 AND version=?4 AND status='pending'",params![answer,now.to_rfc3339(),id.to_string(),expected_version])?;
         if n == 0 {
+            let actual = tx
+                .query_row(
+                    "SELECT version FROM human_decisions WHERE id=?1",
+                    [id.to_string()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .unwrap_or(expected_version);
             return Err(StorageError::VersionConflict {
                 kind: "human_decision",
                 id: id.to_string(),
                 expected: expected_version,
-                actual: self
-                    .get_human_decision(id)
-                    .map(|d| d.version)
-                    .unwrap_or(expected_version + 1),
+                actual,
             });
+        }
+        let mut payload = serde_json::json!({"status":"answered","version":expected_version+1});
+        if let Some(actor_id) = actor_id {
+            payload["actor_id"] = serde_json::json!(actor_id);
+        }
+        if let Some(request_id) = request_id {
+            payload["request_id"] = serde_json::json!(request_id);
         }
         append_event_tx(
             &tx,
             "human_decision.answered",
             "human_decision",
             id.to_string(),
-            serde_json::json!({"status":"answered","version":expected_version+1}),
+            payload,
             now,
         )?;
         tx.commit()?;
@@ -144,8 +167,18 @@ impl Database {
         actor_id: Uuid,
         request_id: Uuid,
     ) -> Result<(), StorageError> {
-        let _ = (actor_id, request_id);
-        self.answer_human_decision(id, answer, expected_version)
+        safe(answer, 256)?;
+        let d = self.get_human_decision(id)?;
+        if !d.options.iter().any(|option| option == answer) {
+            return Err(StorageError::InvalidOperationIntent);
+        }
+        self.answer_human_decision_with_event_context(
+            id,
+            answer,
+            expected_version,
+            Some(actor_id),
+            Some(request_id),
+        )
     }
 
     pub fn cancel_human_decision(
@@ -162,8 +195,13 @@ impl Database {
         actor_id: Uuid,
         request_id: Uuid,
     ) -> Result<(), StorageError> {
-        let _ = (actor_id, request_id);
-        self.cancel_human_decision(id, expected_version)
+        self.transition_human_decision_with_context(
+            id,
+            expected_version,
+            HumanDecisionStatus::Cancelled,
+            Some(actor_id),
+            Some(request_id),
+        )
     }
 
     pub fn expire_human_decision(
@@ -180,8 +218,13 @@ impl Database {
         actor_id: Uuid,
         request_id: Uuid,
     ) -> Result<(), StorageError> {
-        let _ = (actor_id, request_id);
-        self.expire_human_decision(id, expected_version)
+        self.transition_human_decision_with_context(
+            id,
+            expected_version,
+            HumanDecisionStatus::Expired,
+            Some(actor_id),
+            Some(request_id),
+        )
     }
 
     fn transition_human_decision(
@@ -190,24 +233,51 @@ impl Database {
         expected_version: i64,
         status: HumanDecisionStatus,
     ) -> Result<(), StorageError> {
+        self.transition_human_decision_with_context(id, expected_version, status, None, None)
+    }
+
+    fn transition_human_decision_with_context(
+        &self,
+        id: Uuid,
+        expected_version: i64,
+        status: HumanDecisionStatus,
+        actor_id: Option<Uuid>,
+        request_id: Option<Uuid>,
+    ) -> Result<(), StorageError> {
         let mut c = self.lock();
         let tx = c.transaction()?;
         let now = Utc::now();
         let n = tx.execute("UPDATE human_decisions SET status=?1,version=version+1,updated_at=?2 WHERE id=?3 AND version=?4 AND status='pending'", params![status.as_str(), now.to_rfc3339(), id.to_string(), expected_version])?;
         if n == 0 {
+            let actual = tx
+                .query_row(
+                    "SELECT version FROM human_decisions WHERE id=?1",
+                    [id.to_string()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .unwrap_or(expected_version);
             return Err(StorageError::VersionConflict {
                 kind: "human_decision",
                 id: id.to_string(),
                 expected: expected_version,
-                actual: expected_version + 1,
+                actual,
             });
+        }
+        let mut payload =
+            serde_json::json!({"status":status.as_str(),"version":expected_version+1});
+        if let Some(actor_id) = actor_id {
+            payload["actor_id"] = serde_json::json!(actor_id);
+        }
+        if let Some(request_id) = request_id {
+            payload["request_id"] = serde_json::json!(request_id);
         }
         append_event_tx(
             &tx,
             &format!("human_decision.{}", status.as_str()),
             "human_decision",
             id.to_string(),
-            serde_json::json!({"status":status.as_str(),"version":expected_version+1}),
+            payload,
             now,
         )?;
         tx.commit()?;
