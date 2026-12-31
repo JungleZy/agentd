@@ -211,6 +211,7 @@ impl ProcessManager {
             guard_signal: watch::channel(None).0,
             guard_triggered: StdMutex::new(None),
             guard_task: Mutex::new(None),
+            stop_lock: Mutex::new(()),
         });
 
         self.register_process(managed.clone()).await;
@@ -434,6 +435,7 @@ impl ProcessManager {
             guard_signal: watch::channel(None).0,
             guard_triggered: StdMutex::new(None),
             guard_task: Mutex::new(None),
+            stop_lock: Mutex::new(()),
         });
 
         self.register_process(managed.clone()).await;

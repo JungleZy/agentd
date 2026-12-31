@@ -1,24 +1,37 @@
 use super::*;
 
 pub(crate) async fn stop_process(process: &Arc<ManagedProcess>) -> Result<(), ProcessError> {
+    // A guard task can request a stop at the same time as an explicit user
+    // stop or manager shutdown.  Serialize the whole bounded lifecycle so
+    // only one caller owns the kill, drain, and terminal transition.
+    let _stop_guard = process.stop_lock.lock().await;
     if process.finished.is_done() {
         return Ok(());
     }
+
+    let stop_deadline = Instant::now() + process.guards.effective_stop_timeout();
+    // Closing input is part of the stop boundary. It lets a process blocked on
+    // stdin observe EOF while stdout, stderr, and PTY master handles remain
+    // open long enough to drain already-produced tail output.
+    process.close_input_handle();
     if !process.stop_requested.swap(true, Ordering::AcqRel) {
-        if let Err(error) = request_stop(process).await {
+        if let Err(error) = request_stop_until(process, stop_deadline).await {
             process.stop_requested.store(false, Ordering::Release);
             return Err(error);
         }
     }
-    if timeout(process.guards.stop_timeout, process.child_reaped.wait())
+
+    if timeout(remaining_until(stop_deadline), process.child_reaped.wait())
         .await
         .is_err()
     {
-        let _ = request_stop(process).await;
+        // Retry the tree kill once inside the same deadline.  This covers a
+        // transient taskkill/native-killer race while remaining bounded.
+        let _ = request_stop_until(process, stop_deadline).await;
         // A child that does not report an exit in time must not keep the
-        // manager or its shutdown path blocked forever. Drop the readers and
-        // publish the terminal state after the bounded kill attempt. The
-        // waiter is aborted below because it still owns the child handle.
+        // manager or shutdown path blocked forever. Drop readers and publish
+        // the terminal state after the bounded kill attempt. The waiter is
+        // aborted below because it still owns the child handle.
         process.close_pty_handles();
         process.abort_readers().await;
         process.finalize(ProcessStatus::Stopped).await;
@@ -27,15 +40,25 @@ pub(crate) async fn stop_process(process: &Arc<ManagedProcess>) -> Result<(), Pr
         }
         return Ok(());
     }
-    if timeout(process.guards.output_drain_timeout, process.finished.wait())
-        .await
-        .is_err()
+
+    if timeout(
+        process.guards.effective_output_drain_timeout(),
+        process.finished.wait(),
+    )
+    .await
+    .is_err()
     {
+        // Reader cancellation is deliberately bounded.  In particular,
+        // portable-pty readers run on the blocking pool and cannot be awaited
+        // indefinitely after a descendant inherited the PTY.
         process.close_pty_handles();
         process.abort_readers().await;
-        if timeout(process.guards.output_drain_timeout, process.finished.wait())
-            .await
-            .is_err()
+        if timeout(
+            process.guards.effective_output_drain_timeout(),
+            process.finished.wait(),
+        )
+        .await
+        .is_err()
         {
             process.finalize(ProcessStatus::Stopped).await;
             if let Some(task) = process.waiter_task.lock().await.take() {
@@ -46,13 +69,17 @@ pub(crate) async fn stop_process(process: &Arc<ManagedProcess>) -> Result<(), Pr
     Ok(())
 }
 
+fn remaining_until(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
+
 /// Run resource guards independently of the process readers. Keeping the
 /// stop request outside a reader task prevents a reader from waiting on its own
 /// `readers_done` completion while it is reporting a limit breach.
 pub(crate) fn spawn_guard(process: Arc<ManagedProcess>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let has_output_guard = process.guards.effective_max_output_bytes().is_some();
-        let idle_timeout = process.guards.idle_timeout;
+        let idle_timeout = process.guards.effective_idle_timeout();
         let total_timeout = process.guards.effective_total_wait_timeout();
         if !has_output_guard && idle_timeout.is_none() && total_timeout.is_none() {
             return;
@@ -124,39 +151,136 @@ pub(crate) fn spawn_guard(process: Arc<ManagedProcess>) -> JoinHandle<()> {
     })
 }
 
+#[allow(dead_code)]
 pub(crate) async fn request_stop(process: &ManagedProcess) -> Result<(), ProcessError> {
+    let deadline = Instant::now() + process.guards.effective_stop_timeout();
+    request_stop_until(process, deadline).await
+}
+
+async fn request_stop_until(
+    process: &ManagedProcess,
+    deadline: Instant,
+) -> Result<(), ProcessError> {
     match &process.stopper {
         ProcessStopper::Pipe { stop, identity } => {
             let _ = stop.send(true);
-            force_kill_process(identity)
+            force_kill_process_until(identity, deadline).await
         }
         ProcessStopper::Pty { killer, identity } => {
             let killer = killer.clone();
             let identity = identity.clone();
-            tokio::task::spawn_blocking(move || {
-                #[cfg(unix)]
-                if identity.root_os_pid.is_some() {
-                    return force_kill_process(&identity);
+            #[cfg(unix)]
+            if identity.root_os_pid.is_some() {
+                // The private process group contains the PTY root and its
+                // descendants. Avoid a second native kill that could race
+                // with the group kill and hold the stop path on a platform
+                // mutex after the deadline.
+                return force_kill_process(&identity);
+            }
+            #[cfg(windows)]
+            {
+                // Run descendant termination and the native PTY root killer
+                // concurrently. A hung taskkill must not consume the whole
+                // deadline before the root process receives its kill request.
+                let kill_task = spawn_pty_killer(killer);
+                let (tree_kill, root_kill) = tokio::join!(
+                    force_kill_process_until(&identity, deadline),
+                    timeout(remaining_until(deadline), kill_task),
+                );
+                let _ = tree_kill;
+                match root_kill {
+                    Ok(result) => {
+                        result.map_err(|error| ProcessError::Pty(error.to_string()))??;
+                    }
+                    Err(_) => {
+                        // A blocking PTY killer cannot always be cancelled.
+                        // The task is detached after the deadline while the
+                        // caller closes handles and publishes terminal state.
+                    }
                 }
-                #[cfg(windows)]
-                if identity.root_os_pid.is_some() {
-                    force_kill_process(&identity)?;
-                }
-                #[cfg(not(any(unix, windows)))]
+                Ok(())
+            }
+            #[cfg(not(windows))]
+            {
+                #[cfg(not(unix))]
                 let _ = identity;
-                killer
-                    .lock()
-                    .map_err(|_| ProcessError::Pty("PTY killer lock poisoned".to_string()))?
-                    .kill()
-                    .map_err(ProcessError::Io)
-            })
-            .await
-            .map_err(|error| ProcessError::Pty(error.to_string()))??;
-            Ok(())
+
+                let kill_task = spawn_pty_killer(killer);
+                match timeout(remaining_until(deadline), kill_task).await {
+                    Ok(result) => {
+                        result.map_err(|error| ProcessError::Pty(error.to_string()))??
+                    }
+                    Err(_) => {
+                        // A blocking PTY killer cannot always be cancelled.
+                        // The task is detached after the deadline, while the
+                        // caller continues to close handles and publish
+                        // terminal state.
+                    }
+                }
+                Ok(())
+            }
         }
     }
 }
 
+fn spawn_pty_killer(
+    killer: Arc<StdMutex<Box<dyn ChildKiller + Send + Sync>>>,
+) -> JoinHandle<Result<(), ProcessError>> {
+    tokio::task::spawn_blocking(move || {
+        killer
+            .lock()
+            .map_err(|_| ProcessError::Pty("PTY killer lock poisoned".to_string()))?
+            .kill()
+            .map_err(ProcessError::Io)
+    })
+}
+
+async fn force_kill_process_until(
+    identity: &ProcessTreeIdentity,
+    deadline: Instant,
+) -> Result<(), ProcessError> {
+    #[cfg(windows)]
+    {
+        let Some(pid) = identity.root_os_pid else {
+            return Ok(());
+        };
+        let remaining = remaining_until(deadline);
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        let mut taskkill = match Command::new("taskkill")
+            .arg("/T")
+            .arg("/F")
+            .arg("/PID")
+            .arg(pid.to_string())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+        {
+            Ok(taskkill) => taskkill,
+            // Native child/PTY termination remains the fallback when taskkill
+            // is unavailable. Do not expose the OS error, which may contain a
+            // host-specific path.
+            Err(_) => return Ok(()),
+        };
+        if timeout(remaining, taskkill.wait()).await.is_err() {
+            // start_kill is non-blocking. kill_on_drop handles the final close
+            // if the taskkill process has not acknowledged it yet.
+            let _ = taskkill.start_kill();
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = deadline;
+        force_kill_process(identity)
+    }
+}
+
+#[allow(dead_code)]
 pub(crate) fn force_kill_process(identity: &ProcessTreeIdentity) -> Result<(), ProcessError> {
     #[cfg(unix)]
     if let Some(pid) = identity.unix_process_group_id {
@@ -178,19 +302,34 @@ pub(crate) fn force_kill_process(identity: &ProcessTreeIdentity) -> Result<(), P
     }
     #[cfg(windows)]
     if let Some(pid) = identity.root_os_pid {
-        // taskkill is the Windows equivalent of killing the private Unix
-        // process group. It recursively terminates descendants so agent CLI
-        // grandchildren cannot retain worktree handles after a stop request.
-        // A process that already exited is deliberately ignored. The caller
-        // still performs the native child/PTY kill immediately afterwards.
-        let _ = std::process::Command::new("taskkill")
+        // Keep this synchronous helper bounded for internal callers that do
+        // not already have an async deadline. Normal stop paths use
+        // force_kill_process_until so their caller-provided deadline wins.
+        let Ok(mut taskkill) = std::process::Command::new("taskkill")
             .arg("/T")
             .arg("/F")
             .arg("/PID")
             .arg(pid.to_string())
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status();
+            .spawn()
+        else {
+            return Ok(());
+        };
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        loop {
+            match taskkill.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                _ => {
+                    let _ = taskkill.kill();
+                    break;
+                }
+            }
+        }
     }
     #[cfg(not(unix))]
     let _ = identity;
@@ -393,12 +532,16 @@ pub(crate) fn spawn_waiter(process: Arc<ManagedProcess>, child: WaitableChild) -
         }
         .unwrap_or(ProcessStatus::Failed);
         process.child_reaped.finish_one();
-        #[cfg(windows)]
-        process.close_pty_handles();
-        if timeout(OUTPUT_DRAIN_TIMEOUT, process.readers_done.wait())
-            .await
-            .is_err()
+        if timeout(
+            process.guards.effective_output_drain_timeout(),
+            process.readers_done.wait(),
+        )
+        .await
+        .is_err()
         {
+            // Keep the reader window open for the first bounded drain period
+            // so PTY and pipe tail output is retained. Only close handles once
+            // the reader has exceeded that period.
             process.close_pty_handles();
             process.abort_readers().await;
         }
@@ -455,6 +598,23 @@ impl ManagedProcess {
         }
         *triggered = Some(reason);
         true
+    }
+
+    pub(crate) fn close_input_handle(&self) {
+        match &self.input {
+            ProcessInput::Pipe(stdin) => {
+                // A concurrent send can hold this async mutex while waiting
+                // for the child to read. Stop must never wait on that write.
+                if let Ok(mut stdin) = stdin.try_lock() {
+                    *stdin = None;
+                }
+            }
+            ProcessInput::Pty(writer) => {
+                if let Ok(mut writer) = writer.lock() {
+                    *writer = None;
+                }
+            }
+        }
     }
 
     pub(crate) fn close_pty_handles(&self) {
