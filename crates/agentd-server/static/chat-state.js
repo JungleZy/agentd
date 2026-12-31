@@ -71,6 +71,36 @@
     return MERGE_POLICY_LABELS[value] || (value ? `未知策略（${value}）` : '未选择策略');
   }
 
+  function normalizeMergePolicy(policy, fallback = 'manual') {
+    const value = String(policy || '').trim().toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(MERGE_POLICY_LABELS, value)) return value;
+    const fallbackValue = String(fallback || '').trim().toLowerCase();
+    return Object.prototype.hasOwnProperty.call(MERGE_POLICY_LABELS, fallbackValue) ? fallbackValue : 'manual';
+  }
+
+  function resolveEffectiveMergePolicy(projectOrPolicy, taskOrOverride = null) {
+    const projectPolicy = projectOrPolicy && typeof projectOrPolicy === 'object'
+      ? projectOrPolicy.merge_policy
+      : projectOrPolicy;
+    const taskOverride = taskOrOverride && typeof taskOrOverride === 'object'
+      ? taskOrOverride.merge_policy_override
+      : taskOrOverride;
+    const normalizedProject = normalizeMergePolicy(projectPolicy, 'manual');
+    return normalizeMergePolicy(taskOverride, normalizedProject);
+  }
+
+  function formatEffectiveMergePolicy(projectOrPolicy, taskOrOverride = null) {
+    const override = taskOrOverride && typeof taskOrOverride === 'object'
+      ? taskOrOverride.merge_policy_override
+      : taskOrOverride;
+    const policy = resolveEffectiveMergePolicy(projectOrPolicy, taskOrOverride);
+    return {
+      policy,
+      label: formatMergePolicy(policy),
+      inherited: !String(override || '').trim(),
+    };
+  }
+
   function formatMergeDecision(decision) {
     if (decision && typeof decision === 'object' && decision.deny) {
       const reason = String(decision.deny.reason || '').trim();
@@ -303,24 +333,52 @@
     };
   }
 
-  function formatScheduleResultSummary(result = {}, taskNames = {}) {
+  function formatScheduleResultSummary(result = {}, taskNames = {}, worktrees = []) {
     const dispatched = Array.isArray(result?.dispatched) ? result.dispatched : [];
     const blocked = Array.isArray(result?.blocked) ? result.blocked : [];
+    const managedWorktrees = Array.isArray(worktrees) ? worktrees : [];
     const taskLabel = (taskId) => String(taskNames?.[String(taskId)] || taskId || '未知任务');
+    const worktreeFor = (entry) => {
+      const taskId = entry?.task?.id || entry?.task_id;
+      const runPath = String(entry?.run?.worktree_path || '').trim();
+      return managedWorktrees.find((worktree) => {
+        if (taskId && String(worktree?.task_id || '') === String(taskId)) return true;
+        return runPath && String(worktree?.path || '') === runPath;
+      });
+    };
     const dispatchedLabels = dispatched.map((entry) => taskLabel(entry?.task?.id || entry?.task_id));
+    const worktreeErrorLabels = dispatched
+      .filter((entry) => String(entry?.worktree_error || '').trim())
+      .map((entry) => `${taskLabel(entry?.task?.id || entry?.task_id)}（${String(entry.worktree_error).trim()}）`);
+    const dispatchedDetails = dispatched.map((entry) => {
+      const task = taskLabel(entry?.task?.id || entry?.task_id);
+      const error = String(entry?.worktree_error || '').trim();
+      if (error) return `${task}（Worktree 错误：${error}）`;
+      const worktree = worktreeFor(entry);
+      if (worktree) {
+        const branch = String(worktree.branch || '未知分支');
+        const status = String(worktree.status || '未知状态');
+        return `${task}（Worktree：${branch} · ${status}）`;
+      }
+      if (entry?.run?.worktree_path) return `${task}（Worktree：已绑定）`;
+      return `${task}（Worktree：未绑定）`;
+    });
     const blockedLabels = blocked.map((entry) => {
       const task = taskLabel(entry?.task_id);
       const reason = String(entry?.reason || '未知原因');
       return `${task}（${reason}）`;
     });
     const parts = [`已调度 ${dispatched.length} 个任务`];
-    if (dispatchedLabels.length) parts.push(`已调度：${dispatchedLabels.join('、')}`);
+    if (dispatchedDetails.length) parts.push(`已调度：${dispatchedDetails.join('、')}`);
     parts.push(`阻塞 ${blocked.length} 个任务`);
     if (blockedLabels.length) parts.push(`阻塞：${blockedLabels.join('、')}`);
     return {
       dispatchedCount: dispatched.length,
       blockedCount: blocked.length,
       dispatchedLabels,
+      dispatchedDetails,
+      worktreeErrorCount: worktreeErrorLabels.length,
+      worktreeErrorLabels,
       blockedLabels,
       text: parts.join(' · '),
     };
@@ -426,6 +484,8 @@
       scheduleError: '',
       scheduleLoading: false,
       scheduleRequest: nonNegativeInteger(previous.scheduleRequest) + 1,
+      projectPolicySaving: false,
+      projectPolicyRequest: nonNegativeInteger(previous.projectPolicyRequest) + 1,
     };
   }
 
@@ -548,6 +608,9 @@
     preserveScrollAfterPrepend,
     adapterStatusLabel,
     formatMergePolicy,
+    normalizeMergePolicy,
+    resolveEffectiveMergePolicy,
+    formatEffectiveMergePolicy,
     formatMergeDecision,
     formatMergeEvaluation,
     formatProjectToolsSummary,

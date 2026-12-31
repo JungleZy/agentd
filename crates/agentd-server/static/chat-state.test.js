@@ -172,6 +172,25 @@ test('formats delivery policy decisions for safe UI rendering', () => {
   });
 });
 
+test('resolves persisted project and task merge policies with inheritance', () => {
+  const project = { merge_policy: 'AUTO_AFTER_REVIEW' };
+  const inheritedTask = { merge_policy_override: null };
+  const overriddenTask = { merge_policy_override: 'coordinator_decides' };
+  assert.equal(chatState.resolveEffectiveMergePolicy(project, inheritedTask), 'auto_after_review');
+  assert.equal(chatState.resolveEffectiveMergePolicy(project, overriddenTask), 'coordinator_decides');
+  assert.deepEqual(chatState.formatEffectiveMergePolicy(project, inheritedTask), {
+    policy: 'auto_after_review',
+    label: '审阅通过后自动',
+    inherited: true,
+  });
+  assert.deepEqual(chatState.formatEffectiveMergePolicy(project, overriddenTask), {
+    policy: 'coordinator_decides',
+    label: 'Coordinator 决定',
+    inherited: false,
+  });
+  assert.equal(chatState.resolveEffectiveMergePolicy({ merge_policy: 'unsupported' }, {}), 'manual');
+});
+
 test('formats a project tools directory summary with unique scopes', () => {
   assert.equal(
     chatState.formatProjectToolsSummary({
@@ -361,14 +380,25 @@ test('filters and formats project group messages with bot, task, and time labels
 
 test('summarizes Coordinator schedule dispatched and blocked tasks', () => {
   const summary = chatState.formatScheduleResultSummary({
-    dispatched: [{ task: { id: 'task-1' } }],
+    dispatched: [{
+      task: { id: 'task-1' },
+      run: { worktree_path: '/tmp/worktrees/task-1' },
+    }, {
+      task: { id: 'task-3' },
+      worktree_error: '<unsafe diagnostic>',
+    }],
     blocked: [{ task_id: 'task-2', reason: 'task has no assignee bot' }],
-  }, { 'task-1': 'Implement', 'task-2': 'Review' });
-  assert.equal(summary.dispatchedCount, 1);
+  }, { 'task-1': 'Implement', 'task-2': 'Review', 'task-3': 'Provision' }, [
+    { task_id: 'task-1', branch: 'agentd/demo/task-1', status: 'ready', path: '/tmp/worktrees/task-1' },
+  ]);
+  assert.equal(summary.dispatchedCount, 2);
   assert.equal(summary.blockedCount, 1);
-  assert.deepEqual(summary.dispatchedLabels, ['Implement']);
+  assert.equal(summary.worktreeErrorCount, 1);
+  assert.deepEqual(summary.dispatchedLabels, ['Implement', 'Provision']);
+  assert.match(summary.text, /agentd\/demo\/task-1 · ready/);
+  assert.match(summary.text, /Worktree 错误：<unsafe diagnostic>/);
   assert.deepEqual(summary.blockedLabels, ['Review（task has no assignee bot）']);
-  assert.match(summary.text, /已调度 1 个任务/);
+  assert.match(summary.text, /已调度 2 个任务/);
   assert.match(summary.text, /阻塞 1 个任务/);
 });
 

@@ -118,6 +118,11 @@ textarea { resize: vertical; min-height: 70px; }
 .empty-icon { color: var(--accent); font-size: 40px; }
 .project-heading { justify-content: space-between; gap: 15px; padding: 6px 2px 2px; }
 .project-heading p { font-size: 12px; margin-top: 7px; word-break: break-all; }
+.project-policy-panel { margin-top: 12px; padding: 16px 18px; }
+.project-policy-controls { display: flex; align-items: end; gap: 9px; flex-wrap: wrap; margin-top: 12px; }
+.project-policy-controls label { min-width: min(280px, 100%); }
+.project-policy-controls select { padding: 7px 9px; font-size: 11px; }
+.project-policy-panel p { margin: 9px 0 0; font-size: 11px; }
 .stats { gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 .stats div { padding: 9px 12px; border: 1px solid var(--border); border-radius: 9px; min-width: 75px; text-align: center; }
 .stats strong, .stats small { display: block; }
@@ -261,9 +266,17 @@ textarea { resize: vertical; min-height: 70px; }
 .schedule-toolbar { display: flex; align-items: end; gap: 8px; flex-wrap: wrap; margin: 12px 0 8px; padding: 10px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2); }
 .schedule-toolbar label { min-width: min(220px, 100%); }
 .schedule-toolbar select { padding: 7px 9px; font-size: 11px; }
+.schedule-toolbar input { padding: 7px 9px; font-size: 11px; }
+.schedule-worktree-option { display: flex; align-items: center; gap: 6px; min-width: auto !important; padding: 7px 0; white-space: nowrap; }
+.schedule-worktree-option input { margin: 0; padding: 0; }
 .schedule-summary { min-height: 18px; color: var(--muted); font-size: 11px; line-height: 1.5; margin: 0 0 8px; overflow-wrap: anywhere; }
 .task-assignee-field { margin-top: 9px; max-width: 280px; }
 .task-assignee-field select { padding: 6px 8px; font-size: 11px; }
+.task-policy-panel { margin-top: 9px; padding: 8px; border: 1px solid #c9dcf7; border-radius: 8px; background: #f4f8ff; }
+.task-policy-effective { color: var(--text); font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
+.task-policy-field { display: grid; grid-template-columns: auto minmax(180px, 1fr); align-items: center; gap: 8px; margin-top: 7px; color: var(--muted); font-size: 10px; }
+.task-policy-field select { min-width: 0; padding: 6px 8px; font-size: 11px; }
+.merge-effective-policy { margin-top: 7px; color: var(--muted); font-size: 10px; line-height: 1.4; overflow-wrap: anywhere; }
 .task-dependency-panel { margin-top: 9px; padding: 8px; border: 1px dashed var(--border); border-radius: 8px; background: var(--surface-2); }
 .task-dependency-summary { display: block; color: var(--muted); font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
 .task-dependency-controls { display: flex; align-items: center; gap: 7px; margin-top: 7px; flex-wrap: wrap; }
